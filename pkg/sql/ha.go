@@ -30,7 +30,8 @@ const regionProbeTimeout = 300 * time.Millisecond
 
 // FailoverDownNode 触发节点离线后的 region 自动重指派（M6 故障检测回调/手动入口）。
 // 遍历路由表，将 Node == downID 的显式 region 重指派到存活节点：
-//   - 目标 = 首个存活远端（UP 且非 down 且非自身）；无存活远端则回本节点；
+//   - 目标 = 存活节点中 region 负载最少者（v2.0.9 R2 F1-a：负载平手时远端优先、
+//     本机兜底；同一轮内计数自增，down 节点的整批 region 在存活节点间分摊）；
 //   - 数据源 = 存活节点 + 本节点中该 region 键空间行数最多的副本（最全数据）；
 //   - 推送（REGION_PUSH）+ 本节点路由归属更新 + 落盘。
 //
@@ -67,11 +68,14 @@ func (e *Executor) FailoverDownNode(downID string) (int, error) {
 	// pendingB1 本次是否存在"无存活副本"的 region（存在则不置 failoverDone，
 	// 保留后续重试机会）。
 	pendingB1 := false
+	// v2.0.9 R2 F1-a：整轮共用一份负载计划，逐 region 计数自增实现分摊，
+	// 避免该 down 节点的整批 region 全部落到同一个存活节点。
+	plan := e.newFailoverTargetPlan(downID)
 	for _, rg := range e.router.AllRegions() {
 		if rg.Node != downID {
 			continue
 		}
-		err := e.failoverRegionP1(rg, downID)
+		err := e.failoverRegionP1Plan(rg, downID, plan)
 		if err == nil {
 			e.clearB1Pending(rg.RegionID)
 			moved++
@@ -113,16 +117,22 @@ func (e *Executor) FailoverDownNode(downID string) (int, error) {
 
 // failoverRegion 将单个 region 从 down 节点重指派到存活节点（见 FailoverDownNode）。
 // 数据源选择：ASSIGN REGION 从不删除源节点数据，创建者/最近接收者必然保留副本，
-// 取存活节点中该 region 键空间行数最多者（最全副本）；目标 = 首个存活远端。
+// 取存活节点中该 region 键空间行数最多者（最全副本）；目标 = 存活节点中 region
+// 负载最少者（v2.0.9 R2 F1-a：由 failoverTargetPlan 统一裁决，同轮计数自增分摊）。
 func (e *Executor) failoverRegion(rg sharding.RegionInfo, downID string) error {
-	// 候选目标：存活远端（UP 且非 down 且非自身），按 ID 排序取第一个；无则回本节点。
+	return e.failoverRegionPlan(rg, downID, e.newFailoverTargetPlan(downID))
+}
+
+// failoverRegionPlan 是 failoverRegion 的计划版：目标取自 plan 的负载序首位。
+func (e *Executor) failoverRegionPlan(rg sharding.RegionInfo, downID string, plan *failoverTargetPlan) error {
+	if plan == nil {
+		plan = e.newFailoverTargetPlan(downID)
+	}
+	// 候选目标：存活节点（含本节点）按当前 region 负载升序，取最闲者；
+	// 负载平手时远端优先、本机兜底。极端情况（无任何候选）回本节点。
 	target := e.selfID
-	for _, n := range e.mgr.ListNodes() {
-		if n.ID == e.selfID || n.ID == downID || n.State == cluster.StateDown {
-			continue
-		}
-		target = n.ID
-		break
+	if targets := e.failoverTargets(plan); len(targets) > 0 {
+		target = targets[0]
 	}
 	// 数据源：存活节点 + 本节点中该 region 键空间行数最多的副本。
 	start := sharding.EncodeRegionKey(rg.RegionID, rg.StartKey)
@@ -175,6 +185,7 @@ func (e *Executor) failoverRegion(rg sharding.RegionInfo, downID string) error {
 		changed.Node = e.selfID
 		changed.Local = false
 		changed.SourceOwner = downID
+		plan.take(target)
 		return e.broadcastRegionView([]sharding.RegionInfo{changed}, nil)
 	}
 	// 构建权威路由视图（显式化本地归属；本次 region 归属目标节点）。
@@ -213,6 +224,7 @@ func (e *Executor) failoverRegion(rg sharding.RegionInfo, downID string) error {
 	changed.Node = target
 	changed.Local = false
 	changed.SourceOwner = downID
+	plan.take(target)
 	return e.broadcastRegionView([]sharding.RegionInfo{changed}, nil)
 }
 

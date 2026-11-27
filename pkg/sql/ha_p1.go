@@ -28,6 +28,7 @@ package sql
 import (
 	"fmt"
 	"log"
+	"sort"
 
 	"github.com/zhengkuanhua/openxdb/pkg/cluster"
 	"github.com/zhengkuanhua/openxdb/pkg/sharding"
@@ -51,6 +52,81 @@ func (e *Executor) holdsRegion(rg sharding.RegionInfo, target string) (bool, err
 		return e.holdsChecker(rg, target)
 	}
 	return e.regionHoldsLocalTarget(rg, target)
+}
+
+// failoverTargetPlan 单轮 failover 的目标选择计划（v2.0.9 R2 F1-a）。
+//
+// v2.0.9 P5 三机复验（D4.5 §11 R2 FAIL）暴露：重指派目标恒取"首个存活远端"，
+// 一次宕机后该节点的整批 region 全部落到同一个存活节点，离线瞬间布局从
+// 均衡态塌成极端偏斜（实测 spread 17→9 不收敛），只能等异步均衡慢慢拉回。
+//
+// 本计划把目标选择由"拓扑顺序"改为"负载序"：
+//   - counts 取自 balanceRegionCounts（与均衡判据同口径的真实持有序），
+//     初始即含各存活节点宕机前归属的 region 数；
+//   - 每成功重指派一个 region 立刻 counts[target]++，同轮后续 region 看到的
+//     负载已包含本轮已分配量，从而逐个填补最闲节点，实现轮内分摊；
+//   - 负载平手时远端优先、本机兜底（沿用 P1 原有"优先交给存活远端"语义），
+//     再按节点 ID 升序，保证同一拓扑下目标可复现。
+type failoverTargetPlan struct {
+	counts map[string]int // 节点 → 当前 region 负载（初始归属数 + 本轮已分配量）
+	selfID string
+	downID string
+}
+
+// newFailoverTargetPlan 采集初始负载快照构造一轮 failover 的目标计划。
+func (e *Executor) newFailoverTargetPlan(downID string) *failoverTargetPlan {
+	counts := map[string]int{}
+	if e.router != nil {
+		counts = e.balanceRegionCounts()
+	}
+	if counts == nil {
+		counts = map[string]int{}
+	}
+	return &failoverTargetPlan{counts: counts, selfID: e.selfID, downID: downID}
+}
+
+// failoverTargets 按"负载升序 → 远端优先 → 节点 ID 升序"返回本轮可选目标。
+// 候选 = ListNodes 中非 DOWN 且非 downID 的节点，并补入本节点（本节点可能
+// 不在注册表内，如单机/未 SetNodes 场景；真实集群恒在注册表内）。
+func (e *Executor) failoverTargets(plan *failoverTargetPlan) []string {
+	out := make([]string, 0, 4)
+	seen := make(map[string]bool, 4)
+	add := func(id string) {
+		if id == "" || id == plan.downID || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if e.mgr != nil {
+		for _, n := range e.mgr.ListNodes() {
+			if n.State == cluster.StateDown {
+				continue
+			}
+			add(n.ID)
+		}
+	}
+	add(plan.selfID)
+	sort.SliceStable(out, func(i, j int) bool {
+		ci, cj := plan.counts[out[i]], plan.counts[out[j]]
+		if ci != cj {
+			return ci < cj
+		}
+		si, sj := out[i] == plan.selfID, out[j] == plan.selfID
+		if si != sj {
+			return !si // 负载平手：远端优先，本机兜底（零回归 P1 原语义）
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// take 记录本轮已向 target 分配一个 region，供后续 region 的目标选择递增计数。
+func (p *failoverTargetPlan) take(target string) {
+	if p.counts == nil {
+		p.counts = map[string]int{}
+	}
+	p.counts[target]++
 }
 
 // p1Enabled 判定 P1 防路由分裂是否启用：取号源与仲裁器均已装配，
@@ -287,9 +363,19 @@ func (e *Executor) nextRegionEpoch(rid storage.ID, clusterEpoch uint64) uint64 {
 //
 // 保持与 failoverRegion 相同的返回语义：成功 nil；跳过全部候选返回明确错误。
 func (e *Executor) failoverRegionP1(rg sharding.RegionInfo, downID string) error {
+	return e.failoverRegionP1Plan(rg, downID, e.newFailoverTargetPlan(downID))
+}
+
+// failoverRegionP1Plan 是 failoverRegionP1 的计划版：目标选择交由 plan 统一裁决
+// （负载最少者，同一轮内计数自增分摊，v2.0.9 R2 F1-a）。
+func (e *Executor) failoverRegionP1Plan(rg sharding.RegionInfo, downID string, plan *failoverTargetPlan) error {
+	if plan == nil {
+		plan = e.newFailoverTargetPlan(downID)
+	}
 	if !e.p1Enabled() {
-		// 开关关闭：走 M6 旧路径（failoverRegion 内部不取号、消息不带 epoch）。
-		return e.failoverRegion(rg, downID)
+		// 开关关闭：走 M6 旧路径（failoverRegion 内部不取号、消息不带 epoch），
+		// 目标选择沿用同一份负载计划，避免两条路径行为分裂。
+		return e.failoverRegionPlan(rg, downID, plan)
 	}
 	// epoch 授权：多数派确认（FailoverDownNode 前置）已通过，此处取新号。
 	clusterEpoch := e.epochSrc.AcquireEpoch()
@@ -298,30 +384,40 @@ func (e *Executor) failoverRegionP1(rg sharding.RegionInfo, downID string) error
 	if err := e.authorizeRegionEpoch(clusterEpoch); err != nil {
 		return err
 	}
-	// 候选目标：存活远端（UP 且非 down 且非自身），逐个持有校验，首个通过即用；
-	// 全部不通过则回本节点（本机持有校验通过才允许落本地路由）。
-	for _, n := range e.mgr.ListNodes() {
-		if n.ID == e.selfID || n.ID == downID || n.State == cluster.StateDown {
-			continue
-		}
-		if err := e.tryFailoverTargetP1(rg, downID, n.ID, clusterEpoch); err == nil {
+	// 候选目标：存活节点（含本节点）按当前负载升序逐个持有校验，首个通过即用。
+	// 负载平手时远端优先、本机兜底；每个 region 成功后计数自增，使同轮后续
+	// region 落到下一个最闲节点，避免整批 region 压在同一节点（F1-a）。
+	//
+	// 错误语义（R2 F1-a 修正）：候选失败分两类，不可混同——
+	//   - isHeldElsewhere：该候选根本没有目标 region 的数据副本，属"换下一个
+	//     候选"的正常情形，跳过即可；
+	//   - 其他真实错误（推送失败、持有时序/校验错误等）：必须透传，不得被
+	//     吞成最后统一的 no live data copy，否则故障原因（网络/epoch/存储）
+	//     会被误报为"无存活副本"，掩盖真实故障并误导运维。
+	//     记录首个真实错误后继续尝试其余候选（目标选择已按负载排序，更闲的
+	//     节点仍可能成功）；遍历完仍无成功则优先返回该真实错误。
+	var firstRealErr error
+	for _, target := range e.failoverTargets(plan) {
+		err := e.tryFailoverTargetP1(rg, downID, target, clusterEpoch)
+		if err == nil {
+			plan.take(target)
 			return nil
-		} else if isHeldElsewhere(err) {
-			// 该候选未持有目标 region 键空间：跳过尝试下一候选。
-			log.Printf("sql: failover skip candidate %s for region %d: %v", n.ID, rg.RegionID, err)
-			continue
-		} else {
-			return err
 		}
+		if isHeldElsewhere(err) {
+			// 该候选未持有目标 region 键空间：跳过尝试下一候选。
+			log.Printf("sql: failover skip candidate %s for region %d: %v", target, rg.RegionID, err)
+			continue
+		}
+		if firstRealErr == nil {
+			firstRealErr = err
+		}
+		log.Printf("sql: failover candidate %s failed for region %d: %v", target, rg.RegionID, err)
 	}
-	// 无存活远端持有：回本节点（本机真实持有才允许）。
-	if err := e.tryFailoverTargetP1(rg, downID, e.selfID, clusterEpoch); err == nil {
-		return nil
-	} else if isHeldElsewhere(err) {
-		return &SQLError{Msg: fmt.Sprintf("no live data copy for region %d (node %s down)", rg.RegionID, downID)}
-	} else {
-		return err
+	if firstRealErr != nil {
+		return firstRealErr
 	}
+	// 全部候选均未真实持有该 region：不重指派，避免污染权威路由。
+	return &SQLError{Msg: fmt.Sprintf("no live data copy for region %d (node %s down)", rg.RegionID, downID)}
 }
 
 // tryFailoverTargetP1 将 region rg 重指派到候选目标 target：
