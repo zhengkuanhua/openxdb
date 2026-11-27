@@ -309,17 +309,23 @@ func TestV209ImplicitRegionCountedPerNode(t *testing.T) {
 	}
 }
 
-// TestV209MigrateFailureReturnsMigratedCount 迁移中途失败：先成功迁 1 个到 node-b，
-// 再迁往不可达的 node-c 失败，本轮立即中止并返回已迁移条数 1；
-// 语句级 execBalance 同样在 Result 中带出该条数（AffectedRows=1）且返回错误。
-func TestV209MigrateFailureReturnsMigratedCount(t *testing.T) {
+// TestV209MigrateSkipUnreachableTarget 迁移目标不可达时的整轮语义。
+//
+// v2.0.9 R2 F1-b ③ 修正后的语义：目标节点不可达不再让整轮均衡中止报错，而是
+// 跳过该候选、继续用其余存活候选摊平本轮剩余 region。
+// 旧语义（Q4 ~ R2 前）：首个迁往不可达节点的 region 失败即整轮中止并返回错误，
+// 现场表现为"偏斜降一次就停摆"（P5 R2 复验 spread 17→9 后长时间不收敛）。
+// 本用例断言：语句级不报错、已迁移条数按真实落定计、不可达节点始终 0，
+// 存活节点之间收敛到极差 <=1 且二次执行幂等。
+func TestV209MigrateSkipUnreachableTarget(t *testing.T) {
 	addrB := v209StartNode(t, "node-b")
 	deadC := v209DeadAddr(t)
 	eng, ex := v209Env(t, "node-a",
 		v209Peer{id: "node-b", addr: addrB},
 		v209Peer{id: "node-c", addr: deadC})
 
-	// 6 个 region 全在本节点；候选按节点 ID 排序，最闲节点先取 node-b。
+	// 6 个 region 全在本节点；候选按节点 ID 排序，先迁 node-b（0），
+	// 计数追平后最闲变为不可达的 node-c —— 正是 F1-b ③ 要跳过的场景。
 	v209CreateSplit(t, eng, "users", 30, []int64{5, 10, 15, 20, 25})
 	if got := v209RegionCount(t, eng, "users"); got != 6 {
 		t.Fatalf("precondition: users regions = %d, want 6", got)
@@ -329,34 +335,33 @@ func TestV209MigrateFailureReturnsMigratedCount(t *testing.T) {
 		t.Fatalf("precondition counts = %v, want node-a=6", before)
 	}
 
-	// 语句级：Result 携带已迁移条数，err 非空。
+	// 语句级：跳过不可达候选后继续均衡，收敛于 3/3，且不报错。
 	res, err := ex.execBalance(nil, &BalanceStmt{})
-	if err == nil {
-		t.Fatalf("execBalance: want error on unreachable target, got nil")
+	if err != nil {
+		t.Fatalf("execBalance: 目标不可达不得整轮中止报错，got %v", err)
 	}
-	if res == nil || res.AffectedRows != 1 {
-		t.Fatalf("execBalance AffectedRows = %v, want 1 (已迁移条数)", res)
+	if res == nil || res.AffectedRows != 3 {
+		t.Fatalf("execBalance AffectedRows = %v, want 3 (真实落定的迁移条数)", res)
 	}
 	after := ex.balanceRegionCounts()
-	if after["node-a"] != 5 || after["node-b"] != 1 {
-		t.Fatalf("after failure counts = %v, want node-a=5 node-b=1", after)
+	if after["node-a"] != 3 || after["node-b"] != 3 || after["node-c"] != 0 {
+		t.Fatalf("counts after skip-run = %v, want node-a=3 node-b=3 node-c=0（不可达节点不得接收 region）", after)
+	}
+	if got := ex.regionCountOnNode("node-a"); got != 3 {
+		t.Fatalf("regionCountOnNode(node-a) = %d, want 3", got)
 	}
 
-	// 再跑一次：最闲节点变为 node-c（0 个 region），首个迁移即失败，已迁移数 0。
+	// 二次执行幂等：存活节点间已收敛，不再迁移、仍不报错。
 	n2, err2 := ex.balanceOnce()
-	if err2 == nil {
-		t.Fatalf("balanceOnce: want error on unreachable target, got nil")
+	if err2 != nil {
+		t.Fatalf("balanceOnce(2): want nil, got %v", err2)
 	}
 	if n2 != 0 {
-		t.Fatalf("balanceOnce migrated = %d, want 0 (首个迁移即失败)", n2)
+		t.Fatalf("balanceOnce(2) migrated = %d, want 0 (已收敛)", n2)
 	}
 	after2 := ex.balanceRegionCounts()
-	if after2["node-a"] != 5 || after2["node-b"] != 1 || after2["node-c"] != 0 {
-		t.Fatalf("counts after aborted run = %v, want node-a=5 node-b=1 node-c=0", after2)
-	}
-	// 迁移失败不破坏路由归属：本节点仍持有 5 个 region。
-	if got := ex.regionCountOnNode("node-a"); got != 5 {
-		t.Fatalf("regionCountOnNode(node-a) = %d, want 5", got)
+	if after2["node-a"] != 3 || after2["node-b"] != 3 || after2["node-c"] != 0 {
+		t.Fatalf("counts after converged run = %v, want node-a=3 node-b=3 node-c=0", after2)
 	}
 }
 

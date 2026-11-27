@@ -18,6 +18,7 @@ package sql
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -422,6 +423,13 @@ const balanceMaxMigrationsPerRun = 32
 // 节点间 1 个 region 的粒度差；更细的按行数加权与迁移历史单调性属于后续版本范畴。
 const balanceConvergedSpread = 1
 
+// errBalanceTargetsUnreachable 本轮所有远端候选均不可达、本地偏斜无处可迁。
+//
+// 语义定位（v2.0.9 R2 F1-b）：这是"本轮无工可做"的信号，不是"整轮中止"。
+// 自动均衡循环按它累计失败轮数并指数退避；各 region 的迁移尝试在前面的循环里
+// 已按候选粒度逐个跳过（存活候选照常摊平），不会因某个目标不可达而连带停摆。
+var errBalanceTargetsUnreachable = errors.New("sql: balance: all candidate targets unreachable")
+
 // execBalance BALANCE：手动触发一次负载均衡。
 func (e *Executor) execBalance(sess *Session, s *BalanceStmt) (*Result, error) {
 	// 集群启用判据：管理器存在且注册了至少一个远端节点。
@@ -702,7 +710,12 @@ func (e *Executor) triggerAutoBalance(reason string) {
 //     region）：旧实现本节点用 localRegionLoad 条数（含隐式 region）、远端用
 //     regionCountOnNode（只数显式路由），两侧口径不一致，判据恒偏向「本节点更多」，
 //     出现「每轮都在迁移但极差不见收敛／迁移条数与实际变化不一致」；
-//  3. 迁移中途失败立即中止，返回已完成的迁移条数（不吞错、不继续尝试其余 region）。
+//  3. 迁移中途失败的处理分两类（v2.0.9 R2 F1-b ③）：目标节点不可达时跳过该
+//     候选、继续用其余存活候选均衡本轮剩余 region（不整轮中止，避免一个失联
+//     节点把后续 region 的均衡全部挡住）；其余真实失败（数据/路由/持久化）
+//     仍立即中止并返回已完成的迁移条数（不吞错）；
+//  4. 若本轮所有远端候选都不可达（无任何可达目标），返回 errBalanceTargetsUnreachable：
+//     这是「本轮无工可做」的信号，供自动循环累计失败并退避，区别于上面的"整轮中止"。
 //
 // v2.0.9 B2（P2b）：自动路径（tick / 事件触发）额外受迁移冷却约束，见 balanceRun。
 func (e *Executor) balanceOnce() (int, error) {
@@ -767,10 +780,49 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 	}
 	counts := e.balanceRegionCounts()
 	migrated := 0
+	// v2.0.9 R2 F1-b（③）：本轮已判定「不可达」的候选节点集合。
+	//
+	// 旧实现只要迁移任一 region 失败就带错误整轮返回，于是某个节点宕机/失联后，
+	// 第一簇 region 撞上它就把整轮均衡终结——后续 region 在本轮全部得不到迁移，
+	// 偏斜只能靠下一 tick 再撞一次，表现为「spread 降一次就停摆」（P5 R2 现场
+	// 17→9 后长时间不动）。改为按候选粒度跳过：不可达节点移出本轮候选池，
+	// 其余 region 继续用存活候选均衡，直到收敛或达上限。
+	unreachable := make(map[string]bool, len(candidates))
+	// 已落定迁移在提交后失败（如增量广播打到旁路失联节点）的计数与末条错误，
+	// 本轮回工时统一打点：这类失败不影响真实进度，也不得算成目标不可达。
+	landedErrs := 0
+	var lastLandedErr error
+	defer func() {
+		if landedErrs > 0 {
+			log.Printf("sql: balance %d region(s) landed with post-commit sync error (round continues): %v",
+				landedErrs, lastLandedErr)
+		}
+	}()
 	for migrated < balanceMaxMigrationsPerRun {
-		// 目标 = 持有 region 数最少的存活节点（第一簇不做跨节点行数查询，用真实
-		// region 持有数近似负载；并列时取候选顺序第一个，结果稳定可复现）。
-		target, minRegions := pickBalanceTarget(candidates, counts)
+		live := candidates
+		if len(unreachable) > 0 {
+			live = make([]string, 0, len(candidates))
+			for _, c := range candidates {
+				if !unreachable[c] {
+					live = append(live, c)
+				}
+			}
+		}
+		if len(live) == 0 {
+			// 全部远端候选本轮均不可达：没有可迁目标，本地偏斜无法消解。
+			//
+			// 这里返回 errBalanceTargetsUnreachable 而非 nil，是为保留 P2a 的失败可见性：
+			// 自动均衡循环据此累计失败轮数并按指数退避拉开重试间隔（否则每 tick 都会
+			// 重新扫描+拨号失败空转，日志与 CPU 一起被拖垮）。注意这与 F1-b ③ 不矛盾：
+			// ③ 禁止的是"首个候选不可达就整轮中止、把后面 region 的均衡全挡住"，
+			// 而此处已无任何存活候选，本轮确实无工可做。
+			e.logBalanceRound(counts, counts[e.selfID], 0, "skip-all-targets-unreachable")
+			e.logBalanceSummary(migrated, counts, "target-unreachable")
+			return migrated, errBalanceTargetsUnreachable
+		}
+		// 目标 = 存活且本轮可达的候选中持有 region 数最少的节点（第一簇不做跨节点
+		// 行数查询，用真实 region 持有数近似负载；并列时取候选顺序第一个，稳定可复现）。
+		target, minRegions := pickBalanceTarget(live, counts)
 		localCount := counts[e.selfID]
 		if localCount <= minRegions+balanceConvergedSpread {
 			e.logBalanceRound(counts, localCount, minRegions, "skip-no-spread")
@@ -792,18 +844,42 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 		cur := local[0]
 		e.logBalanceRound(counts, localCount, minRegions,
 			fmt.Sprintf("migrate-region:%d->%s", cur.rg.RegionID, target))
-		if err := e.migrateRegion(cur.rg, target); err != nil {
+		if merr := e.migrateRegion(cur.rg, target); merr != nil {
 			// 迁移可能在路由切换之后才失败（如增量广播时对端不可达）：以路由实际归属
 			// 判断该条是否已落定，保证返回的已迁移条数与真实进度一致。
+			landed := false
 			if now, ok := e.router.FindRegion(cur.rg.RegionID); ok && now.Node == target {
+				landed = true
 				migrated++
 				counts[e.selfID]--
 				counts[target]++
 				// v2.0.9 B2（P2b）：已落定的迁移同样计入冷却历史。
 				e.noteRegionMigrationLocked(cur.rg.RegionID, time.Now())
+				local = local[1:]
 			}
+			// F1-b ③ 归因收紧：只有「目标端交互阶段（REGION_PUSH）」的失败才可能
+			// 代表目标节点不可达。提交后的增量广播打到旁路失联节点、写盘失败等
+			// 都属于非目标原因，一旦按目标不可达处理，就会把存活候选逐轮摘掉，
+			// 均衡反而更早停摆（P5 R2 的"降一次就停"翻版）。
+			if isMigrateTargetUnreachable(merr) {
+				// 该候选后续必然继续失败：移出本轮候选池后继续均衡其余 region
+				// （landed 时本地条目已消耗，未 landed 时保留条目由存活候选重试），
+				// 不得整轮中止。打点按节点限频（F1-b ②），避免每 tick 刷一条。
+				e.logNodeUnreachableRateLimited("balance-migrate", target, cur.rg.RegionID, merr)
+				unreachable[target] = true
+				continue
+			}
+			if landed {
+				// 迁移已在目标端生效（路由已切换），失败发生在落地之后（如广播）：
+				// 真实进度已推进，不得整轮中止把后续 region 的均衡全部挡住。
+				landedErrs++
+				lastLandedErr = merr
+				continue
+			}
+			// 未落定的非不可达失败（数据/路由/持久化）：沿用既有语义——记录已落定
+			// 条目后立即中止并返回错误，不吞错、不继续尝试其余 region。
 			e.logBalanceSummary(migrated, counts, "migrate-error")
-			return migrated, err
+			return migrated, merr
 		}
 		migrated++
 		counts[e.selfID]--
@@ -1024,7 +1100,9 @@ func pickBalanceTarget(candidates []string, counts map[string]int) (string, int)
 // min/max=全部计数节点 region 数的最小 / 最大值；spread=**全局极差** max-min；
 // local_gap=本节点与最小值之差；converged=spread <= balanceConvergedSpread。
 // reason 取值：converged（已收敛）/ max-migrations（达单轮上限）/
-// migrate-error（迁移失败中止）/ no-local-candidate（无可迁条目）。
+// migrate-error（真实迁移失败中止）/ no-local-candidate（无可迁条目）/
+// migration-cooldown（剩余条目全在冷却窗口）/ target-unreachable（本轮候选
+// 全部不可达，按 F1-b ③ 跳过退出）。
 // 与 logBalanceRound 一样只读内存计数，不改变均衡判定与迁移行为。
 func (e *Executor) logBalanceSummary(migrated int, counts map[string]int, reason string) {
 	names := make([]string, 0, len(counts))
@@ -1206,7 +1284,7 @@ func (e *Executor) migrateRegion(rg sharding.RegionInfo, target string) error {
 	}
 	// 装载目标节点（迁移期间源节点路由不变，读写不中断）
 	if err := e.mgr.PushRegion(target, rg, rows, regions, e.selfID); err != nil {
-		return err
+		return &errMigrateTargetError{target: target, rid: rg.RegionID, cause: err}
 	}
 	// 迁移完成：切换路由归属并落盘（后续读写转发目标节点）
 	if err := e.router.SetRegionNode(rg.RegionID, target); err != nil {

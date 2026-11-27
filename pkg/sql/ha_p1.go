@@ -26,9 +26,13 @@ package sql
 //     见 failoverRegion 条件判断），零回归。
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sort"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/zhengkuanhua/openxdb/pkg/cluster"
 	"github.com/zhengkuanhua/openxdb/pkg/sharding"
@@ -52,6 +56,172 @@ func (e *Executor) holdsRegion(rg sharding.RegionInfo, target string) (bool, err
 		return e.holdsChecker(rg, target)
 	}
 	return e.regionHoldsLocalTarget(rg, target)
+}
+
+// errNodeUnreachableError 表示持有校验的目标节点「联系不上」（网络/传输层失败）。
+//
+// v2.0.9 R2 F1-b（D4.5 §11 R2/R4 FAIL）：旧实现把远端扫描失败一律折成
+// (false, nil)「未持有」，于是「暂时联系不上」被当成「数据不在那里」——
+// failover 把可达但失联的候选判成无副本、副本补齐把失联节点踢出持有者集合、
+// 均衡把不可达目标当成可迁移目标，最终结果与真实副本分布不符。
+//
+// 本错误类型把两个语义彻底分开：
+//   - 不可达：以 error 形式上抛，调用方可据此跳过候选、冷却重试；
+//   - 未持有：仍以 (false, nil) 表达，属于正常结论而非故障。
+type errNodeUnreachableError struct {
+	node  string
+	rid   storage.ID
+	cause error
+}
+
+func (e *errNodeUnreachableError) Error() string {
+	return fmt.Sprintf("sql: node %s unreachable (holds check of region %d): %v", e.node, e.rid, e.cause)
+}
+
+// Unwrap 保留底层传输错误，便于调用方用 errors.Is/As 判断超时、拒绝连接等原因。
+func (e *errNodeUnreachableError) Unwrap() error { return e.cause }
+
+// errNodeUnreachable 构造「节点不可达」错误（rid 仅用于日志定位 region）。
+func errNodeUnreachable(node string, rid storage.ID, cause error) error {
+	return &errNodeUnreachableError{node: node, rid: rid, cause: cause}
+}
+
+// isNodeUnreachable 判定错误是否为「节点不可达」（区别于「未持有该 region」）。
+func isNodeUnreachable(err error) bool {
+	var ue *errNodeUnreachableError
+	return errors.As(err, &ue)
+}
+
+// unreachableLogWindow 不可达打点的按节点限频窗口（F1-b ②）。
+//
+// 取值依据（P5 R2 现场）：失联节点会在每轮 failover 重指派、均衡、副本补齐里
+// 各探测一次，3s 的 tick 节奏下同一节点一分钟能刷出 20+ 条同样内容的日志，把
+// 真实信号淹没。窗口内同 scope+节点只输出首条明细，其余逐条计数、下次窗口
+// 产出时一次性带出抑制条数。
+const unreachableLogWindow = 30 * time.Second
+
+// unreachableLogState 限频状态：按 scope+本节点+目标节点记录上次打点时间、
+// 已输出条数与窗口内抑制条数。
+var unreachableLogState = struct {
+	mu         sync.Mutex
+	last       map[string]time.Time
+	count      map[string]int
+	suppressed map[string]int
+}{
+	last:       map[string]time.Time{},
+	count:      map[string]int{},
+	suppressed: map[string]int{},
+}
+
+// unreachableLogKey 限频键：同一目标节点在不同 scope（holds / balance-migrate）
+// 各自独立限频，便于从日志分辨是哪条链路在探测不可达节点。
+func (e *Executor) unreachableLogKey(scope, node string) string {
+	return scope + "|" + e.selfID + "|" + node
+}
+
+// logNodeUnreachableRateLimited 按节点限频输出不可达打点，返回本次是否实际输出。
+func (e *Executor) logNodeUnreachableRateLimited(scope, node string, rid storage.ID, cause error) bool {
+	key := e.unreachableLogKey(scope, node)
+	now := time.Now()
+	unreachableLogState.mu.Lock()
+	if last, ok := unreachableLogState.last[key]; ok && now.Sub(last) < unreachableLogWindow {
+		unreachableLogState.suppressed[key]++
+		unreachableLogState.mu.Unlock()
+		return false
+	}
+	suppressed := unreachableLogState.suppressed[key]
+	unreachableLogState.suppressed[key] = 0
+	unreachableLogState.last[key] = now
+	unreachableLogState.count[key]++
+	unreachableLogState.mu.Unlock()
+	log.Printf("sql: node unreachable scope=%s node=%s rid=%d window=%s suppressed_since_last=%d: %v",
+		scope, node, rid, unreachableLogWindow, suppressed, cause)
+	return true
+}
+
+// unreachableLogCount 返回 scope+目标节点已实际输出的打点条数（测试观测用）。
+func (e *Executor) unreachableLogCount(scope, node string) int {
+	key := e.unreachableLogKey(scope, node)
+	unreachableLogState.mu.Lock()
+	defer unreachableLogState.mu.Unlock()
+	return unreachableLogState.count[key]
+}
+
+// resetUnreachableLog 清空限频状态与计数（测试隔离用）。
+func resetUnreachableLog() {
+	unreachableLogState.mu.Lock()
+	unreachableLogState.last = map[string]time.Time{}
+	unreachableLogState.count = map[string]int{}
+	unreachableLogState.suppressed = map[string]int{}
+	unreachableLogState.mu.Unlock()
+}
+
+// unreachableTransportMarkers 传输层不可达的错误文本特征。
+//
+// Go net 包在不同平台/场景下的措辞不一致：Windows 拒绝连接为 connectex，
+// Linux 为 connection refused，超时为 i/o timeout，对端异常关闭为
+// broken pipe / connection reset，路由层为 network is unreachable。
+// 均衡迁移等公共路径拿到的错误来自 cluster 客户端（短连接 dial），只能按
+// 特征归类，故集中在此维护一份，避免各处散落字符串判断。
+var unreachableTransportMarkers = []string{
+	"dial tcp",
+	"connectex",
+	"connection refused",
+	"no route to host",
+	"i/o timeout",
+	"connection reset",
+	"broken pipe",
+	"network is unreachable",
+	"host is down",
+}
+
+// isTargetUnreachable 判定错误是否属于「目标节点联系不上」：
+// 本包显式构造的不可达错误，或底层拨号/传输失败特征。
+// 供 balanceRun 等公共路径在拿不到类型化错误时按候选粒度跳过使用。
+func isTargetUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isNodeUnreachable(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, m := range unreachableTransportMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// errMigrateTargetError 标记「迁移在目标端交互阶段（REGION_PUSH）失败」，
+// 用于把不可达归因到具体的迁移目标节点（v2.0.9 R2 F1-b ③ 归因收紧）。
+//
+// 背景：migrateRegion 的后半段（切路由、落盘、增量广播）与目标端无关，
+// 广播打到旁路失联节点同样会返回含 connectex/connection refused 的错误。
+// 若在 balanceRun 里只按错误文本判「目标不可达」，被摘掉的会是存活候选，
+// 均衡因此更早停摆。包装后只有本类型才参与不可达判定。
+type errMigrateTargetError struct {
+	target string
+	rid    storage.ID
+	cause  error
+}
+
+func (e *errMigrateTargetError) Error() string {
+	return fmt.Sprintf("sql: migrate region %d to node %s failed at push stage: %v", e.rid, e.target, e.cause)
+}
+
+// Unwrap 保留底层错误，便于调用方按传输特征归类或 errors.Is 判断。
+func (e *errMigrateTargetError) Unwrap() error { return e.cause }
+
+// isMigrateTargetUnreachable 判定失败是否属于「迁移目标节点不可达」：
+// 必须是目标端推送阶段失败，且底层错误呈现不可达特征。
+func isMigrateTargetUnreachable(err error) bool {
+	var me *errMigrateTargetError
+	if !errors.As(err, &me) {
+		return false
+	}
+	return isTargetUnreachable(me.cause)
 }
 
 // failoverTargetPlan 单轮 failover 的目标选择计划（v2.0.9 R2 F1-a）。
@@ -408,6 +578,15 @@ func (e *Executor) failoverRegionP1Plan(rg sharding.RegionInfo, downID string, p
 			log.Printf("sql: failover skip candidate %s for region %d: %v", target, rg.RegionID, err)
 			continue
 		}
+		if isNodeUnreachable(err) {
+			// F1-b ①：候选节点不可达——不是「未持有」，也不是需要整轮报错的
+			// 致命错误，只跳过该候选继续找可达副本；明细已在持有校验处按节点
+			// 限频打过点（F1-b ②），此处不重复刷。
+			if firstRealErr == nil {
+				firstRealErr = err
+			}
+			continue
+		}
 		if firstRealErr == nil {
 			firstRealErr = err
 		}
@@ -532,7 +711,9 @@ func (e *Executor) tryFailoverTargetP1(rg sharding.RegionInfo, downID, target st
 
 // regionHoldsLocalTarget 判断 target 节点是否真实持有 region rg 键空间数据。
 // target == 本节点：直接 regionHoldsLocal；否则经 QUERY_REQ 扫描远端键空间。
-// 返回 (true, nil) 表示持有；(false, nil) 表示未持有（不视为错误）。
+// 返回 (true, nil) 表示持有；(false, nil) 表示未持有（不视为错误）；
+// 远端联系不上返回 isNodeUnreachable 错误——v2.0.9 R2 F1-b 起「不可达」不再
+// 折算成「未持有」，避免把失联误判成无副本。
 func (e *Executor) regionHoldsLocalTarget(rg sharding.RegionInfo, target string) (bool, error) {
 	if target == e.selfID {
 		return e.regionHoldsLocal(rg)
@@ -544,9 +725,11 @@ func (e *Executor) regionHoldsLocalTarget(rg sharding.RegionInfo, target string)
 	}
 	pairs, err := e.scanRegionRows(target, start, end)
 	if err != nil {
-		// 远端不可达/扫描失败：保守视为未持有（跳过该候选）。
-		log.Printf("sql: holds check scan failed node=%s rid=%d: %v", target, rg.RegionID, err)
-		return false, nil
+		// 远端不可达/扫描失败：与「未持有」严格区分（F1-b ①），
+		// 调用方按「节点联系不上」处理（跳过候选 / 冷却重试 / 上抛真错误）。
+		// 打点按节点限频（F1-b ②），避免失联节点在每轮探测里刷屏。
+		e.logNodeUnreachableRateLimited("holds", target, rg.RegionID, err)
+		return false, errNodeUnreachable(target, rg.RegionID, err)
 	}
 	return len(pairs) > 0, nil
 }
