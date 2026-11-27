@@ -9,7 +9,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/zhengkuanhua/openxdb)](https://github.com/zhengkuanhua/openxdb)
 [![GitHub issues](https://img.shields.io/github/issues/zhengkuanhua/openxdb)](https://github.com/zhengkuanhua/openxdb)
 
-OpenXDB 是从零自研的单机/分布式关系型数据库内核（Go + RocksDB），定位于学习与工程实践并重的开源数据库项目。内核自底向上实现了基于 RocksDB（cgo）的存储引擎、追加式 WAL、快照隔离事务与带二级索引的 SQL 子集，并在此基础上完整交付复制、分片、多节点集群、分布式 2PC 写、HA 故障转移、分布式事务（TSO + 分布式快照隔离）、备份恢复与 PITR、客户端驱动（JDBC/Python）、运维工具链、认证权限（审计 + RBAC）与生态导出（JSON/Parquet）等能力，当前版本 **v1.19.0**。
+OpenXDB 是从零自研的单机/分布式关系型数据库内核（Go + RocksDB），定位于学习与工程实践并重的开源数据库项目。内核自底向上实现了基于 RocksDB（cgo）的存储引擎、追加式 WAL、快照隔离事务与带二级索引的 SQL 子集，并在此基础上完整交付复制、分片、多节点集群、分布式 2PC 写、HA 故障转移、分布式事务（TSO + 分布式快照隔离）、备份恢复与 PITR、客户端驱动（JDBC/Python）、运维工具链、认证权限（审计 + RBAC）与生态导出（JSON/Parquet）等能力，当前版本 **v2.0.9**（本地版本常量与文档状态同步完成，**未打 tag、未推送**，tag 与双端发布另行授权）。
 
 ## 快速开始
 
@@ -265,6 +265,8 @@ Protocol / CLI (REPL · TCP server · JDBC/Python 驱动 · MySQL wire protocol 
 **v2.0.3（2026-11-25 发布）**：**补丁发布，修显式 region 视图缺失被误判为本机归属** —— v2.0.2 三机替换后复验暴露：纯转发节点重启后本地路由视图缺新表 region，旧逻辑把「视图里查不到」当作「表未切分的隐式单 region」，写请求落本地后被节点级归属 fence 拒为 `ownership revoked`，归因错向且重新授权解不开。修复以 `ImplicitRegionBit` 按 ID 位区分隐式/显式，新增 `ErrRegionViewMissing` 与写路径 `decideWriteRoute`，缺视图时异步拉权威视图自愈，无法补则明确报 `REGION_NOT_ASSIGNED`。合并 v2.0.2 未发布内容一并发布；`--tso-lease`、`ha_quorum` 等开关默认值不变。
 
 **v2.0.4（2026-11-25 发布）**：**补丁发布，根治未切分表（隐式整表 region）归属从未广播** —— 隐式 region 归属此前只存在于 owner 本机内存、从不落盘也不广播，导致集群内每个节点都认为整表归自己，纯转发节点写未切分表恒报 `region N missing from local route view (forward-only node)` 且无任何通道自愈。本版把归属改为**可派生 + 随权威视图下发**：按节点 ID 字典序最小者确定性派生（候选含本机，多节点结论一致），经 `REGION_PUSH` 独立字段 `implicit_routes` 同步，接收端只写内存映射并走 2PC 转发；学到归属前一律报 `REGION_NOT_ASSIGNED` 并异步补视图，绝不静默落本地。同时修掉写路径在 `epochMu` 上重入自死锁（`ForwardOnlyNode` 改原子镜像 + `TryLock`）。无配置变更、无数据迁移。
+
+**v2.0.5 ~ v2.0.9（2026-11-25 ~ 2026-11-27 补丁迭代，v2.0.9 为当前本地发布候选）**：v2.0.5 收口 v2.0.4「写完失败再拉视图」残留；v2.0.6 根治三机分片演示暴露的 `SPLIT REGION` 派生态缺陷；v2.0.7 承接 v2.0.6 做结构性根治；v2.0.8 修复写读路径上的分片回归（已完成 tag）；**v2.0.9 只修 B1/B2/B3 三项**——① B1 `localRegionLoad` 跨 segment 候选按 `regionID` 去重，消除 `BALANCE` 报 `region not local`；② B2 自动均衡默认开启（`EnableDefaultAutoBalance`，周期 `DefaultAutoBalanceInterval`=3s，由 `db.StartCluster` 装配，`HandleNodeUp` / `FailoverDownNode` 尾部异步触发，迁移冷却 5 分钟 / 同一 region 上限 2 次，失败退避 60s），关闭方式 `SET auto_balance = off`、周期 `SET auto_balance_interval = <毫秒>`；③ B3 均衡日志 `spread` 统一为全局极差口径（`balanceCountSpan` 与收敛判定同源常量）。**v2.0.9 未打 tag、未推送**，三机真机复验结论见 `docs/D4_5_ha_quorum_gray_report.md` §11，版本明细以 `CHANGELOG.md` 为准。
 
 ### 完整特性
 

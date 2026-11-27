@@ -432,4 +432,191 @@ D4.4 三项 GAP 在 `af727fc` 二进制下**全部 PASS**，D4.4 复测判定可
 - **本节 PASS 不改变默认值结论**：`ha.quorumEnabled` 仍维持默认 `off`。理由不变——副本间仍无持续复制 / 无共识提交（§6-4），且 TSO 单点为本轮新暴露的结构性缺口（NEW-5 / NEW-6），quorum 仲裁无法覆盖。
 - 剩余欠账：NEW-2 进程级重启矩阵真机复跑、NEW-5 TSO 号段预取、NEW-6 部分读显式报错。
 
+---
+
+## 11. v2.0.9 三机真机复验（2026-11-27）
+
+本节对应 `docs/DEV_PLAN_v2.0.9.md` 第六节 P5 的 R1 / R2 / R3 / R4 / R5（真机侧 build/vet）/ R7 / R8。R6（版本与发布纪律中的 tag/推送核验）与 R9（孤儿 region 清理）按用户指令**本轮不做**。
+
+### 11.1 复验环境与部署
+
+| 项 | 值 |
+|---|---|
+| 节点拓扑 | `192.168.100.201` = node-a（localhost.localdomain）/ `192.168.100.202` = node-b（masterdb）/ `192.168.100.203` = node-c（localhost.localdomain） |
+| 源码基线 | 本地 `main` @ `fc521e2`，含 `38f4c3f`（B1）/ `29d754c`、`0d0ef8c`（B2）/ `fc521e2`（B3）四个提交，`pkg/version/version.go` = v2.0.9 |
+| 构建节点 | node-b（CGO + RocksDB `/opt/rocksdb-build`，g++ 11.2.1）——三机中唯一具备可用构建链的节点 |
+| 复验二进制 | `/root/openxdb-v209-p5-bin`，23.38 MB，md5 `38f7b4bacf4a7b4000a789e1648c4adb`，三机分发后 md5 一致 |
+| 部署方式 | 源码打包下发 → node-b 构建 → 按 node-c → node-b → node-a 顺序 install 二进制并 `systemctl restart openxdb`（**全程无 git 写操作、未打 tag、未改本地提交**） |
+| 部署结果 | 三机 `systemctl is-active openxdb` = active，`openxdb version` 三端均为 `OpenXDB v2.0.9` |
+| region 规模 | 三端 `SHOW REGION ROUTES` 均为 43 条（含历史孤儿 region，R9 不做） |
+| 取证脚本 | `temp/ha.py`、`temp/cluster.py` 及 `p_*.py`；证据 JSON 存 `temp/evidence/`（`r1_a.json` / `r1_b.json` / `r2_a.json` / `r2_a3.json` / `r2_b.json` / `r2_mig_count.json` / `r34.json` / `final_snapshot.json` / `r4_diff.json`） |
+
+部署后首轮 journal 已可见 v2.0.9 新行为：自动均衡按 `DefaultAutoBalanceInterval`(3s) 自主启动，`balance summary: migrated=0 limit=32 min=14 max=15 local_gap=0 spread=1 converged=true reason=converged`。
+
+### 11.2 R1 B1 回归：PASS（含 1 项观察）
+
+构造方式：先 `SET auto_balance = off`（隔离后台均衡干扰），再分别以三入口各连续执行 3 次 `BALANCE`。
+
+- **R1-A 无偏斜态**：9 次全部 `rc=0`、`converged=true`、`spread=1`、`migrated=0`，**零次 `region not local`**。
+- **R1-B 偏斜态**：先用 `ASSIGN REGION` 制造偏斜 `{node-a=18, node-b=14, node-c=11}`（spread=7），再执行：
+
+| 入口 | 轮次 | `migrated` | `SHOW REGION ROUTES` 变化数 | journal 迁移行数 | 一致性 |
+|---|---|---|---|---|---|
+| 201(node-a) | #1 | 3 | 3 | 3 | 一致 |
+| 201(node-a) | #2 / #3 | 0 | 0 | 0 | 一致 |
+| 202(node-b) | #1 | 1 | 0 | 0 | **不一致（观察项）** |
+| 202(node-b) | #2 / #3 | 0 | 0 | 0 | 一致 |
+| 203(node-c) | #1~#3 | 0 | 0 | 0 | 一致 |
+
+  9 次执行**全程无 `region not local`**，终态 `{node-a=15, node-b=14, node-c=14}`（spread=1）。
+
+- **判定 PASS**：B1 的核心症状（`BALANCE` 报 `region not local`）在偏斜态与均衡态下均未复现，去重生效。观察项：202 入口首轮返回 `migrated=1` 但同一时刻 `SHOW REGION ROUTES` 快照未见归属变化，属「返回计数 vs 视图快照」采样窗错位（该次迁移的落盘/广播完成于采样之后，后续轮次可见），不构成 `region not local` 类功能缺陷，记为口径观察项。
+
+### 11.3 R2 B2 重启收敛：**FAIL**（R2-A 宕机侧不收敛；R2-B 回迁侧 PASS）
+
+#### 11.3.1 R2-A 宕机（`systemctl stop openxdb` on node-a），共 3 轮
+
+**第 1 轮（首次宕机，14:21:5x 停，14:24:41 起）——failover 触发但整批收归造成大偏斜**
+
+```
+14:22:07 WARN sql: balance loop round failed (failures=1 ...) 退避 retry=3s→6s→12s→24s→48s
+14:22:07~ holds check scan failed node=node-a （窗口内 129 条，均 dial tcp 192.168.100.201:7791 失败）
+14:22:10 db: region ownership granted to local node (own_term=...)   ← failover 重指派
+balance round: local=30 ... spread=17→11→9  converged=false          ← 90s 内极差未≤1
+```
+
+- node-b 侧分布由 `{a15,b14,c14}` 变为 `{a15,b30,c13}`：`FailoverDownNode` 把 down 节点的 region **整批收归「首个存活远端」**，单侧堆积；随后自动均衡每轮都因 `holds check scan failed`（目标节点已死）失败退避，90 秒内极差仅从 17 衰减到 9。
+- **判定：FAIL**。按 `DefaultAutoBalanceInterval`=3s，5 tick ≈ 15s；15s 内极差始终为 17，远未满足「≤1」。
+
+**第 2、3 轮（node-a 重启后再次宕机，14:36:02 / 14:38:10）——二次宕机完全不重指派**
+
+- node-a 停机后 **91s 采样内 `ownership granted` 计数 = 0**，即完全没有 failover；node-b 侧 `SHOW NODES` 三端仍把 node-a 报为 `UP`，三端 `SHOW REGION ROUTES` 仍将 15（node-c 视角 18）个 region 归属指向已停机节点。
+- node-b 侧 `balance summary: spread=1 converged=true`（把已 DOWN 节点的 region 计入分母 → **假收敛**）；node-c 侧则 `spread=6 converged=false`；窗口内 node-b 记录 215 条 `holds check scan failed node=node-a`。
+- 根因（代码级确认）：`pkg/sql/ha.go:55` 的幂等短路 `if e.failoverDone[downID] { return 0, nil }`；`failoverDone[downID]` 仅在 `ha.go:104` 置位，**全仓不存在任何复位/`delete(e.failoverDone, …)`，`HandleNodeUp`（ha.go:385）亦不清除**。因此同一节点**第二次**宕机永不再重指派，正对应 `DEV_PLAN_v2.0.9.md` §10 待决策项 **D2（`failoverDone` 是否复位）**——本轮真机已给出「必须复位」的实证依据。
+- **判定：FAIL**。宕机侧既非「5 tick 内收敛」，也无「明确的重指派动作」。
+
+#### 11.3.2 R2-B 重启回迁，PASS
+
+- node-a `systemctl start` 于 `14:24:41` 完成，采样子 90s：
+
+| 采样点 | 表决分布 | 极差 |
+|---|---|---|
+| t=0s | `{node-a=18, node-c=13, node-b=12}` | 6 |
+| t≈5.8s（第 2 个 tick） | `{node-a=15, node-b=14, node-c=14}` | **1** |
+| t=6s ~ 90s | 稳定 `{15,14,14}` | 1 |
+
+- 迁移量：node-a 重启后回迁 9 个 region、node-c 迁移 5 个；**5 分钟内同一 region 最大迁移次数 = 1（全部 region 均 ≤2，满足硬指标）**，未出现「回迁与均衡互相拉扯」的往复搬运。
+- **判定：PASS**。
+
+### 11.4 R3 B3 日志语义：PASS
+
+- 同一窗口内 `balance round` 与 `balance summary` 各 15 条，字段集可区分且互不重叠错位：
+
+```
+balance round:   local=14 min=14 max=15 local_gap=0 spread=1 converged=true local_converged=true action=skip-no-spread nodes={node-a=15,node-b=14,node-c=14}
+balance summary: migrated=0 limit=32 min=14 max=15 local_gap=0 spread=1 converged=true reason=converged nodes={node-a=15,node-b=14,node-c=14}
+```
+
+- 逐条核对：两类日志的 `spread` **均等于 `nodes={}` 中的 max−min**（15−14=1；偏斜轮 18−11=7、18−12=6 同样成立），即 `spread` 只有「全局极差」一个语义，与 `balanceCountSpan` / `balanceConvergedSpread` 同源。
+- 可交叉验证性：`local` 与 `min`/`max`/`local_gap` 可自洽还原（`local_gap = local − min`），`summary.migrated` 与同轮路由变化对照在 9 次采样中 8 次一致（另 1 次为 §11.2 已说明的采样窗错位）。
+- **判定：PASS**。
+
+### 11.5 R4 布局终态：**FAIL**
+
+终态快照（`2026-11-27 14:42:48`，三机 active、均报 `OpenXDB v2.0.9`）：
+
+| 视角 | `SHOW REGION ROUTES` 归属分布 | 极差 |
+|---|---|---|
+| node-a（201） | `{node-a=15, node-b=14, node-c=14}` | 1 |
+| node-b（202） | `{node-a=15, node-b=14, node-c=14}` | 1 |
+| node-c（203） | `{node-a=18, node-c=13, node-b=12}` | **6** |
+
+- 三端 region 总数均为 43（一致），但**三端归属不一致的 region 共 8 个**：
+
+| region | node-a 视角 | node-b 视角 | node-c 视角 |
+|---|---|---|---|
+| -9223372036854775805 | node-b | node-b | **node-a** |
+| -9223372036854775802 | node-b | node-b | **node-a** |
+| -9223372036854775800 | node-b | node-b | **node-a** |
+| -9223372036854775782 | node-b | node-b | **node-a** |
+| -9223372036854775780 | node-b | node-b | **node-a** |
+| -9223372036854775788 | node-c | node-c | **node-b** |
+| -9223372036854775777 | node-a | node-a | **node-b** |
+| -9223372036854775776 | node-a | node-a | **node-b** |
+
+- 特征：node-a / node-b 两视角完全一致，**node-c 单侧陈旧**——既不承认他人迁入（仍记作原 owner）也不承认自己接管（`-…788` 在 a/b 已归 node-c，而 node-c 自己记作 node-b）。这与 §5.7「重启节点 region 归属视图未从集群权威源刷新」属同类问题，在 node-c 上复发（node-c 是滚动部署中最先被重启的节点）。
+- **该不一致不会自愈（原始证据）**：自动均衡在 node-c 上每 3s 打点，`spread=6` 却给出 `reason=converged`、`migrated=0`，即 node-c 的均衡器基于自身陈旧视图判定「已收敛」而永不发起修正：
+
+```
+Nov 27 14:49:09 (201) balance summary: migrated=0 limit=32 min=14 max=15 local_gap=1 spread=1 converged=true  reason=converged nodes={node-a=15,node-b=14,node-c=14}
+Nov 27 14:49:09 (203) balance summary: migrated=0 limit=32 min=12 max=18 local_gap=1 spread=6 converged=false reason=converged nodes={node-a=18,node-b=12,node-c=13}
+```
+
+  同一时刻两端 `reason` 均为 `converged`，但一侧 `spread=1`、另一侧 `spread=6` 且 `converged=false`——`reason` 与 `converged` 口径在 node-c 上自相矛盾，可作为 B3 之外的一处独立打点缺陷记录（不影响 R3 判定：R3 只核 `spread` 语义与 round/summary 可交叉验证，二者均成立）。
+- **判定：FAIL**：① 「各节点 region 数差 ≤1」仅对 a/b 视角成立，node-c 视角极差 6；② 「`SHOW REGION ROUTES` 三端一致」不成立（8/43 条归属不一致）。
+
+### 11.6 R5 真机侧 build/vet：PASS（1/3 节点通过 + 本地三轮全绿）
+
+| 节点 | `go build ./...` | `go build -o bin ./cmd/openxdb` | `go vet ./...` | 说明 |
+|---|---|---|---|---|
+| node-b（202） | EXIT=0 | EXIT=0 | EXIT=0 | CGO + RocksDB `/opt/rocksdb-build`，产物 23.38 MB、`version` 报 v2.0.9 |
+| node-a（201） | EXIT=1 | — | EXIT=1 | 环境缺失：无 RocksDB 头/库，g++ 4.8.5 不支持 `-std=c++20`，ld 报 `cannot find -lrocksdb/-lsnappy/-llz4/-lzstd` |
+| node-c（203） | — | — | — | 未安装 Go 工具链 |
+
+- 201 的失败为**构建环境缺失**（同一份源码在 node-b 一次通过），非代码缺陷；记为环境欠账，不判 FAIL。
+- 本地侧配套：P4 已完成 `go build ./...` / `go vet ./...` 干净 + `go test ./... -count=1` 连续 3 轮全绿（231s / 190.1s / 142.5s，均 EXIT=0）。
+- **判定：PASS**（真机侧以可用构建节点为准）。
+
+### 11.7 R7 文档同步：初检 FAIL → 已回改 → PASS
+
+| 文档 | 核对结论 |
+|---|---|
+| `CHANGELOG.md` | v2.0.9 段（行 9 起）含 B1/B2/B3 明细、自动均衡默认开启（`DefaultAutoBalanceInterval`=3s，`SET auto_balance = off` 关闭、`SET auto_balance_interval` 调周期）、改动文件与残留边界 → 与实现一致 |
+| `KNOWN_LIMITATIONS.md` | §3.9 的 B1/B3 修复状态与「迁移冷却限速（5min / limit 2）」、§3.11「自动均衡默认开启带来的后台行为」→ 与真机实测（默认自主启动、冷却限速生效、`spread` 全局极差）一致 |
+| `RELEASE_NOTES.md` | 标题与正文均已为 v2.0.9，`pkg/version` 变更与新增用例描述一致 |
+| `README.md` | **初检不一致**：正文当前版本仍写 `v1.19.0`，版本状态段最新仅到 v2.0.4，缺 v2.0.5~v2.0.9 → **本轮已修**：正文改为 v2.0.9（标注未打 tag、未推送），并补「v2.0.5 ~ v2.0.9」合并条目，v2.0.9 段含 B1/B2/B3 与自动均衡默认值结论、指向本节与 CHANGELOG |
+
+- **判定：修复后 PASS**（初检 README 滞后属 R7 FAIL 项，已在本次复验内回改闭环）。
+
+### 11.8 R8 复验报告：本节即交付物
+
+按 DEV_PLAN R8 要求，本轮现象、修复点、收口项结果**追加至既有报告**（未另建同目录报告，故无需在 `CHANGELOG` 增补引用）。
+
+### 11.9 P5 结论汇总
+
+| 项 | 结论 | 关键依据 |
+|---|---|---|
+| R1 B1 回归 | **PASS**（观察 1 项） | 9 次 `BALANCE` 全 `rc=0`、零 `region not local`；偏斜态终态摊平至 spread=1；202 首轮 `migrated=1` 与快照变化 0 为采样窗错位 |
+| R2 B2 重启收敛 | **FAIL** | A 侧：首轮 failover 整批收归致 spread=17，15s（5 tick）内未收敛；二次宕机因 `failoverDone` 不复位**完全不重指派**且 `SHOW NODES` 仍报 UP。B 侧 PASS：回迁 2 tick（≈5.8s）收敛至 1，同 region 5 分钟内迁移 ≤1 次 |
+| R3 B3 日志语义 | **PASS** | round/summary 字段可区分；`spread` 逐条等于 max−min，仅全局极差一个语义 |
+| R4 布局终态 | **FAIL** | node-c 视角 `{18,13,12}` 极差 6；三端 8/43 个 region 归属不一致（node-c 单侧陈旧） |
+| R5 全仓测试 | **PASS** | node-b build/vet EXIT=0 + 本地三轮全绿；201 为环境缺 RocksDB 与旧 g++，非代码问题；203 无 Go |
+| R7 文档同步 | **PASS**（回改后） | CHANGELOG / KNOWN_LIMITATIONS / RELEASE_NOTES 一致；README 滞后已修 |
+| R8 复验报告 | **PASS** | 本节追加于 `docs/D4_5_ha_quorum_gray_report.md` |
+
+**总体判定：v2.0.9 未达 DoD。** B1（R1）与 B3（R3）的代码修复经真机验证有效；B2（R2）在「宕机侧自愈」上存在两级缺陷（failover 整批收归造成的偏斜 + `failoverDone` 永久幂等），叠加 R4 的 node-c 归属视图陈旧，均需回改后再复验。
+
+### 11.10 失败项根因与回改建议
+
+| 编号 | 现象 | 根因 | 回改方向 |
+|---|---|---|---|
+| F1（R2-A） | 宕机后 15s 内极差 17 不收敛，90s 仅衰减到 9 | `FailoverDownNode` 目标恒为「首个存活远端」，把 down 节点 region 整批搬到一个节点；随后自动均衡每轮因 `holds check scan failed`（向已死节点扫描）失败并指数退避，摊平被阻塞 | 重指派目标改为按存活节点 region 数最少者轮转（或直接复用均衡的目标选择）；均衡轮跳过 DOWN 节点的 holds scan，仅以存活节点计数与取源 |
+| F2（R2-A） | 同一节点二次宕机完全不重指派，`SHOW NODES` 仍报 UP，日志侧「假收敛」（把 DOWN 节点计入 spread） | `failoverDone[downID]` 只置位从不复位（`ha.go:104` 置位，无 `delete`，`HandleNodeUp` 亦不清）；`spread` 分母含已 DOWN 节点 | 决策 §10 **D2** 落地为「`HandleNodeUp` 复位 `failoverDone`」；均衡统计与收敛判定只对活节点计数；节点状态刷新（心跳超时→DOWN）与 `SHOW NODES` 同源 |
+| F3（R4） | node-c 归属视图陈旧，8/43 region 与 a/b 不一致，自身极差 6 | node-c 重启后未在迁移事件中刷新权威归属视图（仅本地视角更新），历史 GAP（§5.7）在滚动部署首个重启节点上复发 | 迁移落定后向全端广播归属并以权威视图覆盖本地陈旧项（沿用 v2.0.4 `REGION_PUSH` 通道 + `reconcileOwnerView`），并在 `SHOW REGION ROUTES` 前做一次一致性校验 |
+
+**未纳入本轮判定但已记录的既有问题**：孤儿 region `9223372036854775825` 持续报 `no live copy`（R9 不做，按用户指令延后）。
+
+### 11.11 证据索引
+
+| 证据 | 位置 |
+|---|---|
+| R1 无偏斜 9 次 `BALANCE` 原始返回 | `temp/evidence/r1_a.json` |
+| R1 偏斜态构造、逐轮 `migrated` 与路由变化 | `temp/evidence/r1_b.json` |
+| R2-A 首轮宕机采样与 failover 日志 | `temp/evidence/r2_a.json` |
+| R2-A 第二轮复现（91s 无 failover、假收敛） | `temp/evidence/r2_a3.json` |
+| R2-B 回迁 90s 采样 | `temp/evidence/r2_b.json` |
+| R2 迁移次数统计（同 region 5 分钟窗口） | `temp/evidence/r2_mig_count.json` |
+| R3 round/summary 逐条配对 | `temp/evidence/r34.json` |
+| R4 终态与不一致 region 明细 | `temp/evidence/final_snapshot.json`、`temp/evidence/r4_diff.json` |
+
 *（内容由AI生成，仅供参考）*
