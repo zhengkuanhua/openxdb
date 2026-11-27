@@ -35,8 +35,10 @@ const regionProbeTimeout = 300 * time.Millisecond
 //   - 数据源 = 存活节点 + 本节点中该 region 键空间行数最多的副本（最全数据）；
 //   - 推送（REGION_PUSH）+ 本节点路由归属更新 + 落盘。
 //
-// 幂等：同一 down 节点仅处理一次（failoverDone 去重；心跳回调与读路径并发
-// 触发时由 failoverMu 串行化）；重复调用对已完成重指派的节点直接返回 0。
+// 幂等：完成记录按「down 节点 + clusterEpoch」去重（failoverDone 存完成时的
+// 代次，v2.0.9 R2 F2-a / D2）。同一代次内重复触发直接返回 0（心跳回调与读路径
+// 并发时另由 failoverMu 串行化）；代次前进后允许重新处理；节点回 UP 且回迁
+// 成功时由 HandleNodeUp 复位该记录，因此同一节点二次/三次宕机仍会被重新重指派。
 func (e *Executor) FailoverDownNode(downID string) (int, error) {
 	if e.mgr == nil {
 		return 0, nil
@@ -51,9 +53,12 @@ func (e *Executor) FailoverDownNode(downID string) (int, error) {
 		return 0, err
 	}
 	if e.failoverDone == nil {
-		e.failoverDone = map[string]bool{}
+		e.failoverDone = map[string]uint64{}
 	}
-	if e.failoverDone[downID] {
+	// v2.0.9 R2 F2-a（D2）：幂等键 = down 节点 + 当前 clusterEpoch。
+	// 同代次已完成 → 直接返回 0（重复搬迁防护）；代次前进 → 视为新的一次
+	// 宕机处理窗口，允许重新重指派（failoverDone 不再是一辈子的布尔）。
+	if e.failoverDoneAtLocked(downID) {
 		return 0, nil
 	}
 	// B1（D4.5 §6 第 1 项）：上次因"无存活副本"未能完整重指派时，冷却窗口内
@@ -105,7 +110,10 @@ func (e *Executor) FailoverDownNode(downID string) (int, error) {
 		}
 		return moved, firstErr
 	}
-	e.failoverDone[downID] = true
+	// v2.0.9 R2 F2-a（D2）：记录"该 down 节点在本代次内已完成重指派"——
+	// 值为完成时的 clusterEpoch，作为幂等键；epoch 源未装配（单机/旧路径）
+	// 时记 0，语义退化为"同节点一次"，复位入口仍在（HandleNodeUp）。
+	e.failoverDone[downID] = e.clusterTermForRouteSync()
 	e.clearB1RetryAt(downID)
 	// v2.0.9 B2（P2a）：重指派把 down 节点的 region 整批收归到"首个存活远端"，
 	// 天然造成一侧多一侧少；此处异步触发一次均衡，使布局自愈不依赖人工 BALANCE。
@@ -113,6 +121,48 @@ func (e *Executor) FailoverDownNode(downID string) (int, error) {
 		e.triggerAutoBalance("failover-down-node:" + downID)
 	}
 	return moved, firstErr
+}
+
+// failoverDoneAtLocked downID 的重指派完成记录是否仍命中当前 clusterEpoch（幂等短路判据）。
+// 调用方必须持有 e.failoverMu（FailoverDownNode 主体路径即持锁调用）。
+func (e *Executor) failoverDoneAtLocked(downID string) bool {
+	doneEpoch, ok := e.failoverDone[downID]
+	if !ok {
+		return false
+	}
+	// 同代次内已完成：挡住乱序心跳 / 读路径的重复触发（不重复搬迁）。
+	// 代次前进说明集群已换届，上一代次的完成记录不再代表"本次宕机已处理"。
+	return doneEpoch == e.clusterTermForRouteSync()
+}
+
+// failoverDoneEpoch 返回 downID 的完成记录及是否命中当前代次（观测/测试用，自取锁）。
+func (e *Executor) failoverDoneEpoch(downID string) (uint64, bool) {
+	e.failoverMu.Lock()
+	defer e.failoverMu.Unlock()
+	doneEpoch, ok := e.failoverDone[downID]
+	if !ok {
+		return 0, false
+	}
+	return doneEpoch, doneEpoch == e.clusterTermForRouteSync()
+}
+
+// resetFailoverDone 复位 nodeID 的重指派完成记录（v2.0.9 R2 F2-a / D2 的复位点）。
+// 仅在 HandleNodeUp 回迁成功后调用：节点已回 UP 并接回数据，上一轮 failover 的
+// 完成记录不再有防护意义，若不复位则同一节点二次/三次宕机会被永久短路
+// （P5 R2 复验二三轮 granted=0 即该缺陷）。自取 failoverMu，调用方不得持锁。
+// 返回是否确有复位（无记录时为 false，便于区分"首次 UP"与"回迁后复位"）。
+func (e *Executor) resetFailoverDone(nodeID string) bool {
+	e.failoverMu.Lock()
+	defer e.failoverMu.Unlock()
+	doneEpoch, ok := e.failoverDone[nodeID]
+	if !ok {
+		return false
+	}
+	delete(e.failoverDone, nodeID)
+	// 打点：复位是"恢复重指派能力"的唯一动作，运维需要能按节点追溯。
+	log.Printf("sql: failover done reset node=%s done_epoch=%d cluster_epoch=%d",
+		nodeID, doneEpoch, e.clusterTermForRouteSync())
+	return true
 }
 
 // failoverRegion 将单个 region 从 down 节点重指派到存活节点（见 FailoverDownNode）。
@@ -388,6 +438,8 @@ func (e *Executor) nodeDownReason(nodeID string) string {
 //  2. failover 接管回迁：若本机持有该节点原主 region 的接管条目（SourceOwner ==
 //     nodeID，即此前 failover 重指派记录），自动回迁数据与路由（TryRejoinAsFollower
 //     幂等：路由 epoch 陈旧即跳过，原主数据完整性以新 epoch 为准）。
+//  3. 复位 failover 完成记录（v2.0.9 R2 F2-a）：回迁成功后清除 failoverDone[nodeID]
+//     并打点 `failover done reset`，恢复该节点二次/三次宕机的重指派能力。
 //
 // 单机模式与节点未注册时无操作（零回归）；回迁失败不阻断路由同步。
 // D4.4 修复（A 簇）：对端重启回 UP 的首次通知可能早于其监听就绪（注册表广播
@@ -417,6 +469,13 @@ func (e *Executor) HandleNodeUp(nodeID string) (int, error) {
 			lastErr = rejoinErr
 			continue
 		}
+		// v2.0.9 R2 F2-a（落地 D2）：回迁成功即复位该节点的 failover 完成记录。
+		// failoverDone 存的是"down 节点 + 完成时的 clusterEpoch"，节点已回 UP 并
+		// 接回数据后再保留该条目，会让同一节点的二次/三次宕机被永久短路（P5 R2
+		// 复验二三轮 granted=0 即此缺陷）。复位放在回迁成功之后：回迁失败仍保留
+		// 记录，由上面的重试分支继续；同代次幂等键与 b1RetryAllowed 冷却仍在，
+		// 复位不会引出高频重试。
+		e.resetFailoverDone(nodeID)
 		// B1（D4.5 §6 第 1 项）：节点回 UP 且回迁完成后补齐副本——该节点磁盘
 		// 可能被清空/重建，此时按现存副本重新冗余，避免 region 长期单副本裸奔。
 		e.b1EnsureAsync()

@@ -158,8 +158,13 @@ type Executor struct {
 	// 仅 Serializable 显式事务使用，其他路径零触发）。
 	serial *serialRegistry
 	// M6 故障转移状态：自动重指派互斥 + 已处理 down 节点去重。
+	// v2.0.9 R2 F2-a（落地 D2）：去重值由 bool 升级为"完成时的 clusterEpoch"，
+	// 幂等键 = down 节点 + 代次——同代次内重复触发直接短路（挡住乱序心跳与读
+	// 路径并发），代次前进后允许重新处理；HandleNodeUp 在本机回迁成功后复位
+	// 条目并打点，使同一节点二次/三次宕机仍能重新重指派（P5 R2 复验二三轮
+	// granted=0、整批 region 无人接管即此缺陷）。
 	failoverMu   sync.Mutex
-	failoverDone map[string]bool
+	failoverDone map[string]uint64
 	// M7 自动分裂：配置（开启 + 行数阈值）+ 各表写计数水位。
 	splitMu  sync.Mutex
 	splitCfg splitConfig
@@ -338,7 +343,7 @@ func NewExecutor(tm txn.TxnManager) *Executor {
 		globalSess:   &Session{prepared: map[string]string{}, userVars: map[string]Value{}, pendingRemote: map[string][]kvOp{}},
 		serial:       newSerialRegistry(), // P2-13：Serializable 提交冲突检测注册表
 		router:       sharding.NewRouter(),
-		failoverDone: map[string]bool{},
+		failoverDone: map[string]uint64{},
 		p1Epoch:      map[storage.ID]p1RegionEpoch{},
 		splitAcc:     map[uint64]int64{},
 		qc:           NewQueryCache(),

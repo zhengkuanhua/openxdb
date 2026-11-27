@@ -91,7 +91,8 @@ func TestB1SingleCopyReproUnrecoverable(t *testing.T) {
 	}
 	// 修复点 2：failoverDone 不置位 —— 旧实现置位后该 down 节点永不再尝试，
 	// 即使副本恢复/节点回 UP 也永久不可用。
-	if e.failoverDone["node-b"] {
+	// v2.0.9 R2 F2-a：failoverDone 值改为完成时的 clusterEpoch，此处只需断言无条目。
+	if _, ok := e.failoverDone["node-b"]; ok {
 		t.Fatal("failoverDone should NOT be set when regions still wait for a live copy")
 	}
 	// 修复点 3：冷却窗口内幂等返回，不重复扫描（避免读路径重试风暴）。
