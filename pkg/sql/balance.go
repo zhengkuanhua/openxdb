@@ -778,7 +778,10 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 				skipped, balanceMigrationCooldownWindow, balanceMigrationCooldownLimit)
 		}
 	}
-	counts := e.balanceRegionCounts()
+	// v2.0.9 R2 F2-b：计数只计活节点（与上面 candidates 的存活口径一致），
+	// DOWN 节点名下的 region 单列为 pending（待回迁），不参与极差与收敛判定。
+	counts, pendingFailover := e.balanceCountsLive()
+	obs := e.balanceObs(counts, pendingFailover)
 	migrated := 0
 	// v2.0.9 R2 F1-b（③）：本轮已判定「不可达」的候选节点集合。
 	//
@@ -816,8 +819,8 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 			// 重新扫描+拨号失败空转，日志与 CPU 一起被拖垮）。注意这与 F1-b ③ 不矛盾：
 			// ③ 禁止的是"首个候选不可达就整轮中止、把后面 region 的均衡全挡住"，
 			// 而此处已无任何存活候选，本轮确实无工可做。
-			e.logBalanceRound(counts, counts[e.selfID], 0, "skip-all-targets-unreachable")
-			e.logBalanceSummary(migrated, counts, "target-unreachable")
+			e.logBalanceRound(counts, counts[e.selfID], 0, "skip-all-targets-unreachable", obs)
+			e.logBalanceSummary(migrated, counts, "target-unreachable", obs)
 			return migrated, errBalanceTargetsUnreachable
 		}
 		// 目标 = 存活且本轮可达的候选中持有 region 数最少的节点（第一簇不做跨节点
@@ -825,8 +828,8 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 		target, minRegions := pickBalanceTarget(live, counts)
 		localCount := counts[e.selfID]
 		if localCount <= minRegions+balanceConvergedSpread {
-			e.logBalanceRound(counts, localCount, minRegions, "skip-no-spread")
-			e.logBalanceSummary(migrated, counts, "converged")
+			e.logBalanceRound(counts, localCount, minRegions, "skip-no-spread", obs)
+			e.logBalanceSummary(migrated, counts, "converged", obs)
 			return migrated, nil
 		}
 		if len(local) == 0 {
@@ -837,13 +840,13 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 			if skipped > 0 {
 				action, reason = "skip-migration-cooldown", "migration-cooldown"
 			}
-			e.logBalanceRound(counts, localCount, minRegions, action)
-			e.logBalanceSummary(migrated, counts, reason)
+			e.logBalanceRound(counts, localCount, minRegions, action, obs)
+			e.logBalanceSummary(migrated, counts, reason, obs)
 			return migrated, nil
 		}
 		cur := local[0]
 		e.logBalanceRound(counts, localCount, minRegions,
-			fmt.Sprintf("migrate-region:%d->%s", cur.rg.RegionID, target))
+			fmt.Sprintf("migrate-region:%d->%s", cur.rg.RegionID, target), obs)
 		if merr := e.migrateRegion(cur.rg, target); merr != nil {
 			// 迁移可能在路由切换之后才失败（如增量广播时对端不可达）：以路由实际归属
 			// 判断该条是否已落定，保证返回的已迁移条数与真实进度一致。
@@ -878,7 +881,7 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 			}
 			// 未落定的非不可达失败（数据/路由/持久化）：沿用既有语义——记录已落定
 			// 条目后立即中止并返回错误，不吞错、不继续尝试其余 region。
-			e.logBalanceSummary(migrated, counts, "migrate-error")
+			e.logBalanceSummary(migrated, counts, "migrate-error", obs)
 			return migrated, merr
 		}
 		migrated++
@@ -889,7 +892,7 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 		local = local[1:]
 	}
 	// 达到单轮迁移上限：剩余偏斜由下一条 BALANCE / 下一 tick 继续（单调递减，不回摆）。
-	e.logBalanceSummary(migrated, counts, "max-migrations")
+	e.logBalanceSummary(migrated, counts, "max-migrations", obs)
 	return migrated, nil
 }
 
@@ -986,10 +989,13 @@ func balanceCountSpan(counts map[string]int, selfID string) (minCount, maxCount,
 //   - local_gap：本节点与候选最闲节点之差 local-minRegions，即本轮是否继续迁移的判据；
 //   - converged：全局极差是否已收敛（spread <= balanceConvergedSpread）；
 //   - local_converged：本节点判据是否已满足（local_gap <= balanceConvergedSpread）；
-//   - action：本轮动作；nodes：各节点 region 数。
+//   - alive_nodes：参与统计的活节点数（F2-b：counts 已剔除 DOWN 节点）；
+//   - down：被剔除的 DOWN 节点列表（F2-b，无则输出 "-"）；
+//   - pending_failover：DOWN 节点名下待回迁的 region 总数（F2-b 单列，不计入极差）；
+//   - action：本轮动作；nodes：各活节点 region 数。
 //
 // 打点只读路由视图，不改变均衡判定与迁移行为。
-func (e *Executor) logBalanceRound(counts map[string]int, localCount, minRegions int, action string) {
+func (e *Executor) logBalanceRound(counts map[string]int, localCount, minRegions int, action string, obs ...balanceLiveObs) {
 	// 节点按名字排序，保证同一拓扑下日志可比对。
 	names := make([]string, 0, len(counts))
 	for n := range counts {
@@ -1003,11 +1009,13 @@ func (e *Executor) logBalanceRound(counts map[string]int, localCount, minRegions
 		}
 		fmt.Fprintf(&b, "%s=%d", n, counts[n])
 	}
+	o := normalizeBalanceObs(counts, obs)
 	minCount, maxCount, spread, _ := balanceCountSpan(counts, e.selfID)
 	localGap := localCount - minRegions
-	log.Printf("sql: balance round: local=%d min=%d max=%d local_gap=%d spread=%d converged=%v local_converged=%v action=%s nodes={%s}",
+	log.Printf("sql: balance round: local=%d min=%d max=%d local_gap=%d spread=%d converged=%v local_converged=%v alive_nodes=%d down=%s pending_failover=%d action=%s nodes={%s}",
 		localCount, minCount, maxCount, localGap, spread,
-		spread <= balanceConvergedSpread, localGap <= balanceConvergedSpread, action, b.String())
+		spread <= balanceConvergedSpread, localGap <= balanceConvergedSpread,
+		o.alive, o.downText(), o.pendingTotal(), action, b.String())
 }
 
 // balanceRegionCounts 统计各节点真实持有的 region 数（v2.0.9 Q4 口径统一）。
@@ -1104,7 +1112,7 @@ func pickBalanceTarget(candidates []string, counts map[string]int) (string, int)
 // migration-cooldown（剩余条目全在冷却窗口）/ target-unreachable（本轮候选
 // 全部不可达，按 F1-b ③ 跳过退出）。
 // 与 logBalanceRound 一样只读内存计数，不改变均衡判定与迁移行为。
-func (e *Executor) logBalanceSummary(migrated int, counts map[string]int, reason string) {
+func (e *Executor) logBalanceSummary(migrated int, counts map[string]int, reason string, obs ...balanceLiveObs) {
 	names := make([]string, 0, len(counts))
 	for n := range counts {
 		names = append(names, n)
@@ -1117,16 +1125,125 @@ func (e *Executor) logBalanceSummary(migrated int, counts map[string]int, reason
 		}
 		fmt.Fprintf(&b, "%s=%d", n, counts[n])
 	}
+	o := normalizeBalanceObs(counts, obs)
 	minCount, maxCount, spread, localGap := balanceCountSpan(counts, e.selfID)
-	log.Printf("sql: balance summary: migrated=%d limit=%d min=%d max=%d local_gap=%d spread=%d converged=%v reason=%s nodes={%s}",
+	log.Printf("sql: balance summary: migrated=%d limit=%d min=%d max=%d local_gap=%d spread=%d converged=%v alive_nodes=%d down=%s pending_failover=%d reason=%s nodes={%s}",
 		migrated, balanceMaxMigrationsPerRun, minCount, maxCount, localGap, spread,
-		spread <= balanceConvergedSpread, reason, b.String())
+		spread <= balanceConvergedSpread, o.alive, o.downText(), o.pendingTotal(), reason, b.String())
 }
 
 // regionCountOnNode 归属 nodeID 的真实持有 region 数（与 balanceOnce 判据同口径，
 // 含隐式整表 region）；保留该入口供打点与观测复用。
 func (e *Executor) regionCountOnNode(nodeID string) int {
 	return e.balanceRegionCounts()[nodeID]
+}
+
+// balanceLiveObs 一轮均衡的活节点观测（v2.0.9 R2 F2-b 打点载体）。
+//
+// 口径：counts 只含活节点；DOWN 节点名下的 region 归入 pending（待回迁）单列，
+// 不参与 min/max/spread 计算。这样一个"不参与迁移的节点"既不会把极差撑大
+// （均衡白跑），也不会把极差压小（假收敛）。
+type balanceLiveObs struct {
+	alive   int            // 参与统计的活节点数
+	down    []string       // 被剔除的 DOWN 节点（升序）
+	pending map[string]int // DOWN 节点名下的 region 数（待回迁，单列）
+}
+
+// downText 渲染 DOWN 节点列表（无则 "-"，避免日志出现空字段）。
+func (o balanceLiveObs) downText() string {
+	if len(o.down) == 0 {
+		return "-"
+	}
+	return strings.Join(o.down, ",")
+}
+
+// pendingTotal 待回迁 region 总数。
+func (o balanceLiveObs) pendingTotal() int {
+	total := 0
+	for _, n := range o.pending {
+		total += n
+	}
+	return total
+}
+
+// normalizeBalanceObs 补齐调用方未显式传入的观测：alive 缺省取 len(counts)，
+// pending 缺省为空表（兼容不经过 balanceRun 直接调打点函数的单元用例）。
+func normalizeBalanceObs(counts map[string]int, obs []balanceLiveObs) balanceLiveObs {
+	o := balanceLiveObs{}
+	if len(obs) > 0 {
+		o = obs[0]
+	}
+	if o.alive <= 0 {
+		o.alive = len(counts)
+	}
+	if o.pending == nil {
+		o.pending = map[string]int{}
+	}
+	return o
+}
+
+// balanceCountsLive v2.0.9 R2 F2-b：均衡计数只计活节点。
+//
+// 背景（D4.5 §11 R2 FAIL）：DOWN 节点名下的 region 已无人负责，但旧口径仍按其
+// 陈旧归属计入 counts，极差 max-min 因此被一个"不参与迁移的节点"支配：
+//   - DOWN 节点计数偏高 → 极差永远降不下来，均衡每轮空跑（假不收敛）；
+//   - DOWN 节点计数偏低（region 已被重指派搬空）→ 极差被压小，判据提前收敛
+//     （假收敛），真实偏斜被掩盖、不再纠偏。
+//
+// 现在 counts 与维护候选（candidates）的存活口径保持一致，只含活节点；DOWN 节点
+// 名下的 region 单列为 pending（待回迁），仅用于打点与观测，不进入极差与收敛判定。
+func (e *Executor) balanceCountsLive() (counts map[string]int, pending map[string]int) {
+	raw := e.balanceRegionCounts()
+	counts = map[string]int{}
+	pending = map[string]int{}
+	alive := map[string]bool{}
+	if e.mgr != nil {
+		for _, n := range e.mgr.ListNodes() {
+			if e.mgr.IsDown(n.ID) {
+				continue
+			}
+			alive[n.ID] = true
+		}
+	}
+	// 注册表为空（单机语义）时退化为全量计数，行为与旧口径一致。
+	filter := len(alive) > 0
+	for owner, cnt := range raw {
+		if !filter || owner == e.selfID || alive[owner] {
+			counts[owner] = cnt
+			continue
+		}
+		pending[owner] = cnt
+	}
+	if filter {
+		// 活节点即使当前 0 个 region 也必须有条目：极差的 min 只能由活节点决定，
+		// 否则"没 region 就不出现"会抬高 min、掩盖真实偏斜。
+		for id := range alive {
+			if _, ok := counts[id]; !ok {
+				counts[id] = 0
+			}
+		}
+		if _, ok := counts[e.selfID]; !ok {
+			counts[e.selfID] = 0
+		}
+	}
+	return counts, pending
+}
+
+// balanceObs 组装本轮打点用的活节点观测（counts/pending 来自 balanceCountsLive）。
+func (e *Executor) balanceObs(counts map[string]int, pending map[string]int) balanceLiveObs {
+	o := balanceLiveObs{alive: len(counts), pending: pending}
+	if o.pending == nil {
+		o.pending = map[string]int{}
+	}
+	if e.mgr != nil {
+		for _, n := range e.mgr.ListNodes() {
+			if e.mgr.IsDown(n.ID) {
+				o.down = append(o.down, n.ID)
+			}
+		}
+	}
+	sort.Strings(o.down)
+	return o
 }
 
 // localRegionLoad 收集本节点持有的全部本地 region 负载（显式路由 + 各表隐式单 region）。

@@ -80,6 +80,9 @@ var (
 	ErrClusterNotEnabled = errors.New("cluster: not enabled (no remote nodes)")
 )
 
+// DefaultHeartbeatTimeout 心跳离线判定默认超时（与 StartHeartbeat 的 timeout 默认值同源）。
+const DefaultHeartbeatTimeout = 6 * time.Second
+
 // Manager 集群管理器：节点注册表 + 心跳 + 查询转发客户端。
 type Manager struct {
 	// v1.20.0 C5：分区状态快照（心跳采样缓存）。
@@ -99,7 +102,11 @@ type Manager struct {
 	clients    map[string]*Client // nodeID -> 复用客户端（惰性建立）
 	heartbeats *heartbeatLoop
 	hbMu       sync.Mutex
-	stopped    bool
+	// hbTimeout 心跳离线判定超时口径（StartHeartbeat / SetHeartbeatTimeout 写入，
+	// 0 表示用 DefaultHeartbeatTimeout）。状态派生与心跳 tick 必须共用同一口径，
+	// 否则 SHOW NODES 与真实心跳判定会分叉（v2.0.9 R2 F2-b）。
+	hbTimeout time.Duration
+	stopped   bool
 
 	// M6 节点离线回调（心跳 UP->DOWN 首次转换时异步触发一次）。
 	onDown func(nodeID string)
@@ -342,14 +349,74 @@ func (m *Manager) MarkDown(id string) {
 }
 
 // IsDown 节点是否已离线（未注册视为在线，兼容"未注册即本地"的单机语义）。
+//
+// v2.0.9 R2 F2-b：判定口径与 SHOW NODES / 均衡统计统一走 DerivedState
+// （心跳 LastSeen 实时派生），不再只读注册表里可能陈旧的 State 字段。
 func (m *Manager) IsDown(id string) bool {
+	return m.EffectiveState(id) == StateDown
+}
+
+// SetHeartbeatTimeout 设置心跳超时口径（不启动心跳循环也可用：状态派生与
+// StartHeartbeat 共用同一超时值，避免两处口径分叉）。d<=0 表示回到默认值。
+func (m *Manager) SetHeartbeatTimeout(d time.Duration) {
+	m.hbMu.Lock()
+	m.hbTimeout = d
+	m.hbMu.Unlock()
+}
+
+// HeartbeatTimeout 返回当前心跳超时口径（未设置时为 DefaultHeartbeatTimeout）。
+func (m *Manager) HeartbeatTimeout() time.Duration {
+	m.hbMu.Lock()
+	defer m.hbMu.Unlock()
+	if m.hbTimeout <= 0 {
+		return DefaultHeartbeatTimeout
+	}
+	return m.hbTimeout
+}
+
+// DerivedState 按心跳数据源（LastSeen + everUp）在指定时刻现算节点状态。
+//
+// 派生规则与 heartbeatLoop.tick 的离线判定严格同源：
+//  1. 本节点恒为 UP；未注册节点恒为 UP（兼容"未注册即本地"的单机语义）；
+//  2. 显式置 DOWN（心跳已判离线 / 运维强制下线）保持 DOWN，直到心跳重新收到
+//     PONG（MarkHeartbeat/MarkUp 会置回 UP）——MarkDown 是粘性的；
+//  3. 本进程内从未收到过该节点 PONG（everUp=false）时保持 UP，即启动竞态防护
+//     （滚动启动期间不得把未就绪节点判为 DOWN）；
+//  4. 否则按 now - LastSeen > HeartbeatTimeout() 现算：超时即 DOWN，新鲜即 UP。
+//
+// 因此 SHOW NODES、IsDown 与心跳 tick 三者对同一节点同一时刻给出同一结论。
+func (m *Manager) DerivedState(id string, now time.Time) NodeState {
+	timeout := m.HeartbeatTimeout()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.derivedStateLocked(id, now, timeout)
+}
+
+// EffectiveState 以当前时刻派生节点状态（DerivedState 的 now=time.Now() 简写）。
+func (m *Manager) EffectiveState(id string) NodeState {
+	return m.DerivedState(id, time.Now())
+}
+
+// derivedStateLocked 派生状态的加锁实现（调用方需持有 m.mu 的读锁）。
+func (m *Manager) derivedStateLocked(id string, now time.Time, timeout time.Duration) NodeState {
+	if id == m.SelfID {
+		return StateUp
+	}
 	n, ok := m.nodes[id]
 	if !ok {
-		return false
+		return StateUp
 	}
-	return n.State == StateDown
+	if n.State == StateDown {
+		return StateDown
+	}
+	if !m.everUp[id] {
+		// 启动竞态防护：与 heartbeatLoop.tick 的 !EverUp 短路完全一致。
+		return StateUp
+	}
+	if now.UnixMilli()-n.LastSeen > timeout.Milliseconds() {
+		return StateDown
+	}
+	return StateUp
 }
 
 // SetOnDown 注册节点离线回调：心跳检测到节点 UP->DOWN 时异步触发一次。
@@ -532,8 +599,11 @@ func (m *Manager) StartHeartbeat(interval, timeout time.Duration) {
 		interval = 2 * time.Second
 	}
 	if timeout <= 0 {
-		timeout = 6 * time.Second
+		timeout = DefaultHeartbeatTimeout
 	}
+	// F2-b：把生效超时记到 Manager 上，使 SHOW NODES / IsDown 的实时派生与
+	// 心跳 tick 的离线判定共用同一阈值。
+	m.hbTimeout = timeout
 	m.heartbeats = newHeartbeatLoop(m, interval, timeout)
 	m.heartbeats.start()
 }

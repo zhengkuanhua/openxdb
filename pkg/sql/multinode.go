@@ -651,21 +651,40 @@ func (e *Executor) execAddNode(sess *Session, s *AddNodeStmt) (*Result, error) {
 }
 
 // execShowNodes SHOW NODES：列出节点注册表。
+//
+// v2.0.9 R2 F2-b：state 列不再回显注册表里可能陈旧的 State 字段，改为按心跳
+// 数据源（LastSeen + everUp）在**同一时刻**派生，与 heartbeatLoop.tick 的离线
+// 判定、均衡统计的 IsDown 完全同源；同时补 last_seen 列（原样暴露派生依据，
+// 未收到过心跳时输出 "-"）。这样 SHOW NODES 与真实心跳判定不会再分叉：
+// 旧实现在两次心跳 tick 之间（乃至心跳循环未启动时）读到的都是上一次 tick
+// 写下的快照，运维会看到"日志已判 DOWN、SHOW NODES 仍显示 UP"的矛盾。
 func (e *Executor) execShowNodes(sess *Session) (*Result, error) {
 	if e.mgr == nil {
 		return nil, &SQLError{Msg: "cluster not enabled"}
 	}
 	nodes := e.mgr.ListNodes()
+	// 全表共用同一 now：一屏之内不得出现"按不同时刻派生"的混合结论。
+	now := time.Now()
 	res := &Result{
-		Columns: []string{"node_id", "addr", "role", "state"},
+		Columns: []string{"node_id", "addr", "role", "state", "last_seen"},
 		Rows:    make([][]Value, 0, len(nodes)),
 	}
 	for _, n := range nodes {
 		res.Rows = append(res.Rows, []Value{
-			StrVal(n.ID), StrVal(n.Addr), StrVal(string(n.Role)), StrVal(string(n.State)),
+			StrVal(n.ID), StrVal(n.Addr), StrVal(string(n.Role)),
+			StrVal(string(e.mgr.DerivedState(n.ID, now))),
+			StrVal(formatNodeLastSeen(n.LastSeen)),
 		})
 	}
 	return res, nil
+}
+
+// formatNodeLastSeen 渲染节点最近一次心跳时刻（UnixMilli）；0 表示从未收到 PONG。
+func formatNodeLastSeen(ms int64) string {
+	if ms <= 0 {
+		return "-"
+	}
+	return time.UnixMilli(ms).Format("2006-01-02 15:04:05")
 }
 
 // execShowRegionRoutes SHOW REGION ROUTES：列出集群 region 路由表（region → 归属节点）。
