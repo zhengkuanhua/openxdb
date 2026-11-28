@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sort"
 	"time"
 
 	"github.com/zhengkuanhua/openxdb/pkg/cluster"
@@ -95,6 +96,16 @@ func (e *Executor) FailoverDownNode(downID string) (int, error) {
 			e.logNoLiveCopyDeferred(rg.RegionID, err)
 		}
 		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	// v2.0.9 R2 F3（P10）：整轮重指派落定后，做一次全量覆盖式权威归属广播。
+	// 增量广播（broadcastRegionViewEpoch）只含本次变更条目，救不回"迁移期间
+	// 不可达、视图仍留陈旧 owner"的对端；这里按落定后的权威视图整网覆盖一遍。
+	// 放在整轮之后而不是逐 region：一次宕机涉及多 region，逐条全量推送会把
+	// 开销放大到 O(regions × nodes)。
+	if moved > 0 {
+		if _, err := e.broadcastAuthoritativeRouteView("failover-down-node:" + downID); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -305,6 +316,163 @@ func (e *Executor) broadcastRegionView(routes []sharding.RegionInfo, deleteIDs [
 	return e.mgr.BroadcastRegions(out, deleteIDs, e.selfID)
 }
 
+// ---------------------------------------------------------------------------
+// v2.0.9 R2 F3（P10）：权威归属广播
+//
+// 缺陷（D4.5 §11）：迁移/failover 落定后只做增量广播（broadcastRegionView /
+// broadcastRegionViewEpoch，Authoritative=false，仅含本次变更条目），对端按
+// upsert 合并。某个节点在迁移期间不可达（宕机/网络分区），其本地视图仍保留
+// 陈旧的 owner；它复活后既不会收到"增量"里的历史条目，也不会主动纠正自己，
+// 于是同一 region 在不同节点显示不同归属（SHOW REGION ROUTES 各说各话），
+// 读写按各自视图转发，出现"双主"错觉与碎片化写入。
+//
+// 修复：落定方（完成归属变更并落盘的一方）作为权威源，落定后向全部存活对端
+// 单播**全量**归属快照（Authoritative=true，接收端 convergeRouteView 覆盖陈旧
+// owner 并收敛多余条目）；对端不可达时登记待补推，节点回 UP 时补推。
+// 该广播只同步路由、不带数据行，故对端副本条数不变。
+// ---------------------------------------------------------------------------
+
+// authoritativeRouteView 构造本节点权威全量归属视图（纯路由，不含数据行）。
+// 未指派条目（Node==""）只在本机物理持有该 region 时补记本节点，避免把
+// Node=="" 的"未指派"语义扩散成对端眼中的远端归属污染。
+func (e *Executor) authoritativeRouteView() ([]sharding.RegionInfo, error) {
+	routes := e.router.AllRegions()
+	for i := range routes {
+		if routes[i].Node != "" {
+			continue
+		}
+		holds, err := e.regionHoldsLocal(routes[i])
+		if err != nil {
+			return nil, err
+		}
+		if holds {
+			routes[i].Node = e.selfID
+			routes[i].Local = false
+		}
+	}
+	return routes, nil
+}
+
+// syncAuthoritativeRouteViewTo 向单个对端单播全量权威归属视图（F3）。
+// 与 PushRouteViewToNode 的区别：后者用于重启节点主动刷新（同样全量），
+// 本函数是落定后的权威覆盖入口，失败由调用方登记待补推而不阻断落定。
+func (e *Executor) syncAuthoritativeRouteViewTo(nodeID string) error {
+	if e.mgr == nil || nodeID == "" || nodeID == e.selfID {
+		return nil
+	}
+	routes, err := e.authoritativeRouteView()
+	if err != nil {
+		return err
+	}
+	return e.mgr.SyncRouteViewToEpochWithImplicit(nodeID, routes, e.implicitRoutesForViewSync(), e.selfID, e.clusterTermForRouteSync())
+}
+
+// broadcastAuthoritativeRouteView 落定后的权威归属全量覆盖式广播（F3）。
+// reason 仅用于日志定位（failover/migrate/node-up 等）。
+// 返回成功推送的对端数；单对端失败不阻断其余对端，也不回滚已落定的归属，
+// 只把该对端登记为待补推并返回首个错误供调用方记日志。
+func (e *Executor) broadcastAuthoritativeRouteView(reason string) (int, error) {
+	if e.mgr == nil || !e.mgr.HasRemoteNodes() {
+		return 0, nil
+	}
+	routes, err := e.authoritativeRouteView()
+	if err != nil {
+		return 0, err
+	}
+	implicit := e.implicitRoutesForViewSync()
+	term := e.clusterTermForRouteSync()
+	pushed := 0
+	var firstErr error
+	for _, n := range e.mgr.ListNodes() {
+		if n.ID == "" || n.ID == e.selfID {
+			continue
+		}
+		// 已判 DOWN 的对端不发起推送（dial 必失败且耗时），直接登记待补推。
+		if e.mgr.EffectiveState(n.ID) == cluster.StateDown {
+			e.recordRouteViewPending(n.ID)
+			continue
+		}
+		if err := e.mgr.SyncRouteViewToEpochWithImplicit(n.ID, routes, implicit, e.selfID, term); err != nil {
+			log.Printf("sql: authoritative route view broadcast to %s failed (reason=%s): %v", n.ID, reason, err)
+			e.recordRouteViewPending(n.ID)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		e.clearRouteViewPending(n.ID)
+		pushed++
+	}
+	log.Printf("sql: authoritative route view broadcast reason=%s pushed=%d regions=%d term=%d", reason, pushed, len(routes), term)
+	return pushed, firstErr
+}
+
+// recordRouteViewPending 登记"权威归属视图待补推"对端（幂等）。
+func (e *Executor) recordRouteViewPending(nodeID string) {
+	if nodeID == "" || nodeID == e.selfID {
+		return
+	}
+	e.routeViewMu.Lock()
+	defer e.routeViewMu.Unlock()
+	if e.routeViewPending == nil {
+		e.routeViewPending = make(map[string]struct{})
+	}
+	if _, ok := e.routeViewPending[nodeID]; !ok {
+		log.Printf("sql: authoritative route view pending recorded node=%s", nodeID)
+	}
+	e.routeViewPending[nodeID] = struct{}{}
+}
+
+// clearRouteViewPending 清除待补推登记（补推成功或对端已收敛）。
+func (e *Executor) clearRouteViewPending(nodeID string) bool {
+	e.routeViewMu.Lock()
+	defer e.routeViewMu.Unlock()
+	if _, ok := e.routeViewPending[nodeID]; !ok {
+		return false
+	}
+	delete(e.routeViewPending, nodeID)
+	log.Printf("sql: authoritative route view pending cleared node=%s", nodeID)
+	return true
+}
+
+// RouteViewPendingNodes 返回当前待补推对端列表（观测/运维排障用，升序）。
+func (e *Executor) RouteViewPendingNodes() []string {
+	e.routeViewMu.Lock()
+	defer e.routeViewMu.Unlock()
+	out := make([]string, 0, len(e.routeViewPending))
+	for id := range e.routeViewPending {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// routeViewPendingNode 判断对端是否在待补推集合内（测试观测用）。
+func (e *Executor) routeViewPendingNode(nodeID string) bool {
+	e.routeViewMu.Lock()
+	defer e.routeViewMu.Unlock()
+	_, ok := e.routeViewPending[nodeID]
+	return ok
+}
+
+// flushPendingRouteView 补推权威归属视图给此前不可达的对端（F3）。
+// 对端不在待补推集合内时直接返回（无副作用），补推成功即清除登记。
+func (e *Executor) flushPendingRouteView(nodeID string) error {
+	if e.mgr == nil || nodeID == "" || nodeID == e.selfID {
+		return nil
+	}
+	if !e.routeViewPendingNode(nodeID) {
+		return nil
+	}
+	if err := e.syncAuthoritativeRouteViewTo(nodeID); err != nil {
+		log.Printf("sql: authoritative route view pending flush to %s failed: %v", nodeID, err)
+		return err
+	}
+	e.clearRouteViewPending(nodeID)
+	log.Printf("sql: authoritative route view pending flushed node=%s", nodeID)
+	return nil
+}
+
 // scanRegionRows 扫描 region 键空间 [start, end) 在指定节点上的全量物理行。
 // nodeID == 本节点时走本地事务扫描；否则 QUERY_REQ 转发。
 func (e *Executor) scanRegionRows(nodeID string, start, end []byte) ([]storage.KVPair, error) {
@@ -476,6 +644,17 @@ func (e *Executor) HandleNodeUp(nodeID string) (int, error) {
 		// 记录，由上面的重试分支继续；同代次幂等键与 b1RetryAllowed 冷却仍在，
 		// 复位不会引出高频重试。
 		e.resetFailoverDone(nodeID)
+		// v2.0.9 R2 F3（P10）：复活节点必须被权威归属"全量覆盖"一次。
+		// 上面的 syncRegionsToNode 是副本语义（claim=false，只推本机持有/归属
+		// 本节点的 region），不会覆盖对端在不可达期间残留的陈旧 owner；此处补
+		// 一次全量权威视图单播，使对端视图与本机权威视图逐条一致。推送失败
+		// 登记待补推（下次 UP 或下次落定广播时重试），不阻断回迁结果返回。
+		if err := e.syncAuthoritativeRouteViewTo(nodeID); err != nil {
+			log.Printf("sql: node up %s authoritative route view push failed: %v", nodeID, err)
+			e.recordRouteViewPending(nodeID)
+		} else {
+			e.clearRouteViewPending(nodeID)
+		}
 		// B1（D4.5 §6 第 1 项）：节点回 UP 且回迁完成后补齐副本——该节点磁盘
 		// 可能被清空/重建，此时按现存副本重新冗余，避免 region 长期单副本裸奔。
 		e.b1EnsureAsync()

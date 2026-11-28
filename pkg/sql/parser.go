@@ -4196,6 +4196,13 @@ func (p *parser) parseShow() (Stmt, error) {
 		if err := p.expectKeyword("ROUTES"); err != nil {
 			return nil, err
 		}
+		// v2.0.9 R2 F3（P10）：SHOW REGION ROUTES CONSISTENCY —— 归属视图一致性核对。
+		// CONSISTENCY 不在关键字表中（词法上是标识符），故不按 tokKeyword 判定，
+		// 直接按折叠文本匹配，避免词性差异导致子句解析漏判。
+		if strings.EqualFold(p.cur().text, "CONSISTENCY") {
+			p.next()
+			return &ShowRegionRoutesStmt{Consistency: true}, nil
+		}
 		return &ShowRegionRoutesStmt{}, nil
 	case "INDEX", "INDEXES":
 		// D7.3：SHOW INDEXES 为 SHOW INDEX 的 MySQL 复数同义词（SHOW INDEXES FROM t）。

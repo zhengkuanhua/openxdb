@@ -1414,7 +1414,16 @@ func (e *Executor) migrateRegion(rg sharding.RegionInfo, target string) error {
 		return err
 	}
 	// 路由变更全网广播：仅同步本次迁移条目，避免全量视图扩散残留漂移。
-	return e.broadcastRegionView([]sharding.RegionInfo{rgView}, nil)
+	if err := e.broadcastRegionView([]sharding.RegionInfo{rgView}, nil); err != nil {
+		// 增量广播失败不改变落定结果（归属已落盘），但需保留错误供上层统计。
+		log.Printf("sql: migrate region %d incremental broadcast failed: %v", rg.RegionID, err)
+	}
+	// v2.0.9 R2 F3（P10）：落定后再做一次全量覆盖式权威归属广播。
+	// 增量条目只能修正可达对端；迁移期间不可达、视图留陈旧 owner 的对端必须
+	// 靠全量权威视图覆盖（接收端 convergeRouteView），否则复活后仍按旧归属
+	// 转发读写。不可达对端登记待补推，不阻断本次迁移落定。
+	_, _ = e.broadcastAuthoritativeRouteView(fmt.Sprintf("migrate-region:%d->%s", rg.RegionID, target))
+	return nil
 }
 
 // pushAllRegionsToNode 全量对齐推送（v1.7.0 回迁降级兜底）：

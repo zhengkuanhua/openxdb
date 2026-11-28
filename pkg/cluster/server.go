@@ -366,6 +366,10 @@ func (s *Server) handleConn(conn net.Conn) {
 		case msgFullAlignReq:
 			// v1.7.0：全量对齐请求（回迁降级兜底；目标节点推送全部 region 后回执）
 			s.handleFullAlign(conn, payload)
+		case msgRouteViewGet:
+			// v2.0.9 R2 F3（P10）：归属视图只读拉取（SHOW REGION ROUTES
+			// CONSISTENCY 用；不改路由、不落盘）
+			s.handleRouteViewGet(conn, payload)
 		default:
 			return // 未知帧：断开
 		}

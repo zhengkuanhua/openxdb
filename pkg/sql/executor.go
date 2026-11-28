@@ -165,6 +165,12 @@ type Executor struct {
 	// granted=0、整批 region 无人接管即此缺陷）。
 	failoverMu   sync.Mutex
 	failoverDone map[string]uint64
+	// v2.0.9 R2 F3（P10）权威归属广播的待补推集合：
+	// 迁移落定后需要向对端推送"全量权威归属视图"，对端不可达（宕机/连接被拒）
+	// 时不能阻断落定（本地归属已落盘且为权威），登记待补推；该节点回 UP
+	// （HandleNodeUp）或下一次落定广播时补推成功即清除。
+	routeViewMu      sync.Mutex
+	routeViewPending map[string]struct{}
 	// M7 自动分裂：配置（开启 + 行数阈值）+ 各表写计数水位。
 	splitMu  sync.Mutex
 	splitCfg splitConfig
@@ -1052,6 +1058,10 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 	case *ShowNodesStmt:
 		return e.execShowNodes(sess)
 	case *ShowRegionRoutesStmt:
+		// v2.0.9 R2 F3（P10）：CONSISTENCY 变体走归属视图比对，普通形式仍为列表。
+		if s.Consistency {
+			return e.execShowRegionRoutesConsistency(sess)
+		}
 		return e.execShowRegionRoutes(sess)
 	case *ShowStatsStmt:
 		return e.execShowStats(sess)

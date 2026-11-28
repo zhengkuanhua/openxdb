@@ -708,6 +708,107 @@ func (e *Executor) execShowRegionRoutes(sess *Session) (*Result, error) {
 	return res, nil
 }
 
+// execShowRegionRoutesConsistency SHOW REGION ROUTES CONSISTENCY（v2.0.9 R2 F3）：
+// 逐节点拉取其**当前**归属视图（cluster GET_ROUTE_VIEW，只读），与本机权威视图
+// 逐 region 比对，只输出差异行（一致时 0 行）。差异类型：
+//
+//	owner_mismatch  对端 owner 与本机权威 owner 不同（陈旧 owner，F3 主目标）
+//	missing_on_node 本机有该 region 归属，对端完全无此条目（视图残缺）
+//	extra_on_node   对端有该 region 归属，本机无（残留条目，需收敛）
+//
+// 不可达节点不伪造归属、不参与差异计数：无法读取视图的节点在响应中单独以
+// `node_unreachable` 行标注（detail 带原因），避免"读不到"被误报成"一致"。
+func (e *Executor) execShowRegionRoutesConsistency(sess *Session) (*Result, error) {
+	res := &Result{
+		Columns: []string{"region_id", "table_id", "node", "expected_owner", "actual_owner", "detail"},
+		Rows:    make([][]Value, 0, 8),
+	}
+	local, err := e.authoritativeRouteView()
+	if err != nil {
+		return nil, err
+	}
+	expected := make(map[storage.ID]string, len(local))
+	tables := make(map[storage.ID]int64, len(local))
+	for _, rg := range local {
+		expected[rg.RegionID] = rg.Node
+		tables[rg.RegionID] = int64(rg.TableID)
+	}
+	if tables == nil {
+		tables = map[storage.ID]int64{}
+	}
+	if e.mgr == nil || !e.mgr.HasRemoteNodes() {
+		// 单机：无对端可比，视图天然一致（0 差异行）。
+		return res, nil
+	}
+	for _, n := range e.mgr.ListNodes() {
+		if n.ID == "" || n.ID == e.selfID {
+			continue
+		}
+		remoteRoutes, err := e.mgr.FetchRouteView(n.ID)
+		if err != nil {
+			// 读不到视图：不猜测归属，单列标注（不计入差异行语义的 owner 比对）。
+			res.Rows = append(res.Rows, []Value{
+				IntVal(-1), IntVal(0), StrVal(n.ID), StrVal("-"), StrVal("-"),
+				StrVal("node_unreachable: " + err.Error()),
+			})
+			continue
+		}
+		actual := make(map[storage.ID]string, len(remoteRoutes))
+		remoteTable := make(map[storage.ID]int64, len(remoteRoutes))
+		for _, rg := range remoteRoutes {
+			actual[rg.RegionID] = rg.Node
+			remoteTable[rg.RegionID] = int64(rg.TableID)
+		}
+		// 按 region_id 升序输出，保证结果稳定可比（map 遍历无序）。
+		ids := make([]storage.ID, 0, len(expected)+len(actual))
+		seen := make(map[storage.ID]struct{}, len(expected)+len(actual))
+		for id := range expected {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+		for id := range actual {
+			if _, ok := seen[id]; !ok {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for _, id := range ids {
+			exp, hasExp := expected[id]
+			act, hasAct := actual[id]
+			tableID := tables[id]
+			if hasAct {
+				tableID = remoteTable[id]
+			}
+			switch {
+			case hasExp && hasAct && exp != act:
+				res.Rows = append(res.Rows, []Value{
+					IntVal(int64(id)), IntVal(tableID), StrVal(n.ID),
+					StrVal(ownerOrDash(exp)), StrVal(ownerOrDash(act)), StrVal("owner_mismatch"),
+				})
+			case hasExp && !hasAct:
+				res.Rows = append(res.Rows, []Value{
+					IntVal(int64(id)), IntVal(tableID), StrVal(n.ID),
+					StrVal(ownerOrDash(exp)), StrVal("-"), StrVal("missing_on_node"),
+				})
+			case !hasExp && hasAct:
+				res.Rows = append(res.Rows, []Value{
+					IntVal(int64(id)), IntVal(tableID), StrVal(n.ID),
+					StrVal("-"), StrVal(ownerOrDash(act)), StrVal("extra_on_node"),
+				})
+			}
+		}
+	}
+	return res, nil
+}
+
+// ownerOrDash 渲染 owner（空归属显示为 "-"，与缺失条目的占位区分靠 detail 列）。
+func ownerOrDash(node string) string {
+	if node == "" {
+		return "-"
+	}
+	return node
+}
+
 // execAssignRegion ASSIGN REGION <id> TO NODE '<nodeID>'：
 // 将 region 数据全量推送到目标节点（REGION_PUSH，目标节点学习路由并落盘），
 // 随后更新本节点路由归属并落盘 m:regions。

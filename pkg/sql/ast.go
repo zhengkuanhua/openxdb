@@ -781,7 +781,12 @@ type ShowNodesStmt struct{}
 func (ShowNodesStmt) stmt() {}
 
 // ShowRegionRoutesStmt SHOW REGION ROUTES：列出集群 region 路由表（region → 归属节点）。
-type ShowRegionRoutesStmt struct{}
+// v2.0.9 R2 F3（P10）：Consistency=true 时（SHOW REGION ROUTES CONSISTENCY）
+// 不做列表，而是逐节点拉取其当前归属视图与本机权威视图比对，输出差异行；
+// 差异为 0 表示全网归属视图一致（无陈旧 owner、无多余/缺失条目）。
+type ShowRegionRoutesStmt struct {
+	Consistency bool
+}
 
 func (ShowRegionRoutesStmt) stmt() {}
 
