@@ -45,9 +45,45 @@
 
 每轮 33 个包条目：22 个 `ok`、11 个无测试文件；输出中 `FAIL` / `build failed` / `panic:` 零命中。首轮耗时偏高为编译缓存冷启动，两轮热缓存后稳定在 140~190s。
 
+## v2.0.9 R2 回改（F1~F3，2026-11-28）
+
+三机 quorum 灰度复验（`docs/D4_5_ha_quorum_gray_report.md` §11）暴露 F1/F2/F3 三类 HA 缺陷，本节记录**同版本内**的回改结果。版本号不进位（仍 `v2.0.9`），不新增语句族之外的语法变更，无数据格式与配置项变更。
+
+### 回改内容
+
+| 项 | 缺陷（复验现象） | 回改 |
+| --- | --- | --- |
+| F1-a（P0） | 宕机重指派按拓扑取"首个存活远端"，DOWN 节点整批 region 全落到同一节点：`{6,5}` 塌成 `1/11`，`spread` 17→9 不收敛 | 新增 `failoverTargetPlan` / `failoverTargets`：目标按 `balanceRegionCounts` 的持有 region 数升序选取，同轮内对已分配量自增分摊；平手远端优先、再按节点 ID 升序 |
+| F1-b（P1） | 掉线节点被当成"无副本候选"反复探测，`BALANCE` 整轮作废 | `regionHoldsLocalTarget` 区分"远端不可达"（`errNodeUnreachable`）与"未持有"（`errRegionNotHeld`），不可达按节点限频打点；均衡遇不可达目标跳过候选继续，不整轮失败 |
+| F2-1（P0） | `failoverDone` 布尔标记从不复位，节点回 UP 后二次/三次宕机 `granted=0`，永不再重指派 | 改存完成代次（`map[string]uint64`）；`HandleNodeUp` 回迁成功后 `resetFailoverDone` 复位并打 `failover done reset`；同代次内乱序心跳仍被幂等挡住 |
+| F2-2（P1） | 均衡极差/收敛把 DOWN 节点计入，掉线期间恒判不收敛；`SHOW NODES` 状态读注册表快照，与心跳判定不同源 | 统计只计活节点，DOWN 名下待回迁量单列 `pending_failover=`（日志补 `alive_nodes=` / `down=`）；`SHOW NODES` 状态改由心跳 `LastSeen` 实时派生（`DerivedState` / `EffectiveState`，与 heartbeat tick 同一函数）并新增 `last_seen` 列 |
+| F3（P0） | 迁移/failover 落定只做增量推送，对端错过即长期保留旧 owner，读请求被转给已不持有数据的节点且无自愈通道 | 新增 `broadcastAuthoritativeRouteView`：落定后向全部对端覆盖式广播权威归属（failover 与 `migrate-region` 两个触发点），不可达记入待补推（`RouteViewPendingNodes`）并在回 UP 后补推；新增只读协议 `GET_ROUTE_VIEW`(62) / `GET_ROUTE_VIEW_OK`(63) |
+| F3 语句 | 缺乏核对"各端归属认知是否一致"的手段 | 新增 `SHOW REGION ROUTES CONSISTENCY`：逐 region 比对权威 owner 与各端上报 owner，输出 `region_id / table_id / node / expected_owner / actual_owner / detail`（不一致为 `owner_mismatch`）；只读，不修复不改写 |
+
+### 验证
+
+| 项目 | 结果 |
+| --- | --- |
+| R2 回归用例（`pkg/sql/ha_r2_test.go`，10 例由 P6~P10 的四个文件归并） | `go test ./pkg/sql -run TestR2F -count=1 -v` 全 PASS（9.33s），归并前后用例名与断言一致 |
+| `go build ./...` | exit 0 |
+| `go vet ./...` | **EXIT=0**（全仓，无输出） |
+| `gofmt -l pkg/sql/ha_r2_test.go` | 无输出 |
+| 全仓 `go test ./... -count=1` 连续 3 轮 | 三轮均 exit 0、零失败 |
+
+| 轮次 | 墙钟耗时 | `pkg/sql` | 结果 | 失败项 |
+| --- | --- | --- | --- | --- |
+| 第 1 轮 | 185.9s | 152.2s | exit=0 | 无 |
+| 第 2 轮 | 299.9s | 264.3s | exit=0 | 无 |
+| 第 3 轮 | 288.4s | 251.2s | exit=0 | 无 |
+
+每轮 33 个包条目：22 个 `ok`、11 个无测试文件；输出中 `FAIL` / `build failed` / `panic:` 零命中。轮次耗时差异来自本机并发负载，与用例结果无关。
+
+**存量用例抖动（该轮作废、不计入上表）**：本 Phase 首轮全仓回归命中 `pkg/db` `TestDBSyncReplSemiSyncConfirmed` 失败（`semi-sync confirmed should not degrade`，`Degraded:true` / `LastWaitMs:0` / `OnlineSlaves:0`）。该用例文件自 v1.0.0 后从未改动，`pkg/db` 相对 R2 起点（b8e35db）零 diff，单跑 `-count=3` 全 PASS，判定为全仓高负载下的存量时序抖动（半同步等 ack 瞬时降级）；未修改该用例、未改 `pkg/db` 任何代码，与 `TestNew5ConcurrentGetNoDup` / `TestD44RestartPrunesSupersededRegions` / `TestBackupScheduleRetainRotation` 同性质。
+
 ## 已知事项
 
 - 残留边界详见 `KNOWN_LIMITATIONS.md` §3.9（单轮上限 32、按 region 数加权、单点失败整轮中止、迁移冷却限速）与新增 §3.11（自动均衡默认开启的后台影响与关闭方式）。
+- R2 回改后的残留边界见 `KNOWN_LIMITATIONS.md` §3.12：重指派判据仍按 region 数（未引入行数/字节数权重）、远端"不可达"判定依赖心跳超时窗口、`pending_failover` 单列不计入极差因而不影响收敛判定、权威归属广播为尽力补推（对端长期失联期间仍可能短暂读到陈旧 owner，用 `SHOW REGION ROUTES CONSISTENCY` 核对）、该语句只报告不修复。
 - 自动均衡默认开启属行为变更：升级后无需任何操作即会出现后台迁移与 `sql: balance ...` 日志，`SHOW REGION ROUTES` 可能在无人操作时变化；不希望后台迁移请执行 `SET auto_balance = off`。
 - v2.0.8 期间曾偶发的 `TestNew5ConcurrentGetNoDup`、`TestD44RestartPrunesSupersededRegions`、`TestBackupScheduleRetainRotation` 本轮三轮均未复现，仍按存量 flaky 记录，与本版改动无关。
 

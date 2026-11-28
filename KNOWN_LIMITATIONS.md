@@ -170,6 +170,16 @@
 - **关闭方式**：执行 `SET auto_balance = off`（配置项登记于 `pkg/sql/config.go`，取值 on/off/1/0），关闭后周期循环与事件触发均不启动，行为回到 v2.0.8（仅手动 `BALANCE`）；周期用 `SET auto_balance_interval = <毫秒>`（默认 3000，依附 `auto_balance` 生效）调整。显式配置优先于生产默认装配：一旦该项被显式设置过，后端默认装配不再覆盖其开关与周期。若希望彻底不产生后台迁移，除关闭 `auto_balance` 外，也可只对个别节点手动执行 `BALANCE` 控制时机。
 - **边界**：自动均衡与手动 `BALANCE` 共用同一把 `balanceMu` 与同一套判据（region 数极差 ≤ `balanceConvergedSpread`=1），因此 §3.9 的单轮上限 32、按 region 数加权、单点失败整轮中止等残留边界同时适用于后台循环；事件触发只保证"事件到即尝试一次"，不保证单次即收敛。
 
+### 3.12 宕机重指派 / 均衡统计 / 归属广播的残留边界（v2.0.9 R2 回改后）
+
+v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看负载、均衡重复扫 DOWN 节点）、F2（`failoverDone` 不复位致二次宕机不再重指派；均衡极差/收敛把 DOWN 节点计入；`SHOW NODES` 状态与心跳判定不同源）、F3（迁移落定后不向对端广播权威归属，陈旧 owner 长期残留）三类缺陷。回改后仍有以下边界：
+
+- **重指派判据仍是 region 数**：`failoverTargets` 按 `balanceRegionCounts` 的 region 数升序选目标（负载平手时远端优先、再按节点 ID 升序），并在同一轮内对已分配量自增分摊；不引入行数/字节数权重，也不考虑目标节点的 CPU/磁盘水位。**影响**：大 region 与小 region 被同等看待，重指派后"region 数平衡但数据量/热点不均"仍可能出现。**建议**：以 `SHOW REGION ROUTES` 与各 region 行数实际核对；热点布局需 `ASSIGN REGION` 手工收拢。
+- **不可达判定依赖心跳超时**：`regionHoldsLocalTarget` 把远端扫描失败归类为"节点不可达"（`errNodeUnreachable` 错误链）而非"未持有"，均衡侧对不可达目标跳过候选继续；但"是否 DOWN"仍由心跳 `LastSeen` 派生（与 `SHOW NODES` 同源，默认超时口径见 `pkg/cluster`）。**影响**：心跳抖动窗口内，一个实际存活的节点可能被判 DOWN 而在该轮被跳过，重指派/均衡推迟到下一轮；反之刚掉线的节点在超时未到前仍可能被选为目标，该条迁移会失败并按"目标不可达"跳过，不整轮中止。**建议**：跨机房/高延迟部署需按 RTT 调 `heartbeat` 超时，不要用默认值直接套用。
+- **`pending_failover` 不计入极差**：v2.0.9 R2 起均衡极差与收敛判定只统计**活节点**，DOWN 节点名下待回迁的 region 数单独打点（日志 `pending_failover=`）。**影响**：DOWN 节点离线期间，其 region 在极差口径中"不存在"；节点回 UP 后真实布局重新可见，极差会跳变一次，后台均衡需再跑若干轮才摊平（受迁移冷却限速）。**建议**：节点回 UP 后观察 `sql: balance round` 的 `spread` / `pending_failover` 而非只看单轮 `converged`。
+- **权威归属广播是"尽力补推"，不是强同步**：迁移落定（`migrate-region:<rid>-><node>`）与 failover 落定（`failover-down-node:<id>`）后向全部对端覆盖式推送权威归属，对端不可达时记录待补推（`RouteViewPendingNodes`），待其回 UP 后补推。**影响**：对端长时间离线期间，其本地路由视图仍是旧 owner，从该端发起的读可能被转发到旧 owner 后失败（写路径以权威视图为准，数据副本条数不受广播影响，也不会丢数据）。**建议**：节点长期离线后重新接入，先 `SHOW REGION ROUTES CONSISTENCY` 核对再承载流量。
+- **`SHOW REGION ROUTES CONSISTENCY` 只报告不修复**：新增语句逐 region 对比"本机权威 owner"与"各端上报 owner"，输出 `region_id/table_id/node/expected_owner/actual_owner/detail`（不一致时为 `owner_mismatch`）；只做归属比对，不校验数据副本条数/内容，也不自动改写对端视图。**影响**：一致性为 0 差异只代表归属认知一致，不代表副本完整；差异需人工处置（`BALANCE` 或 `ASSIGN REGION`，或等待下一轮广播补推）。**建议**：把它当"归属认知体检"而非"数据一致性校验"。
+
 ## 4. 文档边界
 
 - **限制描述**：docs/ 下设计文档（T1–T42、M 系列、E 系列）为中文开发记录，供实现追溯与深入阅读；产品手册提供中英文 11 章节面向用户文档。
