@@ -2990,6 +2990,16 @@ func (p *parser) parseSelectColumn() (SelectColumn, error) {
 		}
 		return sc, nil
 	}
+	// v2.1.0 H5：USER / DATABASE 在词法层已登记为关键字（CREATE USER、
+	// CREATE DATABASE 语法用），因此 SELECT USER() / DATABASE() 走不到下方
+	// ident 分支。此处按"关键字名 + 左括号"识别为无参标量函数；无括号时
+	// 保持原有关键字报错语义不变（如 SELECT USER FROM t 仍报 expected
+	// select column），避免把关键字放宽成列标识符。
+	if p.cur().kind == tokKeyword && p.peekKind() == tokLParen {
+		if upper := strings.ToUpper(p.cur().text); isSessionInfoFunc(upper) {
+			return p.parseScalarFuncColumn(upper)
+		}
+	}
 	if p.cur().kind == tokIdent {
 		first := p.cur().text
 		// 聚合/窗口函数：COUNT/SUM/AVG/MAX/MIN/ROW_NUMBER/RANK/DENSE_RANK(...)
@@ -3001,6 +3011,12 @@ func (p *parser) parseSelectColumn() (SelectColumn, error) {
 			case "VERSION":
 				// D7.2：无参标量内置函数 version()，executor 直接求值。
 				return p.parseScalarFuncColumn("VERSION")
+			case "DATABASE", "SCHEMA", "USER", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER":
+				// v2.1.0 H5：MySQL 会话信息函数（数据库名 / 当前账号），
+				// 无参且不依赖行上下文，executor 按会话求值（与 VERSION 同一
+				// 投影路径，见 session_func.go）。含义与无 schema 概念下的
+				// 返回值约定见 KNOWN_LIMITATIONS §1.9。
+				return p.parseScalarFuncColumn(upper)
 			}
 			// v1.19.0 D6：JSON 函数列交给下方通用 parseExpr 解析（Expr 承载 Fn 节点），
 			// 以便与算术表达式、别名等组合；其余未注册函数名保持原有报错。

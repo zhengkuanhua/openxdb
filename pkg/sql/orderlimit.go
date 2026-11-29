@@ -161,7 +161,7 @@ func (e *Executor) execDistributedOrder(sess *Session, tx txn.Txn, meta *TableMe
 		}
 		return cmp < 0
 	})
-	return e.finishSelect(meta, s, got, true)
+	return e.finishSelect(sess, meta, s, got, true)
 }
 
 // scanMergedClusterTop 无 ORDER BY 分页优化：各分片按内层物理键序取足量 n 行，

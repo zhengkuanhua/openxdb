@@ -63,6 +63,17 @@
 - **影响**：带 `CHECK OPTION` 的视图写入失败粒度为**整条语句**——多行 `INSERT` / 多行 `UPDATE` 中任一行越界即全语句回滚（此前已处理的行同样不落盘，语句末尾统一应用写集的设计天然保证这一点）。校验复用查询侧条件求值（`matchWhereRel`），不引入额外全表扫描，仅在逐行写入路径上多一次条件求值开销；写入仍按 A1 的列映射落到基表，权限按基表判定。不带 `CHECK OPTION` 的视图沿用 A1 行为——视图「看不到」的基表行同样可能被 `UPDATE` / `DELETE` 改动（与 MySQL 无 `CHECK OPTION` 时一致）。视图列映射与校验条件均在 `CREATE VIEW` 时静态固化，`ALTER TABLE` 增删改被引用的基表列**不会**刷新既有视图，失效后写入报 `unknown column`。语句级额外开销为一次视图目录读取（每条视图 DML 一次只读事务，显式事务内复用当前事务），无计划期缓存。
 - **建议**：需要严格约束「写入不得越出视图可见范围」时使用 `WITH CHECK OPTION`；批量写入前在应用层预校验可减少整条语句回滚的代价（一行越界会使同批全部回滚）。需要 `ON DUPLICATE KEY UPDATE` 的更新分支也受约束时，改为显式 `UPDATE`（走校验）或应用层比对。`LOCAL` 与 `CASCADED` 可任选其一，本版本无行为差异。基表结构变更（尤其重命名 / 删除被视图引用的列）后重建视图以刷新列映射与校验条件。高频写入路径直接写基表可省去每语句一次的视图目录读取。旧版本创建的视图如需可写或需要校验，重建一次即可补齐映射与条件。
 
+### 1.9 会话信息标量函数（`DATABASE()` / `SCHEMA()` / `USER()` / `CURRENT_USER()` / `SESSION_USER()`）边界
+
+- **已支持范围（v2.1.0 新增）**：`SELECT` 投影位置的无参调用——`DATABASE()`、`SCHEMA()`、`USER()`、`CURRENT_USER()`、`SESSION_USER()`、`SYSTEM_USER()`；可与 `FROM`/`JOIN`/`GROUP BY`/聚合列混用（如 `SELECT COUNT(*), DATABASE() FROM t`），大小写不敏感。求值位置与既有 `VERSION()` 完全一致（无 `FROM` 常量投影、`finishSelect` 投影、`finishRel` 投影、聚合投影），不引入新的执行路径。
+- **语义映射**：`DATABASE()` ≡ `SCHEMA()`（MySQL 亦为同一函数的两个名字）返回会话当前库，`USE` 切换即时生效，未指定库时为 `default`；`USER()` ≡ `SESSION_USER()` ≡ `SYSTEM_USER()`，`CURRENT_USER()` 与 `USER()` 恒等（无 `SECURITY DEFINER` 身份切换）。
+- **无 schema 概念的返回口径**：OpenXDB 是「库 → 表」两层命名，没有 MySQL 的 schema 层。为满足客户端探测习惯（Connector/J 会话初始化、GORM/MyBatis 连接校验、Navicat 库信息展示都会直接 `SELECT DATABASE()`），`DATABASE()`/`SCHEMA()` **不使用 MySQL 的"无当前库返回 `NULL`"语义**，而是恒返回一个有效库名（默认 `default`），避免客户端把 `NULL` 误判为未选中库而中断初始化。
+- **账号展示口径**：`USER()` 系列返回 `user@host` 形态，host 侧恒为通配符 `%`（OpenXDB 账号模型只有用户名，无「用户@主机」维度，见 `GRANT` 语法），因此 `user@localhost`、`user@10.0.0.5` 等按主机区分的展示不会出现；未鉴权降级身份（用户名为空串）显式展示为 `guest@%`，不伪装成 `root`、也不返回空串。
+- **与 MySQL 的差异**：① `CURRENT_USER()` 不区分「认证账号」与「当前生效账号」，与 `USER()` 恒等；② `SYSTEM_USER()` 无独立系统账号概念，等同于 `USER()`；③ 返回值固定字符串，`mysql.user` / `information_schema` 侧不因此新增字段。
+- **不支持的场景**：仅支持**投影位置的无参调用**。`WHERE`/`HAVING`/`ORDER BY` 表达式中的 `DATABASE()`、带参形式 `USER(x)`（解析期报 `expected select column` / `unsupported scalar function`）、以及 `SELECT database` 这种无括号写法（`DATABASE`/`USER` 是词法关键字，仍按原 `expected select column` 报错，不放宽为列标识符）均不生效。
+- **查询缓存**：返回值随会话身份与当前库变化，含上述函数的 `SELECT` **不进入 M9 查询缓存**（缓存键只有规范化 SQL 文本，跨会话复用会串号）。
+- **建议**：以 `DATABASE()` 做库探测的 ORM/客户端可直接使用；需要「库是否已选中」的严格判定时，请改用 `SHOW TABLES` 的行为或应用层状态，不要依赖 `DATABASE() IS NULL`。
+
 ## 2. 性能边界
 
 ### 2.1 协议/解析性能边界（v1.13.0 已落地 P1 并发处理；v1.14.0 落地 P0 只读并行 + P1 组提交定时窗口）

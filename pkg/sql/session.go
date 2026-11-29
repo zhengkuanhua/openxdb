@@ -29,6 +29,15 @@ type Session struct {
 	// T39 会话级当前库（USE 切换；空串按 default 处理，存量兼容）。
 	CurrentDB string
 
+	// v2.1.0 H5：会话用户（USER()/CURRENT_USER()/SESSION_USER() 等会话
+	// 信息函数的求值来源）。鉴权态由 pkg/server 连接握手持有，SQL 层不
+	// 存凭据；执行入口 ExecuteTextAsSession 每条语句把调用方 user 写入
+	// 此处，仅用于会话信息函数展示，不参与权限判定（权限仍由
+	// checkPrivilege(stmt, user) 用参数校验）。独立 userMu 而非 mu：
+	// 求值发生在投影热路径，避免与事务/快照状态锁争用。
+	userMu  sync.RWMutex
+	curUser string
+
 	// 显式事务状态（BEGIN 后置位，COMMIT/ROLLBACK 复位）。
 	inTx  bool
 	curTx txn.Txn

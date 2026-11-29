@@ -839,6 +839,13 @@ func (e *Executor) ExecuteTextAs(stmt Stmt, sqlText, user string) (*Result, erro
 // 状态（BEGIN/COMMIT/ROLLBACK）与语句快照属于指定会话，多连接可并行
 // 执行互不干扰。会话对象由 Executor.NewSession 创建。
 func (e *Executor) ExecuteTextAsSession(stmt Stmt, sqlText, user string, sess *Session) (*Result, error) {
+	// v2.1.0 H5：记录本语句执行身份，供 DATABASE()/USER()/CURRENT_USER() 等
+	// 会话信息函数求值（Session 不持有凭据，也不参与鉴权；权限判定仍在下方
+	// checkPrivilege 用同一 user 参数完成）。写入后立即生效，语句内多次出现
+	// 会话信息函数取同一值。
+	if sess != nil {
+		sess.SetCurrentUser(user)
+	}
 	// D6.2：replica 只读强制——写语句（isWriteStmt 白名单）在 replica
 	// 模式下一律拒绝，只读查询/事务控制/配置语句放行（仅 replica 模式
 	// 装配，主端 start 默认关闭零回归）。批量并行读路径与所有直调入口
@@ -867,7 +874,11 @@ func (e *Executor) ExecuteTextAsSession(stmt Stmt, sqlText, user string, sess *S
 	return e.execTimed(sess, user, sqlText, stmt, func() (*Result, error) {
 		// M9 查询缓存：仅 autocommit 下的 SELECT 参与缓存（显式事务内
 		// 依赖事务快照，结果不缓存也不查缓存，保持快照隔离语义）。
-		if ss, ok := stmt.(*SelectStmt); ok && e.qc.Enabled() && e.autocommit(sess) {
+		// v2.1.0 H5：含会话信息函数（DATABASE/SCHEMA/USER/CURRENT_USER/
+		// SESSION_USER/SYSTEM_USER）的 SELECT 不进缓存——返回值随会话身份
+		// 与当前库变化，而缓存键只有规范化 SQL 文本，复用会串号。
+		if ss, ok := stmt.(*SelectStmt); ok && e.qc.Enabled() && e.autocommit(sess) &&
+			!selectHasSessionInfoFunc(ss) {
 			key := NormalizeSQL(sqlText)
 			if res, hit := e.qc.Get(key); hit {
 				return res, nil
@@ -3517,8 +3528,9 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 					return nil, err
 				}
 			case sc.Func != "":
-				// D7.2：无 FROM 标量函数（VERSION()）直接求值。
-				v, err = evalScalarFunc(sc.Func)
+				// D7.2：无 FROM 标量函数（VERSION()）直接求值；v2.1.0 H5：
+				// 会话信息函数（DATABASE/SCHEMA/USER 等）经同一入口按 sess 求值。
+				v, err = evalScalarFuncWithSession(sess, sc.Func)
 				if err != nil {
 					return nil, err
 				}
@@ -3700,7 +3712,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 				}
 			}
 		}
-		return e.finishSelect(meta, s, rows, ordered)
+		return e.finishSelect(sess, meta, s, rows, ordered)
 	}
 	// 二级索引优化：WHERE 命中索引列等值/范围
 	if rows, ordered, err = e.indexLookup(sess, tx, meta, s); err != nil {
@@ -3725,7 +3737,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 					}
 					rows = append(rows, row)
 				}
-				return e.finishSelect(meta, s, rows, true)
+				return e.finishSelect(sess, meta, s, rows, true)
 			}
 			return e.execDistributedOrder(sess, tx, meta, s)
 		}
@@ -3777,7 +3789,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 		}
 		return out
 	}())
-	return e.finishSelect(meta, s, rows, ordered)
+	return e.finishSelect(sess, meta, s, rows, ordered)
 }
 
 // indexLookup 用二级索引满足 WHERE（等值/范围）与 ORDER BY。
@@ -3888,7 +3900,7 @@ func (e *Executor) indexLookup(sess *Session, tx txn.Txn, meta *TableMeta, s *Se
 
 // finishSelect 聚合 / 排序 / 限行 / 投影。
 // ordered=true 表示 rows 已按 ORDER BY 列升序（来自索引序），跳过重复排序。
-func (e *Executor) finishSelect(meta *TableMeta, s *SelectStmt, rows [][]Value, ordered bool) (*Result, error) {
+func (e *Executor) finishSelect(sess *Session, meta *TableMeta, s *SelectStmt, rows [][]Value, ordered bool) (*Result, error) {
 	// 排序（v1.15.0 W4：ORDER BY 索引顺序扫描免排序）
 	// 命中主键/单列索引候选时先做 O(n) 已序验证（比较基准 compareVal），验证通过
 	// 才免排序；ordered=true（既有索引序/分布式归并序）也统一验证兜底——单列主键
@@ -3948,7 +3960,7 @@ func (e *Executor) finishSelect(meta *TableMeta, s *SelectStmt, rows [][]Value, 
 		return e.finishSelectWindow(meta, s, rows)
 	}
 	if hasAgg {
-		return e.doAgg(meta, s, rows)
+		return e.doAgg(sess, meta, s, rows)
 	}
 	// 投影
 	res := &Result{}
@@ -3973,8 +3985,9 @@ func (e *Executor) finishSelect(meta *TableMeta, s *SelectStmt, rows [][]Value, 
 				}
 				out = append(out, v)
 			} else if c.Func != "" {
-				// D7.2：标量函数列（VERSION()）不依赖行上下文。
-				v, err := evalScalarFunc(c.Func)
+				// D7.2：标量函数列（VERSION()）不依赖行上下文；v2.1.0 H5：
+				// 会话信息函数同样不依赖行上下文，按会话求值。
+				v, err := evalScalarFuncWithSession(sess, c.Func)
 				if err != nil {
 					return nil, err
 				}
@@ -4053,11 +4066,24 @@ func (e *Executor) finishSelectWindow(meta *TableMeta, s *SelectStmt, rows [][]V
 	return res, nil
 }
 
-func (e *Executor) doAgg(meta *TableMeta, s *SelectStmt, rows [][]Value) (*Result, error) {
+func (e *Executor) doAgg(sess *Session, meta *TableMeta, s *SelectStmt, rows [][]Value) (*Result, error) {
 	res := &Result{}
 	out := make([]Value, 0, len(s.Columns))
 	for _, c := range s.Columns {
 		res.Columns = append(res.Columns, c.Name)
+		if c.Func != "" {
+			// v2.1.0 H5：聚合投影混入无参标量函数列（DATABASE()/USER()/
+			// VERSION() 等）时按会话求值，不进入聚合参数提取——旧实现会让
+			// 空列引用（Col/Expr 均空）落到 relValue，触发空指针崩溃。
+			v, err := evalScalarFuncWithSession(sess, c.Func)
+			if err != nil {
+				return nil, err
+			}
+			res.ColTypes = append(res.ColTypes, "TEXT")
+			res.ColNullable = append(res.ColNullable, false)
+			out = append(out, v)
+			continue
+		}
 		res.ColTypes = append(res.ColTypes, aggResultType(meta, nil, rows, &c))
 		res.ColNullable = append(res.ColNullable, c.Agg != "COUNT" && len(rows) == 0)
 		v, err := aggColumn(meta, rows, &c)
@@ -5741,6 +5767,17 @@ func (e *Executor) aggRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) (*
 	out := make([]Value, 0, len(s.Columns))
 	for _, c := range s.Columns {
 		res.Columns = append(res.Columns, c.Name)
+		if c.Func != "" {
+			// v2.1.0 H5：JOIN/子查询聚合路径同样支持无参标量函数列。
+			v, err := evalScalarFuncWithSession(sess, c.Func)
+			if err != nil {
+				return nil, err
+			}
+			res.ColTypes = append(res.ColTypes, "TEXT")
+			res.ColNullable = append(res.ColNullable, false)
+			out = append(out, v)
+			continue
+		}
 		res.ColTypes = append(res.ColTypes, aggResultType(nil, rel, rel.Rows, &c))
 		res.ColNullable = append(res.ColNullable, c.Agg != "COUNT" && len(rel.Rows) == 0)
 		v, err := aggValues(rel, rel.Rows, &c)
@@ -5861,6 +5898,16 @@ func (e *Executor) groupRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) 
 			}
 			if c.Case != nil {
 				v, err := e.evalCaseRel(sess, tx, rel, g.rows[0], c.Case)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, v)
+				continue
+			}
+			if c.Func != "" {
+				// v2.1.0 H5：GROUP BY 下无参标量函数列按会话求值（不参与
+				// 分组键校验，也不依赖组内首行）。
+				v, err := evalScalarFuncWithSession(sess, c.Func)
 				if err != nil {
 					return nil, err
 				}
@@ -6210,8 +6257,9 @@ func (e *Executor) finishRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel,
 				}
 				out = append(out, v)
 			} else if c.Func != "" {
-				// D7.2：标量函数列（VERSION()）不依赖行上下文。
-				v, err := evalScalarFunc(c.Func)
+				// D7.2：标量函数列（VERSION()）不依赖行上下文；v2.1.0 H5：
+				// 会话信息函数同样不依赖行上下文，按会话求值。
+				v, err := evalScalarFuncWithSession(sess, c.Func)
 				if err != nil {
 					return nil, err
 				}
