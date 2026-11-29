@@ -675,4 +675,6 @@ F3 后残留 8 行差异的根因：`SHOW REGION ROUTES` 展示层与 `GET_ROUTE
 
 F3-b 回改后，§11 的两项 FAIL（R2-A 宕机侧不收敛、R4 布局终态不一致）在三机真机上**全部转 PASS**：R2 三段首轮收敛，R4 三端归属零差异且 `CONSISTENCY` 零行。残留能力边界（自愈只改归属不改数据、10s 节流、重分配单跳 best-effort、混部退化）已登记 `KNOWN_LIMITATIONS.md` §3.12。版本发布动作已由用户授权完成：2026-11-29 创建 annotated tag `v2.0.9` 并推送 `gitee` / `origin`，主分支与 tag 三端 SHA 一致。
 
+> 注：本轮所有远端状态判定均以 `git ls-remote` 直读远端为准。该工作副本的本地 remote-tracking 引用长期未刷新（`refs/remotes/origin/main` 仍停在远古提交 `810b423`，且不存在 `refs/remotes/gitee/*`，`git status -sb` 对 `gitee/main` 显示 `[gone]`）；`git fetch gitee` 回显 `[new branch]` 但引用未落盘，`git update-ref` 亦未生效，属本地引用存储的环境现象，与本次发布无关，后续核验请继续以 `git ls-remote` 的 SHA 比对为唯一依据。
+
 *（内容由AI生成，仅供参考）*
