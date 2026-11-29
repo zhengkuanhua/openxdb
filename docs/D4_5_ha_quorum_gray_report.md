@@ -619,4 +619,60 @@ Nov 27 14:49:09 (203) balance summary: migrated=0 limit=32 min=12 max=18 local_g
 | R3 round/summary 逐条配对 | `temp/evidence/r34.json` |
 | R4 终态与不一致 region 明细 | `temp/evidence/final_snapshot.json`、`temp/evidence/r4_diff.json` |
 
+## 12. v2.0.9 R2 F3 / F3-b 回改后真机复验（2026-11-28 ~ 2026-11-29）
+
+本节承接 §11 的 FAIL 判定，记录 F1~F3 与 F3-b 回改完成后的真机复验与终判。§11 的 FAIL 结论保留为历史事实，本节给出闭合结论。
+
+### 12.1 复验环境与部署
+
+| 项 | 内容 |
+|---|---|
+| 三机拓扑 | 201=node-a、202=node-b、203=node-c，三独立 IP，可真实断网隔离 |
+| 连接方式 | SSH root + ed25519 key（paramiko），SQL 经 201 上 `mysql` 客户端下发 |
+| 二进制 | F3 修复版 `openxdb-v209-f3-bin`（md5 `1bb1fa5...`）→ F3-b 修补版（md5 `04e34f7...`），均三机覆盖 `/usr/local/bin/openxdb` 后 `systemctl restart openxdb` |
+| 编译环境 | 201 用 `devtoolset-11` 编译，`/tmp/rdlib` 补 snappy/lz4/zstd 软链；203 缺 `libzstd.so.1` 已自 201 拷贝并 `ldconfig` |
+
+### 12.2 R2 宕机收敛复验（三段）
+
+| 阶段 | 结果 | 关键读数 |
+|---|---|---|
+| F3 前（§11.3 口径） | **FAIL** | 停 node-a 后存活侧 `spread` 冲到 17，长时间不收敛 |
+| F3 修复后 | PASS | 存活端 `spread<=1`，二次宕机重指派生效（日志出现 `failover done reset`） |
+| F3-b 终验（三段复跑） | **PASS（3/3）** | 三段均首轮收敛，`spread<=1` 落点 0~3.3s |
+
+### 12.3 R4 布局终态与归属一致性
+
+| 阶段 | 三端视图 | 差异 | 判定 |
+|---|---|---|---|
+| F3 前 | node-b `{16,14,13}`，极差 3 | 三端存在 1/43 region 不一致；日志 `converged=false` 却 `reason=converged migrated=0` | **FAIL**（收敛判据自相矛盾 + 自愈通道缺失） |
+| F3 修复后 | 三端视图一致 | `CONSISTENCY` 仅 node-b 报 8 行**空 owner mismatch** | 待修（`expected` 口径两端不同源） |
+| F3-b 终验 | 三端视图一致 | 三端归属差异 **0 行**；`SHOW REGION ROUTES CONSISTENCY` 三端合计 **0 行** | **PASS** |
+
+F3 后残留 8 行差异的根因：`SHOW REGION ROUTES` 展示层与 `GET_ROUTE_VIEW` 服务端补记对 `Node==""` 的空归属处理不同（一侧补成所属节点、一侧渲染为 `-`），同一 region 被自报差异。F3-b 抽出 `routeViewDisplayOwner` 统一 `expected` 口径后消除。
+
+### 12.4 R5 / R7 / R8 与本地回归
+
+| 项 | 结果 |
+|---|---|
+| `go build ./...` | exit 0 |
+| `go vet ./pkg/sql ./pkg/cluster ./pkg/db` | exit 0（无输出） |
+| `gofmt -l`（改动文件） | 无输出 |
+| 定向回归 `TestV209|TestR2F` | 39 例全 PASS（15.668s，0 FAIL） |
+| 全仓 `go test ./... -count=1` × 3 轮 | 三轮 exit 0、零失败；墙钟 276.6s / 158.5s / 168.6s（`pkg/sql` 248.3s / 132.0s / 141.6s），`FAIL` / `build failed` / `panic:` 零命中 |
+| R7 文档同步 | CHANGELOG / RELEASE_NOTES / README / KNOWN_LIMITATIONS §3.12 已随 F3-b 同步，本节为复验交付物 |
+| R8 复验报告 | 本节即交付物 |
+
+### 12.5 R6 版本纪律核对
+
+| 项 | 核对结果 |
+|---|---|
+| 版本常量 | `pkg/version`（`version.go`）= `v2.0.9` |
+| 最新 tag | 仍为 `v2.0.8`（`v2.0.9` 未打 tag） |
+| 双远端 | 本地提交未推送，`gitee` / `origin` 均落后于本地 HEAD；打 tag 与双端推送**等待用户授权** |
+| 未跟踪文件 | `DEV_PLAN_*.md`、`d204.diff`、`bench/` 产物按项目纪律**不入库** |
+
+### 12.6 本节结论
+
+F3-b 回改后，§11 的两项 FAIL（R2-A 宕机侧不收敛、R4 布局终态不一致）在三机真机上**全部转 PASS**：R2 三段首轮收敛，R4 三端归属零差异且 `CONSISTENCY` 零行。残留能力边界（自愈只改归属不改数据、10s 节流、重分配单跳 best-effort、混部退化）已登记 `KNOWN_LIMITATIONS.md` §3.12。当前仅差版本发布动作（打 tag + 双远端推送），需用户授权后执行。
+
 *（内容由AI生成，仅供参考）*

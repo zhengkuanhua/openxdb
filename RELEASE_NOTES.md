@@ -80,6 +80,39 @@
 
 **存量用例抖动（该轮作废、不计入上表）**：本 Phase 首轮全仓回归命中 `pkg/db` `TestDBSyncReplSemiSyncConfirmed` 失败（`semi-sync confirmed should not degrade`，`Degraded:true` / `LastWaitMs:0` / `OnlineSlaves:0`）。该用例文件自 v1.0.0 后从未改动，`pkg/db` 相对 R2 起点（b8e35db）零 diff，单跑 `-count=3` 全 PASS，判定为全仓高负载下的存量时序抖动（半同步等 ack 瞬时降级）；未修改该用例、未改 `pkg/db` 任何代码，与 `TestNew5ConcurrentGetNoDup` / `TestD44RestartPrunesSupersededRegions` / `TestBackupScheduleRetainRotation` 同性质。
 
+## v2.0.9 R2 F3-b 补丁（2026-11-29）
+
+R2 的 F3 真机复验后仍残留两类缺口，本节记录**同版本内**的补丁结果。版本号不进位（仍 `v2.0.9`），无语法变更、无数据格式与配置项变更。
+
+### 缺陷与修复
+
+| 项 | 复验现象 | 补丁 |
+| --- | --- | --- |
+| F3-b-1（P0） | 同一 region 在 `SHOW REGION ROUTES` 显示 `node-b`，在 `SHOW REGION ROUTES CONSISTENCY` 里 `expected_owner` 却是 `-`：node-b 自报 8 行差异、node-a/node-c 报 0 行 | 抽出单一解析 `routeViewDisplayOwner(node, ownerID)`（`Node==""` → 该视图所属节点），`SHOW REGION ROUTES` 的 `node` 列、`GET_ROUTE_VIEW` 服务端补记、CONSISTENCY 的 `expected`/`actual` 三处共用；`expected` 改取 `router.AllRegions()` |
+| F3-b-1 分类 | 差异只有 `owner_mismatch` 一种，无法区分"本机未指派、靠展示层缺省撑起来"的归属 | `detail` 扩为 `owner_mismatch` / **`local_unassigned`** / `missing_on_node` / `extra_on_node` 四类；不可达节点仍单列 `node_unreachable` |
+| F3-b-2（P0） | `{16,14,13}` 终态下中间节点每 tick 输出 `converged=false spread=3 ... reason=converged migrated=0 action=skip-no-spread`：自相矛盾且不落任何动作，偏斜与视图差异永久残留 | 收敛以 `balanceCountSpan` 的**全局极差**为唯一判据；真正收敛才允许 `reason=converged`；未收敛且本机无超额 → `reason=peer-imbalance-resync` 并强制执行 `resyncAndRequestRebalance`；触顶仍不收敛 → `reason=max-migrations-not-converged` |
+| F3-b-3（P1） | 均衡是推式的：本机不是最重节点时，没有任何机制纠正他端陈旧视图或请最重节点重分配 | 新增 `pkg/sql/routeview_heal.go`：向存活对端拉 `GET_ROUTE_VIEW`，按"纪元高者 → 同纪元多数票 → NodeID 字典序最小"裁决权威 owner，回写本机并 `persistRegions` 落盘，再走 `broadcastAuthoritativeRouteView` 全网覆盖；只改归属不改数据，幂等；`routeViewHealInterval`=10s 节流 |
+| F3-b-4（P1） | 两端互相等待，无显式"请你立刻重分配"的手段 | 新增 `pkg/cluster/rebalance.go`：`BALANCE_REQUEST`(74) / `BALANCE_REQUEST_OK`(75)；`Server.SetRebalanceHandler` ← `db.StartCluster` 接线 `Executor.HandlePeerRebalanceRequest`；对端异步执行、立即回执，`peerRebalanceBusy` 保证同时只跑一轮；未装配回执 `Err`（旧节点零回归） |
+
+### 验证
+
+| 项目 | 结果 |
+| --- | --- |
+| `go build ./...` | exit 0 |
+| `go vet ./pkg/sql ./pkg/cluster ./pkg/db` | exit 0（无输出） |
+| `gofmt -l`（本次改动文件） | 无输出 |
+| `go test ./pkg/sql -run "TestV209\|TestR2F" -count=1 -v` | **39 例全 PASS（15.668s，0 FAIL）** |
+| 全仓 `go test ./... -count=1` 连续 3 轮 | 三轮均 exit 0、零失败，墙钟 276.6s / 158.5s / 168.6s（`pkg/sql` 248.3s / 132.0s / 141.6s），`FAIL` / `build failed` / `panic:` 零命中 |
+| 三机真机复验（201/202/203，F3-b 二进制 md5 `04e34f7...`） | R2 三段复跑全 PASS（首轮 `spread<=1` 在 0~3.3s）；R4 三端归属差异 0 行；CONSISTENCY 三端合计 0 行 |
+
+新增用例（9 例）：`TestV209ReconcileRouteViewOwnersPicksAuthoritative`、`TestV209RouteViewHealOverridesStaleOwner`、`TestV209BalanceNotConvergedMustAct`、`TestV209BalanceConvergedKeepsConvergedReason`、`TestV209PeerRebalanceRequestTriggersBalance`、`TestV209AdoptUnassignedOwnerChanges`、`TestV209ConsistencyUnassignedMatchesShowRegionRoutes`、`TestV209RouteViewHealAdoptsUnassignedAndPersists`、`TestV209ConsistencyLocalUnassignedClassified`。
+
+### 可见面变更
+
+- `BALANCE` 日志：`reason` 新增 `peer-imbalance-resync` / `max-migrations-not-converged`；`action` 新增 `resync-request-rebalance:<node>`；新增 `sql: balance not converged but no local excess: resync done (healed=<N>), rebalance requested from "<node>"`。
+- 新增 `sql: route view heal(<reason>): ...` 与 `sql: route view resync(<reason>): authoritative view pushed to <N> node(s)` 系列日志。
+- `SHOW REGION ROUTES CONSISTENCY` 的 `detail` 由 2 类扩为 4 类。
+
 ## 已知事项
 
 - 残留边界详见 `KNOWN_LIMITATIONS.md` §3.9（单轮上限 32、按 region 数加权、单点失败整轮中止、迁移冷却限速）与新增 §3.11（自动均衡默认开启的后台影响与关闭方式）。

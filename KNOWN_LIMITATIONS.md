@@ -170,7 +170,7 @@
 - **关闭方式**：执行 `SET auto_balance = off`（配置项登记于 `pkg/sql/config.go`，取值 on/off/1/0），关闭后周期循环与事件触发均不启动，行为回到 v2.0.8（仅手动 `BALANCE`）；周期用 `SET auto_balance_interval = <毫秒>`（默认 3000，依附 `auto_balance` 生效）调整。显式配置优先于生产默认装配：一旦该项被显式设置过，后端默认装配不再覆盖其开关与周期。若希望彻底不产生后台迁移，除关闭 `auto_balance` 外，也可只对个别节点手动执行 `BALANCE` 控制时机。
 - **边界**：自动均衡与手动 `BALANCE` 共用同一把 `balanceMu` 与同一套判据（region 数极差 ≤ `balanceConvergedSpread`=1），因此 §3.9 的单轮上限 32、按 region 数加权、单点失败整轮中止等残留边界同时适用于后台循环；事件触发只保证"事件到即尝试一次"，不保证单次即收敛。
 
-### 3.12 宕机重指派 / 均衡统计 / 归属广播的残留边界（v2.0.9 R2 回改后）
+### 3.12 宕机重指派 / 均衡统计 / 归属广播 / 视图自愈的残留边界（v2.0.9 R2 F3-b 补丁后）
 
 v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看负载、均衡重复扫 DOWN 节点）、F2（`failoverDone` 不复位致二次宕机不再重指派；均衡极差/收敛把 DOWN 节点计入；`SHOW NODES` 状态与心跳判定不同源）、F3（迁移落定后不向对端广播权威归属，陈旧 owner 长期残留）三类缺陷。回改后仍有以下边界：
 
@@ -178,7 +178,10 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 - **不可达判定依赖心跳超时**：`regionHoldsLocalTarget` 把远端扫描失败归类为"节点不可达"（`errNodeUnreachable` 错误链）而非"未持有"，均衡侧对不可达目标跳过候选继续；但"是否 DOWN"仍由心跳 `LastSeen` 派生（与 `SHOW NODES` 同源，默认超时口径见 `pkg/cluster`）。**影响**：心跳抖动窗口内，一个实际存活的节点可能被判 DOWN 而在该轮被跳过，重指派/均衡推迟到下一轮；反之刚掉线的节点在超时未到前仍可能被选为目标，该条迁移会失败并按"目标不可达"跳过，不整轮中止。**建议**：跨机房/高延迟部署需按 RTT 调 `heartbeat` 超时，不要用默认值直接套用。
 - **`pending_failover` 不计入极差**：v2.0.9 R2 起均衡极差与收敛判定只统计**活节点**，DOWN 节点名下待回迁的 region 数单独打点（日志 `pending_failover=`）。**影响**：DOWN 节点离线期间，其 region 在极差口径中"不存在"；节点回 UP 后真实布局重新可见，极差会跳变一次，后台均衡需再跑若干轮才摊平（受迁移冷却限速）。**建议**：节点回 UP 后观察 `sql: balance round` 的 `spread` / `pending_failover` 而非只看单轮 `converged`。
 - **权威归属广播是"尽力补推"，不是强同步**：迁移落定（`migrate-region:<rid>-><node>`）与 failover 落定（`failover-down-node:<id>`）后向全部对端覆盖式推送权威归属，对端不可达时记录待补推（`RouteViewPendingNodes`），待其回 UP 后补推。**影响**：对端长时间离线期间，其本地路由视图仍是旧 owner，从该端发起的读可能被转发到旧 owner 后失败（写路径以权威视图为准，数据副本条数不受广播影响，也不会丢数据）。**建议**：节点长期离线后重新接入，先 `SHOW REGION ROUTES CONSISTENCY` 核对再承载流量。
-- **`SHOW REGION ROUTES CONSISTENCY` 只报告不修复**：新增语句逐 region 对比"本机权威 owner"与"各端上报 owner"，输出 `region_id/table_id/node/expected_owner/actual_owner/detail`（不一致时为 `owner_mismatch`）；只做归属比对，不校验数据副本条数/内容，也不自动改写对端视图。**影响**：一致性为 0 差异只代表归属认知一致，不代表副本完整；差异需人工处置（`BALANCE` 或 `ASSIGN REGION`，或等待下一轮广播补推）。**建议**：把它当"归属认知体检"而非"数据一致性校验"。
+- **`SHOW REGION ROUTES CONSISTENCY` 只比对、不改写对端**：逐 region 对比"本机展示口径 owner"与"各端上报 owner"，输出 `region_id/table_id/node/expected_owner/actual_owner/detail`，差异按 `owner_mismatch`（两侧都有归属但不同）/ `local_unassigned`（本机未指派、对端已有明确主）/ `missing_on_node`（本机有、对端无此条目）/ `extra_on_node`（对端有、本机无）分类；只做归属比对，不校验数据副本条数/内容，也不改写对端视图。**口径同源（v2.0.9 R2 回改）**：expected 与 `SHOW REGION ROUTES` 展示层、`GET_ROUTE_VIEW` 服务端补记取同一套解析（`Node==""` 一律补成该视图所属节点），避免一边显示 `node-b`、一边把同一空归属渲染成 `-` 而自报差异。自愈侧只对"对端一致指向本机且本机确实持有该 region（`Local=true`）"的空归属做补记并 `persistRegions` 落盘，其余保留缺省待迁移/均衡或人工决策。**影响**：一致性为 0 差异只代表归属认知一致，不代表副本完整；差异需人工处置（`BALANCE` 或 `ASSIGN REGION`，或等待下一轮广播补推）。**建议**：把它当"归属认知体检"而非"数据一致性校验"。
+- **F3-b 视图自愈只改归属，不改数据**（v2.0.9 R2 F3-b 新增）：`healRouteViewsFromPeers` 依据"纪元优先 → 同纪元多数票 → NodeID 字典序"裁决权威 owner 后只回写归属并落盘，不搬数据、不改副本条数、不做 `ASSIGN REGION` 级别的强一致收敛；**影响**：自愈跑完 `CONSISTENCY` 可能立刻变 0 行，但某端若确实缺副本（数据面问题），`owner` 一致不等于数据可达，读该端仍可能失败；**建议**：`CONSISTENCY` 归零只作归属结论，副本完整性另用迁移/复制状态核对。
+- **自愈节流 10s 且依赖对端可达**：收敛态下按 `routeViewHealInterval`=10s 节流兜底，未收敛/触顶分支每轮必做；`GET_ROUTE_VIEW` 取不到的对端只打 `WARN` 跳过，不阻塞本轮。**影响**：视图不一致最长约持续 10s，对端长期不可达期间其陈旧视图在本机侧无法被"多数票"纠正（只剩 1 票）；**建议**：观察 `sql: route view heal(...)` 日志确认实际收敛时点，别以 `BALANCE` 单轮 `converged` 作为唯一判据。
+- **重分配请求是单跳 best-effort**：`BALANCE_REQUEST`(74) 请求对端立即跑一轮既有均衡，对端异步执行、先回执"已受理"；对端未装配回调（旧版本）或不可达时调用方只打 `WARN`，本地视图收敛照常生效。**影响**：回执成功不等于迁移完成，真实结果看对端 `sql: balance round` 摘要；混部旧版本时"请求重分配"这一路实际不生效，只能靠各端自身均衡与广播补推；**建议**：升级需三端同步，混部窗口内以 `CONSISTENCY` + 各端 `BALANCE` 日志双向核对。
 
 ## 4. 文档边界
 
