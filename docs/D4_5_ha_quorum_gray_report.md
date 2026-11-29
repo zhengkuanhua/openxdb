@@ -667,12 +667,12 @@ F3 后残留 8 行差异的根因：`SHOW REGION ROUTES` 展示层与 `GET_ROUTE
 | 项 | 核对结果 |
 |---|---|
 | 版本常量 | `pkg/version`（`version.go`）= `v2.0.9` |
-| 最新 tag | 仍为 `v2.0.8`（`v2.0.9` 未打 tag） |
-| 双远端 | 本地提交未推送，`gitee` / `origin` 均落后于本地 HEAD；打 tag 与双端推送**等待用户授权** |
+| 最新 tag | 核对时点为 `v2.0.8`；**授权后已于 2026-11-29 创建 annotated tag `v2.0.9`（对象 `33cdd49`，指向提交 `9c802c3`）** |
+| 双远端 | 核对时点本地领先 9 个提交；**授权后已推送 `gitee` 与 `origin`，主分支与 tag 三端 SHA 比对一致（main `9c802c3`、tag `33cdd49`）** |
 | 未跟踪文件 | `DEV_PLAN_*.md`、`d204.diff`、`bench/` 产物按项目纪律**不入库** |
 
 ### 12.6 本节结论
 
-F3-b 回改后，§11 的两项 FAIL（R2-A 宕机侧不收敛、R4 布局终态不一致）在三机真机上**全部转 PASS**：R2 三段首轮收敛，R4 三端归属零差异且 `CONSISTENCY` 零行。残留能力边界（自愈只改归属不改数据、10s 节流、重分配单跳 best-effort、混部退化）已登记 `KNOWN_LIMITATIONS.md` §3.12。当前仅差版本发布动作（打 tag + 双远端推送），需用户授权后执行。
+F3-b 回改后，§11 的两项 FAIL（R2-A 宕机侧不收敛、R4 布局终态不一致）在三机真机上**全部转 PASS**：R2 三段首轮收敛，R4 三端归属零差异且 `CONSISTENCY` 零行。残留能力边界（自愈只改归属不改数据、10s 节流、重分配单跳 best-effort、混部退化）已登记 `KNOWN_LIMITATIONS.md` §3.12。版本发布动作已由用户授权完成：2026-11-29 创建 annotated tag `v2.0.9` 并推送 `gitee` / `origin`，主分支与 tag 三端 SHA 一致。
 
 *（内容由AI生成，仅供参考）*
