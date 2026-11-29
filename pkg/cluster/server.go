@@ -91,6 +91,11 @@ type Server struct {
 	// 仅内存登记不落盘）。
 	// 签名：routes=权威视图携带的隐式整表 region 条目（RegionID 带 1<<63 高位）。
 	implicitLearnFn func(routes []sharding.RegionInfo) error
+	// rebalanceFn 节点侧"立即重分配"回调（v2.0.9 R2 F3+ 自愈，db.StartCluster
+	// 装配 sql.Executor.HandlePeerRebalanceRequest）；nil = 未装配（回执 Err，
+	// 旧节点零回归）。
+	// 签名：reason=对端给出的触发原因（日志溯源用），返回错误仅表示未受理。
+	rebalanceFn func(reason string) error
 	// ownershipNotify 节点侧集群轨归属纪元通知回调（P9，db.StartCluster 装配
 	// db.DB.NoteOwnershipView）；nil = 未装配（旧节点零回归）。
 	// 签名：term=消息携带的集群纪元（0=源端无纪元信息），selfOwns=本次应用后
@@ -370,6 +375,10 @@ func (s *Server) handleConn(conn net.Conn) {
 			// v2.0.9 R2 F3（P10）：归属视图只读拉取（SHOW REGION ROUTES
 			// CONSISTENCY 用；不改路由、不落盘）
 			s.handleRouteViewGet(conn, payload)
+		case msgBalanceRequest:
+			// v2.0.9 R2 F3+（自愈）：对端请求立即重分配。判定未收敛但本机无
+			// 超额可迁时，由该侧请最重节点跑一轮均衡，避免"双方都不动"。
+			s.handleBalanceRequest(conn, payload)
 		default:
 			return // 未知帧：断开
 		}
@@ -673,12 +682,13 @@ func (s *Server) regionDivergence(rg sharding.RegionInfo, rows []QueryRow) (over
 const regionDivergenceScanLimit = 8192
 
 // applyRouteSync 纯路由同步（SyncOnly=true）：路由变更全网广播的接收端。
-// 1) 先删除 DeleteIDs 路由（SPLIT 广播移除旧 region，幂等）；
-// 2) 按源权威视图学习 Routes：Node 非空直接学习；Node=="" 沿用持有校验语义
-//    （本机持有→保持本地视图；不持有且已有远端归属→保留原归属；否则未指派）；
-// 3) 权威全量同步（Authoritative=true，重启刷新路径）时收敛本地 region 集合：
-//    清理权威视图不存在、区间已被现役 region 完全取代的历史残留（D4.4 修复）；
-// 4) 落盘 m:regions。
+//  1. 先删除 DeleteIDs 路由（SPLIT 广播移除旧 region，幂等）；
+//  2. 按源权威视图学习 Routes：Node 非空直接学习；Node=="" 沿用持有校验语义
+//     （本机持有→保持本地视图；不持有且已有远端归属→保留原归属；否则未指派）；
+//  3. 权威全量同步（Authoritative=true，重启刷新路径）时收敛本地 region 集合：
+//     清理权威视图不存在、区间已被现役 region 完全取代的历史残留（D4.4 修复）；
+//  4. 落盘 m:regions。
+//
 // 不写数据、不把 req.Region 落本地（本机未持有该 region，不得标记为本地）。
 func (s *Server) applyRouteSync(req *RegionPushReq) (RegionPushResp, error) {
 	if s.router == nil {

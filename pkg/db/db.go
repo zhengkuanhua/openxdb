@@ -1,4 +1,4 @@
-﻿// Package db 提供 OpenXDB 数据目录与数据库句柄（M1 T5，开发手册 §3.7）。
+// Package db 提供 OpenXDB 数据目录与数据库句柄（M1 T5，开发手册 §3.7）。
 // 数据目录布局：
 //
 //	<data-dir>/
@@ -426,6 +426,10 @@ func (d *DB) StartCluster(addr string) (string, error) {
 	// v2.0.4：装配隐式整表 region 归属学习回调——权威路由视图里携带的隐式条目
 	// 由 SQL 侧统一登记并落盘 m:region:implicit（cluster 只转交，不各写一套格式）。
 	srv.SetImplicitRouteLearnHandler(d.SQL.LearnImplicitRoutesFromPeers)
+	// v2.0.9 R2 F3+（自愈）：装配"立即重分配"回调（BALANCE_REQUEST 接收端）。
+	// 判定未收敛但本机无超额可迁的节点，会请最重节点立刻跑一轮均衡；对端异步
+	// 执行、立即回执，未装配时回执 Err（旧节点零回归）。
+	srv.SetRebalanceHandler(d.SQL.HandlePeerRebalanceRequest)
 	// v1.20.0 C1：装配参与者提交落库回调——参与者 2PC COMMIT 经事务提交链路
 	// 落库（Txn.Begin/Put/Delete/Commit），产生 WAL 与 binlog，使参与者侧数据
 	// 可被从端复制（此前参与者提交绕过 db.Txn 钩子、不产 binlog）。

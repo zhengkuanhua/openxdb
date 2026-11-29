@@ -118,6 +118,13 @@ func (e *Engine) BinlogWireInfo() (binlogPath string, tables []TableMeta, err er
 // nil = 不启用，零回归）。
 func (e *Engine) SetWriteFence(wf WriteFence) { e.ex.SetWriteFence(wf) }
 
+// HandlePeerRebalanceRequest 对端"立即重分配"请求（v2.0.9 R2 F3+ 自愈）：转交
+// Executor 异步跑一轮均衡并立即受理。db.StartCluster 装配为集群 Server 的
+// BALANCE_REQUEST 回调；未装配/关闭自动均衡时对端回执 Err 或直接忽略（零回归）。
+func (e *Engine) HandlePeerRebalanceRequest(reason string) error {
+	return e.ex.HandlePeerRebalanceRequest(reason)
+}
+
 // SetReplicaReadOnly 装配 D6 备库只读强制（cmdReplica 调用，转发至 Executor；
 // 开启后写语句经 isWriteStmt 白名单拒绝；默认 false 主端零回归）。
 func (e *Engine) SetReplicaReadOnly(ro bool) { e.ex.SetReplicaReadOnly(ro) }
@@ -134,7 +141,7 @@ func (e *Engine) SetReplicaBarrier(fn func()) { e.ex.SetReplicaBarrier(fn) }
 func (e *Engine) SetHAConfigSetter(hc HAConfigSetter) { e.ex.SetHAConfigSetter(hc) }
 
 // SetCheckpointController 装配 v1.16.0 WAL 自动 checkpoint 控制器
-//（db.Open 调用，转发至 Executor；nil = 不启用，SET wal_* 返回明确错误）。
+// （db.Open 调用，转发至 Executor；nil = 不启用，SET wal_* 返回明确错误）。
 func (e *Engine) SetCheckpointController(cc CheckpointSetter) { e.ex.SetCheckpointController(cc) }
 
 // SetEpochSource 装配 P1 HA clusterEpoch 取号源（db.Open 调用，转发至 Executor；

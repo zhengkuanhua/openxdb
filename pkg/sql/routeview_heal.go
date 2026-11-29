@@ -1,0 +1,412 @@
+package sql
+
+// v2.0.9 R2 F3+（自愈）：归属视图多端收敛 + 未收敛强制动作。
+//
+// 背景（D4.5 §11.11 P5 复验现场）：三机 43 region 的终态是 node-a/node-c 为
+// {15,14,14}，node-b 的 SHOW REGION ROUTES 长期停在 {16,14,13}；node-b 日志每 tick
+// 输出 `converged=false spread=3 ... reason=converged migrated=0
+// action=skip-no-spread`，既不自愈也不求助，视图差异与偏斜永久残留。
+//
+// 根因是两条能力缺口：
+//  1. 收敛判定口径错：balanceRun 只比"本机 vs 最轻对端"（localCount <=
+//     minRegions+1）就判定本轮无事可做，并把 reason 硬编码成 converged——而
+//     converged 字段本身是按**全局活节点极差**算的，于是同一行出现
+//     converged=false + reason=converged 的自相矛盾，且该分支不做任何动作；
+//  2. 自愈通道缺失：均衡是"推式"的（只推本机超额 region），当本机不是最重节点
+//     时没有任何机制去纠正他端陈旧视图，也没有机制请最重节点立即重分配。
+//
+// 本文件补齐第 2 条：多端视图按"纪元优先 + 多数票"选出权威 owner 回写本机，
+// 再用既有权威视图全量广播（ha.go broadcastAuthoritativeRouteView）把结论推给
+// 全对端，最后显式请求最重节点立即跑一轮均衡（cluster BALANCE_REQUEST）。
+// 只改路由归属，不动 region 数据与副本，可反复执行（幂等）。
+
+import (
+	"log"
+	"sort"
+	"sync/atomic"
+	"time"
+
+	"github.com/zhengkuanhua/openxdb/pkg/sharding"
+	"github.com/zhengkuanhua/openxdb/pkg/storage"
+)
+
+const (
+	// routeViewHealInterval 视图自愈的最小间隔。自动均衡 tick 默认 3s，若每 tick
+	// 都做跨节点拉取会放大链路开销；这里按 10s 节流，保证"视图不一致最迟 10s 内
+	// 被发现并纠正"，同时不影响收敛场景的正常 tick 节奏。
+	routeViewHealInterval = 10 * time.Second
+	// routeViewHealSource 归属改写来源标记（写入 owner 变更来源，便于审计）。
+	routeViewHealSource = "route-view-heal"
+)
+
+// routeViewOwnerChange 视图收敛得出的单条归属改写。
+type routeViewOwnerChange struct {
+	RegionID storage.ID
+	From     string
+	To       string
+	Epoch    uint64
+}
+
+// routeViewOwner 单个 owner 在某 region 上的得票与最高纪元。
+type routeViewOwner struct {
+	node  string
+	votes int
+	epoch uint64
+}
+
+// pickAuthoritativeOwner 在多个候选 owner 中选权威值：
+//  1. 纪元（RegionEpoch）高者胜——纪元是 owner 变更的权威序号，高纪元一定比低
+//     纪元新（与 applyRouteSync 的 checkPushEpoch 判据同源，不会互相打架）；
+//  2. 同纪元取票数多者（多数票）——现场 node-a/node-c 都认为 owner 是 X、只有
+//     node-b 认为是 Y 时，X 胜出；
+//  3. 仍并列（两端 1:1）时取 NodeID 字典序最小者，保证各端各自裁决也得到同一
+//     结论，不会来回改。
+func pickAuthoritativeOwner(tally map[string]*routeViewOwner) *routeViewOwner {
+	var best *routeViewOwner
+	for _, v := range tally {
+		if v == nil || v.node == "" {
+			continue
+		}
+		switch {
+		case best == nil:
+			best = v
+		case v.epoch != best.epoch:
+			if v.epoch > best.epoch {
+				best = v
+			}
+		case v.votes != best.votes:
+			if v.votes > best.votes {
+				best = v
+			}
+		case v.node < best.node:
+			best = v
+		}
+	}
+	return best
+}
+
+// reconcileRouteViewOwners 计算"本机视图应如何按权威值改写"。
+//
+// self=本机视图（Node 已补记为具体节点 id），peers=各存活对端的视图。
+// 返回需要改写的条目（只含 owner 与本机不同的 region）；纯内存计算，无副作用、
+// 无网络、无落盘，便于单元测试直接覆盖"多数票覆盖""高纪元不被降级"等场景。
+func reconcileRouteViewOwners(self map[storage.ID]sharding.RegionInfo, peers []map[storage.ID]sharding.RegionInfo) []routeViewOwnerChange {
+	if len(self) == 0 || len(peers) == 0 {
+		return nil
+	}
+	views := make([]map[storage.ID]sharding.RegionInfo, 0, len(peers)+1)
+	views = append(views, self)
+	views = append(views, peers...)
+
+	ids := make([]storage.ID, 0, len(self))
+	for rid := range self {
+		ids = append(ids, rid)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	var out []routeViewOwnerChange
+	for _, rid := range ids {
+		cur := self[rid]
+		curOwner := cur.Node
+		if curOwner == "" {
+			// 本机无归属（未分配/隐式条目）不参与改写：缺省归属不能被"有主"覆盖，
+			// 否则会把未分配 region 凭空指派给某节点。
+			continue
+		}
+		tally := make(map[string]*routeViewOwner, len(views))
+		for _, v := range views {
+			rg, ok := v[rid]
+			if !ok || rg.Node == "" {
+				continue
+			}
+			tv := tally[rg.Node]
+			if tv == nil {
+				tv = &routeViewOwner{node: rg.Node}
+				tally[rg.Node] = tv
+			}
+			tv.votes++
+			if rg.RegionEpoch > tv.epoch {
+				tv.epoch = rg.RegionEpoch
+			}
+		}
+		if len(tally) < 2 {
+			// 各端一致（或只有一端有该 region）：无需改写。
+			continue
+		}
+		best := pickAuthoritativeOwner(tally)
+		if best == nil || best.node == curOwner {
+			continue
+		}
+		if selfVote := tally[curOwner]; selfVote != nil && selfVote.epoch > best.epoch {
+			// 本地纪元更新：说明本机持有更晚的 owner 变更，不降级（避免被陈旧端
+			// 反向覆盖，这正是"陈旧端把新主改回去"的防线）。
+			continue
+		}
+		epoch := best.epoch + 1
+		if epoch == 0 {
+			epoch = 1
+		}
+		out = append(out, routeViewOwnerChange{RegionID: rid, From: curOwner, To: best.node, Epoch: epoch})
+	}
+	return out
+}
+
+// adoptUnassignedOwnerChanges 计算"本机未指派、但对端权威一致指向本机"的归位改写。
+//
+// 现场形态（D4.5 §11.11 三机复验：772/773/774/791）：本机条目 Node=="" 时，
+// SHOW REGION ROUTES 的 node 列一律按"未指派 → 本机"渲染（regionNode），对端推送来的
+// 视图也把空 owner 补记成发送方自己，于是三端展示完全一致、逐条差异为 0；但落盘视图
+// 里本机 Node 仍是空串。reconcileRouteViewOwners 出于"缺省归属不能被凭空指派"的防线
+// 会永久跳过这类条目（本机在 tally 里投的就是自己，len(tally)<2 → 不改写），
+// 于是 healed 恒为 0 → persistRegions 从不执行 → 空归属永远不归位：重启、继续跑均衡
+// 都不会自愈，只能人工 ASSIGN。
+//
+// 这里只归位"权威值就是本机"这一种情形：
+//   - 本机原本就把该 region 当本地（regionLocal：Node=="" 视同本机），改写后读写
+//     行为完全不变，只是把"缺省事实"显式落盘，消除展示层靠缺省撑起来的归属；
+//   - 对端明确指向其他节点时不动（缺省归属不能被远端单方认领，仍需人工/均衡决策）；
+//   - 对端之间互相分歧时不动（不做"分歧中自判胜"）。
+//
+// 补充约束：只有本机 Local=true（确实持有该 region 键空间）的条目才归位——否则把
+// owner 补成本机会让 regionLocal 立刻把读写打到本机空数据面。
+//
+// pending 为改写前本机 Node=="" 的条目（保留原始空归属与 Local 标记），
+// peers 为各存活对端视图（Node 已补记为对端自身）。纯内存计算，无副作用。
+func adoptUnassignedOwnerChanges(pending map[storage.ID]sharding.RegionInfo, peers []map[storage.ID]sharding.RegionInfo, selfID string) []routeViewOwnerChange {
+	if len(pending) == 0 || len(peers) == 0 || selfID == "" {
+		return nil
+	}
+	ids := make([]storage.ID, 0, len(pending))
+	for rid := range pending {
+		ids = append(ids, rid)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	var out []routeViewOwnerChange
+	for _, rid := range ids {
+		if _, ok := pending[rid]; !ok {
+			continue
+		}
+		// 权威票只来自对端：本机这条是"未指派"，投自己等于把缺省当证据。
+		tally := make(map[string]*routeViewOwner, len(peers))
+		for _, v := range peers {
+			rg, ok := v[rid]
+			if !ok || rg.Node == "" {
+				continue
+			}
+			tv := tally[rg.Node]
+			if tv == nil {
+				tv = &routeViewOwner{node: rg.Node}
+				tally[rg.Node] = tv
+			}
+			tv.votes++
+			if rg.RegionEpoch > tv.epoch {
+				tv.epoch = rg.RegionEpoch
+			}
+		}
+		if !pending[rid].Local {
+			// 本机不持有该 region（Local=false：只是从对端学来的视图条目）时绝不归位：
+			// owner 一旦补成本机，regionLocal 立刻为真，读写会打到本机空数据面，
+			// 而数据实际在别处——路由"看起来一致"却丢数据，属最坏结果。
+			continue
+		}
+		if len(tally) != 1 {
+			// 对端之间存在分歧时不归位：缺省归属只能被"全体对端一致指向本机"补记，
+			// 否则等于让本机在一票分歧里给自己判胜（远端单方认领同理拒绝）。
+			continue
+		}
+		best := pickAuthoritativeOwner(tally)
+		if best == nil || best.node != selfID {
+			continue
+		}
+		epoch := best.epoch + 1
+		if epoch == 0 {
+			epoch = 1
+		}
+		out = append(out, routeViewOwnerChange{RegionID: rid, From: "", To: selfID, Epoch: epoch})
+	}
+	return out
+}
+
+// heaviestNodeID 返回计数最多的节点 id（并列取字典序最小，保证各端结论一致）。
+func heaviestNodeID(counts map[string]int) string {
+	best := ""
+	bestN := -1
+	for id, n := range counts {
+		switch {
+		case bestN < 0 || n > bestN:
+			best, bestN = id, n
+		case n == bestN && id < best:
+			best = id
+		}
+	}
+	return best
+}
+
+// livePeerIDs 列出存活远端节点 id（与 balanceRun 的候选口径一致：跳过自身与 DOWN）。
+func (e *Executor) livePeerIDs() []string {
+	if e.mgr == nil {
+		return nil
+	}
+	var out []string
+	for _, n := range e.mgr.ListNodes() {
+		if n.ID == e.selfID || e.mgr.IsDown(n.ID) {
+			continue
+		}
+		out = append(out, n.ID)
+	}
+	return out
+}
+
+// healRouteViewsFromPeers 拉取各存活对端视图，按权威值改写本机归属。
+// 返回本次改写的 region 条数；0 表示各端一致或无可比对的存活对端。
+// 只改路由（不做数据搬迁），改写后落盘 persistRegions，供重启后台恢复一致。
+func (e *Executor) healRouteViewsFromPeers(reason string) int {
+	if e.mgr == nil || e.router == nil || e.selfID == "" {
+		return 0
+	}
+	peers := e.livePeerIDs()
+	if len(peers) == 0 {
+		return 0
+	}
+	self := make(map[storage.ID]sharding.RegionInfo)
+	// 改写前 Node=="" 的条目单独留档：自愈要把"对端一致指向本机"的空归属补记落盘
+	// （见 adoptUnassignedOwnerChanges），补记后本机视图才和展示层真正同源。
+	unassigned := make(map[storage.ID]sharding.RegionInfo)
+	for _, rg := range e.router.AllRegions() {
+		if rg.Node == "" {
+			unassigned[rg.RegionID] = rg
+			rg.Node = e.selfID
+			rg.Local = true
+		}
+		self[rg.RegionID] = rg
+	}
+	if len(self) == 0 {
+		return 0
+	}
+	var peerViews []map[storage.ID]sharding.RegionInfo
+	for _, id := range peers {
+		routes, err := e.mgr.FetchRouteView(id)
+		if err != nil {
+			// 对端不可达/未装配 router：跳过该节点，绝不伪造其归属。
+			log.Printf("sql: route view heal(%s): fetch view from %s failed: %v", reason, id, err)
+			continue
+		}
+		m := make(map[storage.ID]sharding.RegionInfo, len(routes))
+		for _, rg := range routes {
+			if rg.Node == "" {
+				rg.Node = id
+			}
+			m[rg.RegionID] = rg
+		}
+		peerViews = append(peerViews, m)
+	}
+	if len(peerViews) == 0 {
+		return 0
+	}
+	changes := reconcileRouteViewOwners(self, peerViews)
+	// 缺省归属的条目不得走 reconcile 的多数票改写：self 已把 Node=="" 预填成 selfID，
+	// reconcile 里"本机无归属不参与改写"的防线会因此失效，导致对端两票就能把本机
+	// 缺省 region 判给远端——而本机此时仍按 regionLocal 当本地在读写（数据面风险）。
+	// 这类条目只允许 adopt（对端一致指向本机）补记，其余保留缺省等人工/均衡决策。
+	if len(unassigned) > 0 {
+		kept := changes[:0]
+		for _, ch := range changes {
+			if _, isUnassigned := unassigned[ch.RegionID]; isUnassigned {
+				continue
+			}
+			kept = append(kept, ch)
+		}
+		changes = kept
+	}
+	// 缺省归属归位：对端已一致认定"该 region 属本机"时，把本机空 owner 补记落盘，
+	// 否则展示层显示 node-b、落盘视图却是空串，CONSISTENCY 只能报差异（现场 8 行
+	// owner_mismatch 的直接成因）。
+	changes = append(changes, adoptUnassignedOwnerChanges(unassigned, peerViews, e.selfID)...)
+	healed := 0
+	for _, ch := range changes {
+		if err := e.router.SetRegionNodeEpochSource(ch.RegionID, ch.To, ch.Epoch, routeViewHealSource); err != nil {
+			log.Printf("sql: route view heal(%s): rid=%d rewrite %q -> %q failed: %v",
+				reason, ch.RegionID, ch.From, ch.To, err)
+			continue
+		}
+		healed++
+		from := ch.From
+		if from == "" {
+			from = "unassigned"
+		}
+		log.Printf("sql: route view heal(%s): rid=%d owner %q -> %q (authoritative epoch=%d)",
+			reason, ch.RegionID, from, ch.To, ch.Epoch)
+	}
+	if healed > 0 {
+		if err := e.persistRegions(); err != nil {
+			log.Printf("sql: route view heal(%s): persist %d rewritten owner(s) failed: %v", reason, healed, err)
+		}
+	}
+	return healed
+}
+
+// maybeHealRouteView 按 routeViewHealInterval 节流的视图自愈（收敛态下的兜底）。
+// 调用方须持有 balanceMu（本函数只被 balanceRun 调用），故节流时间戳无需再加锁。
+func (e *Executor) maybeHealRouteView(reason string) int {
+	if e.mgr == nil || !e.autoBalanceEnabled() {
+		return 0
+	}
+	now := time.Now()
+	if !e.routeViewHealAt.IsZero() && now.Sub(e.routeViewHealAt) < routeViewHealInterval {
+		return 0
+	}
+	e.routeViewHealAt = now
+	healed := e.healRouteViewsFromPeers(reason)
+	if healed > 0 {
+		log.Printf("sql: route view heal(%s): %d region owner(s) rewritten from peer majority", reason, healed)
+	}
+	return healed
+}
+
+// resyncAndRequestRebalance 未收敛（全局极差 > 阈值）而本机无超额可迁时的强制动作：
+//  1. 重同步：多端视图按权威值收敛本机归属，再把（已纠正的）权威全量视图广播给
+//     全对端——任一端陈旧都能在这一步被纠正，不依赖对端重启或人工 BALANCE；
+//  2. 重分配：显式请求最重节点立即跑一轮均衡，把"请最重侧动手"变成跨节点动作，
+//     不再出现"我不动、他也不动"的僵局。
+//
+// 调用方须持有 balanceMu。
+func (e *Executor) resyncAndRequestRebalance(heavy, reason string) {
+	healed := e.healRouteViewsFromPeers(reason)
+	if pushed, err := e.broadcastAuthoritativeRouteView(reason); err != nil {
+		log.Printf("sql: route view resync(%s): authoritative broadcast failed: %v", reason, err)
+	} else if pushed > 0 {
+		log.Printf("sql: route view resync(%s): authoritative view pushed to %d node(s)", reason, pushed)
+	}
+	if heavy != "" && heavy != e.selfID && e.mgr != nil {
+		if err := e.mgr.RequestRebalance(heavy, reason); err != nil {
+			log.Printf("sql: rebalance request(%s) -> %s failed: %v", reason, heavy, err)
+		}
+	}
+	atomic.AddInt64(&e.routeHeals, 1)
+	log.Printf("sql: balance not converged but no local excess: resync done (healed=%d), rebalance requested from %q",
+		healed, heavy)
+}
+
+// HandlePeerRebalanceRequest 处理对端"立即重分配"请求（cluster BALANCE_REQUEST 的
+// 服务端装配点，db.StartCluster 注入）。异步执行一轮均衡，避免占用对端连接的读
+// 循环；同一时刻只允许一个对端请求在跑，重复请求直接忽略（本地 tick 会兜底）。
+func (e *Executor) HandlePeerRebalanceRequest(reason string) error {
+	if e.mgr == nil || !e.autoBalanceEnabled() {
+		return nil
+	}
+	if !e.peerRebalanceBusy.CompareAndSwap(false, true) {
+		return nil
+	}
+	go func() {
+		defer e.peerRebalanceBusy.Store(false)
+		migrated, err := e.balanceOnce()
+		if err != nil {
+			log.Printf("sql: WARN balance triggered by peer request (%s) failed (migrated=%d): %v",
+				reason, migrated, err)
+			return
+		}
+		log.Printf("sql: balance triggered by peer request (%s) done: migrated=%d", reason, migrated)
+	}()
+	return nil
+}

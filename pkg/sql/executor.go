@@ -199,6 +199,14 @@ type Executor struct {
 	balanceTrigMu      sync.Mutex
 	balanceTrigAt      time.Time
 	balanceHist        map[storage.ID][]time.Time
+	// v2.0.9 R2 F3+（自愈）：归属视图多端收敛相关状态。
+	//   - routeViewHealAt：上一次跨节点视图自愈的时间（balanceMu 保护，按
+	//     routeViewHealInterval 节流，收敛态下也不会每 tick 都做跨节点拉取）；
+	//   - routeHeals：未收敛强制动作累计次数（测试观测用）；
+	//   - peerRebalanceBusy：是否有对端"立即重分配"请求正在执行（同时只跑一轮）。
+	routeViewHealAt   time.Time
+	routeHeals        int64
+	peerRebalanceBusy atomic.Bool
 	// P2/M13：慢查询配置与记录（内存 + 落盘）。
 	// slowThreshold 毫秒阈值；<=0 表示不记录（默认 100ms）。
 	// slowQueries 内存环形记录（保留最近 slowQueryMax 条，可 SHOW 查询）；

@@ -828,8 +828,28 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 		target, minRegions := pickBalanceTarget(live, counts)
 		localCount := counts[e.selfID]
 		if localCount <= minRegions+balanceConvergedSpread {
-			e.logBalanceRound(counts, localCount, minRegions, "skip-no-spread", obs)
-			e.logBalanceSummary(migrated, counts, "converged", obs)
+			// v2.0.9 R2 F3+（自愈）：旧实现只看"本机 vs 最轻对端"，只要本机不是
+			// 最重节点（现场 16/14/13，本机 14、最轻 13）就判定无事可做，并把
+			// reason 硬编码为 converged——而 converged 字段按**全局活节点极差**
+			// 计算，于是同一行出现 `converged=false spread=3 ... reason=converged
+			// migrated=0 action=skip-no-spread` 的自相矛盾，且该分支不落任何动作，
+			// 视图差异与偏斜永久残留。
+			//
+			// 现在收敛以全局极差为准：真正收敛才允许输出 reason=converged（并按
+			// 节流做一次视图自愈兜底）；未收敛而本机无超额可迁时，必须强制动作
+			// ——重同步（多端归属按权威值收敛 + 权威视图全量广播）并请求最重节点
+			// 立即重分配，严禁静默 skip 后自称收敛。
+			_, _, spread, _ := balanceCountSpan(counts, e.selfID)
+			if spread <= balanceConvergedSpread {
+				e.logBalanceRound(counts, localCount, minRegions, "skip-no-spread", obs)
+				e.logBalanceSummary(migrated, counts, "converged", obs)
+				e.maybeHealRouteView("converged-check")
+				return migrated, nil
+			}
+			heavy := heaviestNodeID(counts)
+			e.logBalanceRound(counts, localCount, minRegions, "resync-request-rebalance:"+heavy, obs)
+			e.logBalanceSummary(migrated, counts, "peer-imbalance-resync", obs)
+			e.resyncAndRequestRebalance(heavy, "balance-peer-imbalance")
 			return migrated, nil
 		}
 		if len(local) == 0 {
@@ -892,7 +912,15 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 		local = local[1:]
 	}
 	// 达到单轮迁移上限：剩余偏斜由下一条 BALANCE / 下一 tick 继续（单调递减，不回摆）。
-	e.logBalanceSummary(migrated, counts, "max-migrations", obs)
+	// v2.0.9 R2 F3+：reason 必须与 converged 字段口径一致——本轮已搬到上限但全局极差
+	// 仍超阈值时不能自我表述为"正常结束的 max-migrations"，否则现场仍会看到
+	// converged=false 却 reason 看起来正常的组合；此时顺带做一次视图自愈兜底。
+	if _, _, spread, _ := balanceCountSpan(counts, e.selfID); spread > balanceConvergedSpread {
+		e.logBalanceSummary(migrated, counts, "max-migrations-not-converged", obs)
+		e.maybeHealRouteView("max-migrations")
+	} else {
+		e.logBalanceSummary(migrated, counts, "max-migrations", obs)
+	}
 	return migrated, nil
 }
 

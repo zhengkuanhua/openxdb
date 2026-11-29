@@ -47,13 +47,10 @@ func (e *Executor) regionLocal(rid storage.ID) bool {
 	return node == "" || node == e.selfID
 }
 
-// regionNode 返回 region 归属节点；未指派视为本节点。
+// regionNode 返回 region 归属节点；未指派视为本节点（解析口径见
+// routeViewDisplayOwner：SHOW REGION ROUTES 与 CONSISTENCY 共用同一实现）。
 func (e *Executor) regionNode(rid storage.ID) string {
-	node := e.router.RegionNode(rid)
-	if node == "" {
-		return e.selfID
-	}
-	return node
+	return routeViewDisplayOwner(e.router.RegionNode(rid), e.selfID)
 }
 
 // routeKind 写路径 region 归属判定结果（v1.20.0 C2 强制路由三态+未知归属）。
@@ -708,29 +705,52 @@ func (e *Executor) execShowRegionRoutes(sess *Session) (*Result, error) {
 	return res, nil
 }
 
+// routeViewDisplayOwner owner 解析口径（展示层与一致性核对共用，v2.0.9 R2 F3-b）：
+// 未指派（Node==""）→ 该视图所属节点自身。三处必须同源，否则同一份视图会自己
+// 跟自己报差异：
+//   - SHOW REGION ROUTES 的 node 列（regionNode 回退 selfID）
+//   - cluster GET_ROUTE_VIEW 服务端对 Node=="" 的补记（补成对端自身）
+//   - CONSISTENCY 里 expected/actual 的补记（本函数）
+func routeViewDisplayOwner(node, ownerID string) string {
+	if node == "" {
+		return ownerID
+	}
+	return node
+}
+
 // execShowRegionRoutesConsistency SHOW REGION ROUTES CONSISTENCY（v2.0.9 R2 F3）：
 // 逐节点拉取其**当前**归属视图（cluster GET_ROUTE_VIEW，只读），与本机权威视图
 // 逐 region 比对，只输出差异行（一致时 0 行）。差异类型：
 //
 //	owner_mismatch  对端 owner 与本机权威 owner 不同（陈旧 owner，F3 主目标）
+//	local_unassigned 本机未指派该 region（Node==""），对端却明确指向别的节点；
+//	                展示层会把本机空归属渲染成本机，属"仅靠缺省撑起来的归属"
 //	missing_on_node 本机有该 region 归属，对端完全无此条目（视图残缺）
 //	extra_on_node   对端有该 region 归属，本机无（残留条目，需收敛）
 //
 // 不可达节点不伪造归属、不参与差异计数：无法读取视图的节点在响应中单独以
 // `node_unreachable` 行标注（detail 带原因），避免"读不到"被误报成"一致"。
+//
+// 口径同源（v2.0.9 R2 F3-b）：expected 与本机展示层取同一份 router.AllRegions()、
+// 同一套"未指派 → 本机"解析（routeViewDisplayOwner）。旧实现走
+// authoritativeRouteView（空 owner 只在本机物理持有时才补记），于是同一 region 在
+// `SHOW REGION ROUTES` 显示 node-b、在核对里 expected 却是 "-"：node-b 把自己的
+// region 报成 owner_mismatch（现场 772/773/774/791 共 8 行假差异），node-a/node-c
+// 却报 0 行——三端口径分裂的根源就在此处。
 func (e *Executor) execShowRegionRoutesConsistency(sess *Session) (*Result, error) {
 	res := &Result{
 		Columns: []string{"region_id", "table_id", "node", "expected_owner", "actual_owner", "detail"},
 		Rows:    make([][]Value, 0, 8),
 	}
-	local, err := e.authoritativeRouteView()
-	if err != nil {
-		return nil, err
-	}
-	expected := make(map[storage.ID]string, len(local))
-	tables := make(map[storage.ID]int64, len(local))
-	for _, rg := range local {
-		expected[rg.RegionID] = rg.Node
+	regions := e.router.AllRegions()
+	expected := make(map[storage.ID]string, len(regions))
+	unassigned := make(map[storage.ID]bool, 0)
+	tables := make(map[storage.ID]int64, len(regions))
+	for _, rg := range regions {
+		expected[rg.RegionID] = routeViewDisplayOwner(rg.Node, e.selfID)
+		if rg.Node == "" {
+			unassigned[rg.RegionID] = true
+		}
 		tables[rg.RegionID] = int64(rg.TableID)
 	}
 	if tables == nil {
@@ -756,7 +776,9 @@ func (e *Executor) execShowRegionRoutesConsistency(sess *Session) (*Result, erro
 		actual := make(map[storage.ID]string, len(remoteRoutes))
 		remoteTable := make(map[storage.ID]int64, len(remoteRoutes))
 		for _, rg := range remoteRoutes {
-			actual[rg.RegionID] = rg.Node
+			// 服务端已把 Node=="" 补成它自己；这里再解析一次，保证"服务端未补记"
+			// 的旧版本对端也走同一口径（幂等，不改变非空 owner）。
+			actual[rg.RegionID] = routeViewDisplayOwner(rg.Node, n.ID)
 			remoteTable[rg.RegionID] = int64(rg.TableID)
 		}
 		// 按 region_id 升序输出，保证结果稳定可比（map 遍历无序）。
@@ -780,6 +802,13 @@ func (e *Executor) execShowRegionRoutesConsistency(sess *Session) (*Result, erro
 				tableID = remoteTable[id]
 			}
 			switch {
+			case hasExp && hasAct && exp != act && unassigned[id]:
+				// 本机未指派、对端已有主：展示层把空归属渲染成本机，这种"归属"完全
+				// 由缺省撑起来，必须单独分类（既不是本机陈旧 owner，也不是对端残留）。
+				res.Rows = append(res.Rows, []Value{
+					IntVal(int64(id)), IntVal(tableID), StrVal(e.selfID),
+					StrVal("-"), StrVal(ownerOrDash(act)), StrVal("local_unassigned"),
+				})
 			case hasExp && hasAct && exp != act:
 				res.Rows = append(res.Rows, []Value{
 					IntVal(int64(id)), IntVal(tableID), StrVal(n.ID),
