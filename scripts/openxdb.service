@@ -1,0 +1,26 @@
+[Unit]
+Description=OpenXDB Server
+Documentation=https://github.com/zhengkuanhua/openxdb
+After=network.target
+
+[Service]
+Type=simple
+User=root
+LimitNOFILE=65535
+ExecStart=/usr/local/bin/openxdb start --config /etc/openxdb/openxdb.conf
+KillSignal=SIGTERM
+# H6 修复：KillMode=mixed —— SIGTERM 仅发给主进程，等待主进程自行优雅停机；
+# TimeoutStopSec 到期后才会向整个 cgroup 发 SIGKILL，避免子线程/goroutine 被
+# 提前打断导致 WAL 尾未刷盘。旧版使用 ExecStop=/bin/kill -TERM $MAINPID，
+# $MAINPID 在 Type=simple 下不被展开，ExecStop 实际为空操作，stop 只能等超时。
+KillMode=mixed
+TimeoutStopSec=35
+# H6 修复：Restart=no -> on-failure，配合 RestartSec 与启动限流，
+# 使 kill -9 / OOM / 崩溃后能自动拉起，且不会因持续崩溃形成重启风暴。
+Restart=on-failure
+RestartSec=3
+StartLimitInterval=60
+StartLimitBurst=5
+
+[Install]
+WantedBy=multi-user.target
