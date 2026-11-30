@@ -39,8 +39,8 @@ type mysqlConn struct {
 	sess   *sql.Session
 
 	stmts      map[uint32]string            // stmt id → SQL 文本
-	stmtTypes  map[uint32][]byte             // stmt id → PREPARE 时登记的参数类型（每参数 2 字节）
-	longData   map[uint32]map[uint16][]byte  // stmt id → 参数序号 → COM_STMT_SEND_LONG_DATA 累积数据
+	stmtTypes  map[uint32][]byte            // stmt id → PREPARE 时登记的参数类型（每参数 2 字节）
+	longData   map[uint32]map[uint16][]byte // stmt id → 参数序号 → COM_STMT_SEND_LONG_DATA 累积数据
 	nextStmtID uint32
 	inTx       bool
 	autoCommit bool // MySQL 兼容：SET autocommit=0 后进入隐式事务模式
@@ -99,7 +99,17 @@ func (c *mysqlConn) serveCommands() error {
 				return err
 			}
 		case comInitDB:
-			// OpenXDB 无 schema 概念：接受并忽略（SELECT database() 等由 SQL 层处理）。
+			// D2 修复：mysql CLI 以 `mysql <db>` 或 `USE <db>` 建连时会发 COM_INIT_DB，
+			// 旧实现"接受并忽略"导致会话 CurrentDB 恒为 default，进而使
+			// SHOW TABLES / 无前缀表名解析全部落在 default 库（真机表现为
+			// 任意库下 SHOW TABLES 都列出全量表）。此处转交 SQL 层 USE 语句，
+			// 复用其库存在性校验与错误码语义（未知库返回 ERR 而非静默 OK）。
+			if dbName := strings.TrimSpace(string(payload[1:])); dbName != "" {
+				if err := c.handleQuery("USE `" + strings.ReplaceAll(dbName, "`", "``") + "`"); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := c.pc.writePacket(okPacket(0, 0, c.status())); err != nil {
 				return err
 			}
@@ -377,7 +387,7 @@ func splitSQLStatements(sqlText string) []string {
 }
 
 // skipSQLQuoted 跳过以 quote 开头的引号段（支持反斜杠转义与引号内
-// 双写转义 '' / "" / ``）；返回段后首个位置。
+// 同类引号双写转义，单引号/双引号/反引号通用）；返回段后首个位置。
 func skipSQLQuoted(s string, i int, quote byte) int {
 	i++
 	n := len(s)

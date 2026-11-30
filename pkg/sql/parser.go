@@ -4171,6 +4171,31 @@ func (p *parser) peekKind() tokKind {
 	return tokEOF
 }
 
+// peekIdentIs 预读下一个 token 是否为指定文本的标识符（不移动游标）。
+func (p *parser) peekIdentIs(word string) bool {
+	if p.pos+1 >= len(p.toks) {
+		return false
+	}
+	t := p.toks[p.pos+1]
+	return t.kind == tokIdent && strings.EqualFold(t.text, word)
+}
+
+// parseShowVariablesTail 解析 SHOW [SESSION|GLOBAL] VARIABLES [LIKE '<pattern>'] 的尾部。
+// LIKE 通配符 % 与 _ 按 MySQL 语义换算为正则（% → .*、_ → .）。
+func (p *parser) parseShowVariablesTail(global bool) (Stmt, error) {
+	stmt := &ShowVariablesStmt{Global: global}
+	if strings.EqualFold(p.cur().text, "LIKE") {
+		p.next()
+		pat, err := p.expect(tokString, "like pattern")
+		if err != nil {
+			return nil, err
+		}
+		stmt.Like = pat.text
+		stmt.HasLike = true
+	}
+	return stmt, nil
+}
+
 // parseShow SHOW TABLES | SHOW INDEX FROM t | SHOW SLOWQUERIES | SHOW NODES | SHOW REGION ROUTES | SHOW STATS
 func (p *parser) parseShow() (Stmt, error) {
 	if err := p.expectKeyword("SHOW"); err != nil {
@@ -4279,6 +4304,27 @@ func (p *parser) parseShow() (Stmt, error) {
 			user = userTok.text
 		}
 		return &ShowGrantsStmt{User: user}, nil
+	}
+	// SHOW [SESSION|GLOBAL] VARIABLES [LIKE '<pattern>']：VARIABLES/SESSION/GLOBAL
+	// 均不在关键字表，按标识符文本匹配，避免与表名 variables 冲突。
+	if p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "VARIABLES") {
+		p.next()
+		return p.parseShowVariablesTail(false)
+	}
+	if p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "SESSION") {
+		// SHOW SESSION VARIABLES：SESSION 单独出现时退回原 SHOW 语义（不吞标识符）。
+		if p.peekIdentIs("VARIABLES") {
+			p.next()
+			p.next()
+			return p.parseShowVariablesTail(false)
+		}
+	}
+	if p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "GLOBAL") {
+		if p.peekIdentIs("VARIABLES") {
+			p.next()
+			p.next()
+			return p.parseShowVariablesTail(true)
+		}
 	}
 	// SHOW DATABASES：DATABASES 不在关键字表（DATABASE 为单数保留字），
 	// 按标识符文本匹配，避免与表名 databases 冲突。

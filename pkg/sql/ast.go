@@ -707,6 +707,19 @@ type ShowTablesStmt struct{}
 
 func (ShowTablesStmt) stmt() {}
 
+// ShowVariablesStmt SHOW [SESSION|GLOBAL] VARIABLES [LIKE '<pattern>']：服务器/会话变量列表。
+// 大量客户端与 ORM（JDBC、SQLAlchemy、Sequelize 等）建连后立即探测该语句，
+// 缺失会直接导致连接初始化失败，故按 MySQL 语义提供只读视图。
+type ShowVariablesStmt struct {
+	Global bool
+	Like   string
+	// HasLike 区分「未写 LIKE」与「LIKE ''」：前者返回全量，后者按 MySQL
+	// 语义无匹配（变量名均为非空串），二者不可用 Like == "" 合并判断。
+	HasLike bool
+}
+
+func (ShowVariablesStmt) stmt() {}
+
 // ShowIndexStmt SHOW INDEX FROM t：列出指定表的全部二级索引。
 type ShowIndexStmt struct {
 	Table string

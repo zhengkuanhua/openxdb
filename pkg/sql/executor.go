@@ -1058,6 +1058,8 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 		return e.execShowTables(sess)
 	case *ShowDatabasesStmt:
 		return e.execShowDatabases(sess)
+	case *ShowVariablesStmt:
+		return e.execShowVariables(sess, s)
 	case *CreateDatabaseStmt:
 		return e.execCreateDatabase(sess, s)
 	case *UseStmt:
@@ -7994,6 +7996,86 @@ func (e *Executor) execShowDatabases(sess *Session) (*Result, error) {
 	res := &Result{Columns: []string{"database"}}
 	for _, d := range allDatabases(dbs) {
 		res.Rows = append(res.Rows, []Value{StrVal(d)})
+	}
+	return res, nil
+}
+
+// serverVariables SHOW VARIABLES 暴露的只读变量快照（变量名按 MySQL 习惯小写）。
+// OpenXDB 不做 SET GLOBAL 持久化语义，SESSION/GLOBAL 取值一致。
+func serverVariables() [][2]string {
+	host, _ := os.Hostname()
+	return [][2]string{
+		{"auto_increment_increment", "1"},
+		{"autocommit", "ON"},
+		{"basedir", "/usr/local/openxdb"},
+		{"binlog_format", "ROW"},
+		{"character_set_client", "utf8mb4"},
+		{"character_set_connection", "utf8mb4"},
+		{"character_set_database", "utf8mb4"},
+		{"character_set_filesystem", "binary"},
+		{"character_set_results", "utf8mb4"},
+		{"character_set_server", "utf8mb4"},
+		{"character_set_system", "utf8mb3"},
+		{"collation_connection", "utf8mb4_general_ci"},
+		{"collation_database", "utf8mb4_general_ci"},
+		{"collation_server", "utf8mb4_general_ci"},
+		{"datadir", "/data/openxdb"},
+		{"default_storage_engine", "OpenXDB"},
+		{"div_precision_increment", "4"},
+		{"foreign_key_checks", "ON"},
+		{"group_concat_max_len", "1024"},
+		{"have_query_cache", "NO"},
+		{"have_ssl", "DISABLED"},
+		{"hostname", host},
+		{"init_connect", ""},
+		{"interactive_timeout", "28800"},
+		{"license", "GPL"},
+		{"log_bin", "OFF"},
+		{"long_query_time", "10.000000"},
+		{"lower_case_table_names", "0"},
+		{"max_allowed_packet", "67108864"},
+		{"max_connections", "151"},
+		{"net_read_timeout", "30"},
+		{"net_write_timeout", "60"},
+		{"performance_schema", "OFF"},
+		{"port", "3307"},
+		{"protocol_version", "10"},
+		{"query_cache_size", "0"},
+		{"read_only", "OFF"},
+		{"server_id", "1"},
+		{"slow_query_log", "OFF"},
+		{"socket", "/tmp/openxdb.sock"},
+		{"sql_mode", ""},
+		{"sql_safe_updates", "OFF"},
+		{"storage_engine", "OpenXDB"},
+		{"super_read_only", "OFF"},
+		{"system_time_zone", "CST"},
+		{"time_zone", "SYSTEM"},
+		{"transaction_isolation", "REPEATABLE-READ"},
+		{"tx_isolation", "REPEATABLE-READ"},
+		{"unique_checks", "ON"},
+		{"version", version.ServerVersion},
+		{"version_comment", "OpenXDB Server"},
+		{"version_compile_machine", "x86_64"},
+		{"version_compile_os", "Linux"},
+		{"wait_timeout", "28800"},
+	}
+}
+
+// execShowVariables SHOW [SESSION|GLOBAL] VARIABLES [LIKE '<pattern>']：只读变量视图。
+// 客户端与 ORM（mysql CLI SHOW VARIABLES、JDBC 初始化探测）建连后高频调用，
+// 缺失会直接中断连接初始化，故按 MySQL 两列格式（Variable_name / Value）返回。
+// 变量名匹配复用 likeMatch（大小写敏感），故两侧先统一小写，对齐 MySQL 不区分大小写的行为。
+func (e *Executor) execShowVariables(sess *Session, s *ShowVariablesStmt) (*Result, error) {
+	res := &Result{Columns: []string{"Variable_name", "Value"}}
+	pat := strings.ToLower(s.Like)
+	for _, kv := range serverVariables() {
+		// HasLike 而非 Like != ""：LIKE '' 必须无匹配（MySQL 语义），
+		// 只有完全未写 LIKE 才返回全量。
+		if s.HasLike && !likeMatch(strings.ToLower(kv[0]), pat) {
+			continue
+		}
+		res.Rows = append(res.Rows, []Value{StrVal(kv[0]), StrVal(kv[1])})
 	}
 	return res, nil
 }
