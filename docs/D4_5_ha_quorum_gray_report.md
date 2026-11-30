@@ -345,9 +345,9 @@ D4.4 三项 GAP 在 `af727fc` 二进制下**全部 PASS**，D4.4 复测判定可
 
 ### 8.2 未闭环（v1.18.0 发版前不阻塞，v1.19.0 前必须完成）
 
-- [ ] **NEW-2 进程级重启矩阵真机复跑**：Phase8 仅单测（`TestPhase8New2StartupPersistedQuorumMatrix`），需在 VM 上重放 Phase7 的"持久化 `ha.quorum=on` → 重启"场景，确认 0xc0000005 不再出现
-- [ ] **T3 真分区复验**：需三个**独立 IP**（非同宿主别名，可真实双向隔离）构造分区，验证"旧主写被拒 + 恢复后单主收敛"；当前 VM 为单机多 IP，无法取证
-- [ ] **NEW-1 陈旧主写拒绝真机复验**：Phase9 后需在真机重放"重启节点 + 新主并存"场景，确认待确认态拒写、确认后恢复
+- [x] **NEW-2 进程级重启矩阵真机复跑**：Phase8 仅单测（`TestPhase8New2StartupPersistedQuorumMatrix`），需在 VM 上重放 Phase7 的"持久化 `ha.quorum=on` → 重启"场景，确认 0xc0000005 不再出现 —— **2026-11-30 三机真机结清**：三节点 `SET PERSIST ha_quorum_enabled='on'` 后逐一 `systemctl restart`，`persisted.json` 三端一致，均 active/单进程/3307 监听，无 0xc0000005、无 panic、无 deferred；证据见 `docs/v2.1.0_H3_ha_quorum_三独立IP复跑.md` §2
+- [x] **T3 真分区复验**：需三个**独立 IP**（非同宿主别名，可真实双向隔离）构造分区，验证"旧主写被拒 + 恢复后单主收敛"；当前 VM 为单机多 IP，无法取证 —— **2026-11-30 三机真机结清**：203 以 iptables 对 7791 双向 DROP 201/202 构造少数派，5/5 写被 `cluster track write fenced ... minority partition` 拒绝，多数派可写，清规则后自动 `route view heal` 并三端收敛；另含恢复延迟阶梯与 read-your-write 用例；证据见同上文档 §3（含一项单次不可复现观测 OBS-1，登记跟踪、不阻断）
+- [x] **NEW-1 陈旧主写拒绝真机复验**：Phase9 后需在真机重放"重启节点 + 新主并存"场景，确认待确认态拒写、确认后恢复 —— **2026-11-30 三机真机结清**：停 202/203 仅剩 201，5/5 写被 fence 拒绝，failover 记 `quorum not met ... reachable 1/3, need 2` 拒绝提升，跨区读按 NEW-6 口径显式报错并提示 `allow_partial_read=on`，节点恢复后写成功、三端收敛；证据见同上文档 §4
 - [ ] 脚本补强：S3+ 段补充 B 自身路由采集；跨端写探针（id=40/41）与逐 id 跨端可见性查询
 - [ ] 写路径强制路由 / 2PC 参与 / 持续复制（D4.4 建议 4）：并入 v1.19.0 M8，为解除默认关闭的结构性前置
 - [ ] KNOWN_LIMITATIONS 补充 Phase9 行为变化：`ha_epoch_enabled` 默认 `on` 下，集群部署重启节点在权威确认前拒写（§7.1-3）
