@@ -8,11 +8,14 @@ package sql
 // 本地持有与单机模式不误报、配置键注册与取值。
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"strings"
 	"testing"
 
 	"github.com/zhengkuanhua/openxdb/pkg/sharding"
+	"github.com/zhengkuanhua/openxdb/pkg/storage"
 )
 
 // newNew6Executor 构造"region 归属 node-b、node-b 已 down"的执行器：
@@ -63,12 +66,25 @@ func TestNew6RemoteRegionUnavailableErrors(t *testing.T) {
 func TestNew6AllowPartialReadFallback(t *testing.T) {
 	e := newNew6Executor(t)
 	e.SetAllowPartialRead(true)
+
+	// v2.1.0 验收基准 3：宽松模式必须记 WARN（可观测，不得静默回退）。
+	var logBuf bytes.Buffer
+	prevWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(prevWriter)
+
 	owner, err := e.resolveReadOwner(1)
 	if err != nil {
 		t.Fatalf("开启 allow_partial_read 后不应报错: %v", err)
 	}
 	if owner != "node-a" {
 		t.Fatalf("应回退本地副本 owner=node-a，得到 %q", owner)
+	}
+	if !strings.Contains(logBuf.String(), "WARN partial read") {
+		t.Fatalf("宽松回退必须记 WARN 日志，实际日志=%q", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "allow_partial_read=on") {
+		t.Fatalf("WARN 日志应标注 allow_partial_read=on，实际日志=%q", logBuf.String())
 	}
 
 	// 关闭开关后恢复严格语义。
@@ -133,4 +149,77 @@ func TestNew6ConfigKeyRegistered(t *testing.T) {
 	if !found {
 		t.Fatal("ConfigKeys() 未包含 allow_partial_read")
 	}
+}
+
+// TestNew6MultiRegionPartialUnavailableErrors 验收基准 4 的"多 region 部分不可达"：
+// 同一张表切成 region 1（归属 node-b，已 down）与 region 2（归属本机 node-a）。
+// 历史缺陷形态是"少算一部分区段、仍返回一个偏小的数值"，因此断言必须同时满足：
+// ① 返回显式错误；② 返回值里没有任何部分行（本地区段的结果不得交给上层）。
+// 两条扫描实现路径都覆盖：逐区间（remote_range_agg=off，默认）与按节点聚合（=on）。
+func TestNew6MultiRegionPartialUnavailableErrors(t *testing.T) {
+	local := storage.KeyRange{
+		Start: sharding.EncodeRegionKey(2, []byte("m")),
+		End:   sharding.EncodeRegionKey(2, []byte("z")),
+	}
+	remote := storage.KeyRange{
+		Start: sharding.EncodeRegionKey(1, []byte("a")),
+		End:   sharding.EncodeRegionKey(1, []byte("m")),
+	}
+	newExec := func(t *testing.T) *Executor {
+		t.Helper()
+		e := newNew6Executor(t)
+		e.router.SetRegions(1, []sharding.RegionInfo{
+			regionOf(1, "node-b", 1),
+			regionOf(2, "node-a", 1),
+		})
+		return e
+	}
+
+	// 逐区间路径：远端区段在前 → 遇到不可达立即整体失败。
+	t.Run("逐区间路径", func(t *testing.T) {
+		e := newExec(t)
+		if e.RemoteRangeAgg() {
+			t.Fatal("remote_range_agg 应默认关闭")
+		}
+		pairs, err := e.scanMergedCluster(&Session{}, nil, []storage.KeyRange{remote, local})
+		if err == nil {
+			t.Fatalf("多 region 部分不可达应显式报错，却返回 %d 行（静默部分结果）", len(pairs))
+		}
+		if pairs != nil {
+			t.Fatalf("报错时不得返回部分行，得到 %d 行", len(pairs))
+		}
+		if !strings.Contains(err.Error(), "remote region unavailable: region 1") {
+			t.Fatalf("错误文案缺少不可达区段标识: %v", err)
+		}
+	})
+
+	// 按节点聚合路径：先分类全部区段再扫描，本地区段也不得先行返回。
+	t.Run("聚合路径", func(t *testing.T) {
+		e := newExec(t)
+		e.SetRemoteRangeAgg(true)
+		pairs, err := e.scanMergedCluster(&Session{}, nil, []storage.KeyRange{local, remote})
+		if err == nil {
+			t.Fatalf("聚合读部分区段不可达应显式报错，却返回 %d 行", len(pairs))
+		}
+		if pairs != nil {
+			t.Fatalf("报错时不得返回本地区段的部分行，得到 %d 行", len(pairs))
+		}
+		if !strings.Contains(err.Error(), "region 1") {
+			t.Fatalf("错误文案缺少不可达区段标识: %v", err)
+		}
+	})
+
+	// 零回归：多区段全部本机可达时不得误报。
+	t.Run("全部可达不误报", func(t *testing.T) {
+		e := newExec(t)
+		e.router.SetRegions(1, []sharding.RegionInfo{
+			regionOf(2, "node-a", 1),
+			regionOf(3, "node-a", 1),
+		})
+		for _, rid := range []storage.ID{2, 3} {
+			if owner, err := e.resolveReadOwner(rid); err != nil || owner != "node-a" {
+				t.Fatalf("region %d 本机归属不应报错: owner=%q err=%v", rid, owner, err)
+			}
+		}
+	})
 }
