@@ -13,11 +13,12 @@ import (
 //
 //	握手声明插件为 caching_sha2_password。客户端 fast-auth 需要服务端保存
 //	无盐 SHA-256(password)，而引擎用户目录为加盐 SHA-256（不可推导），故
-//	fast-auth 一律判定不可验证 → 发送 AuthMoreData(0x03) 要求 full auth。
+//	fast-auth 一律判定不可验证 → 发送 AuthSwitchRequest(0xfe + 插件名 +
+//	新 challenge) 要求客户端按 full auth 重新提交。
 //	full auth 两条路径（按客户端能力自动选择）：
 //	  1. TLS 连接：客户端直接发送明文密码 → Engine.AuthenticateUser 校验；
 //	  2. 明文连接：客户端请求 RSA 公钥（0x02）→ 服务端下发 PEM 公钥 →
-//	     客户端 RSA 加密密码 → 服务端解密校验。
+//	     客户端经 scramble 异或后 RSA 加密密码 → 服务端解密并异或还原 → 校验。
 //	两种填充（OAEP-SHA1 / PKCS1v15）均尝试，兼容各客户端实现差异。
 
 // sha256 在 fast-auth 计算中需要，但服务端不持有原始密码哈希；
@@ -60,23 +61,79 @@ func (k *rsaKeyPair) decryptPassword(ct []byte) ([]byte, error) {
 	return plain, nil
 }
 
-// authenticate 完成 caching_sha2_password 认证：解析 auth response，
-// 走 full auth 并调用 verifier 校验明文密码。返回错误时调用方发送 ERR。
+// decryptPasswordWithScramble 在纯解密基础上还原 caching_sha2_password 的
+// scramble 异或：客户端加密前把密码与 challenge 逐字节异或，服务端解密后
+// 必须再异或一次才能得到明文（H7 修复：此前缺失该步骤，--auth 恒失败）。
+func (k *rsaKeyPair) decryptPasswordWithScramble(ct, scramble []byte) ([]byte, error) {
+	plain, err := k.decryptPassword(ct)
+	if err != nil {
+		return nil, err
+	}
+	sc := scramble
+	if len(sc) > 20 {
+		sc = sc[:20]
+	}
+	if len(sc) == 0 {
+		return plain, nil
+	}
+	out := make([]byte, len(plain))
+	for i := range plain {
+		out[i] = plain[i] ^ sc[i%len(sc)]
+	}
+	return out, nil
+}
+
+// authenticate 完成 caching_sha2_password 认证：经 AuthSwitch 要求客户端
+// 重新提交凭据，走 full auth 并用 verifier 校验明文密码。返回错误时调用方发送 ERR。
+//
+// H7 修复要点：握手响应中的 authResp 是 scrambling 摘要，服务端无法校验；
+// 必须发 AuthSwitchRequest(0xfe + 插件名 + 新 challenge) 让客户端重算，
+// 再由客户端选择"请求公钥"或"TLS 明文"路径回传。此前误发 0x01 0x03
+// （fast auth success），客户端直接认为认证结束，导致 5.7/8.0 客户端
+// 报 "Error in server handshake"，--auth 模式实际不可用。
 //
 // verify 由装配方注入（main 传入 Engine.AuthenticateUser 或免鉴权放行）。
 func (s *MySQLServer) authenticate(c *mysqlConn, hr *handshakeResponse) error {
-	// fast-auth 无法校验：一律请求 full authentication。
-	if err := c.pc.writePacket([]byte{0x01, 0x03}); err != nil {
+	// 免鉴权模式（verify 未装配）：直接返回 OK，不发起 AuthSwitch。
+	// 否则客户端会一直等待凭据挑战，连接挂起。
+	if s.verify == nil {
+		return c.pc.writePacket(okPacket(0, 0, c.status()))
+	}
+	scramble := c.scramble
+	if len(scramble) < 20 {
+		fresh, err := genScramble()
+		if err != nil {
+			return err
+		}
+		scramble = fresh
+	}
+
+	// 1) AuthSwitchRequest：切换/重发 caching_sha2_password challenge。
+	sw := make([]byte, 0, 2+len(authPlugin)+len(scramble))
+	sw = append(sw, 0xfe)
+	sw = append(sw, authPlugin...)
+	sw = append(sw, 0)
+	sw = append(sw, scramble...) // 含结尾 0，共 21 字节
+	if err := c.pc.writePacket(sw); err != nil {
 		return err
 	}
-	// 客户端响应：0x02 = 请求公钥；其它 = TLS 下的明文密码。
+
+	// 2) 客户端凭据：0x02 = 请求公钥；空包 = 空密码；其它 = 明文（TLS）。
 	resp, err := c.pc.readPacket()
 	if err != nil {
 		return err
 	}
+	// 诊断：客户端对 AuthSwitch 的应答形态（0x02=请求公钥 / 明文 / native 摘要）。
+	if s.Logf != nil {
+		n := len(resp)
+		if n > 24 {
+			n = 24
+		}
+		s.Logf("mysql auth: user=%s client-plugin=%s switch-resp len=%d head=%x",
+			hr.username, hr.pluginName, len(resp), resp[:n])
+	}
 	var plain []byte
 	if len(resp) == 1 && resp[0] == 0x02 {
-		// 明文连接：下发 RSA 公钥。
 		if s.rsa == nil {
 			return fmt.Errorf("mysqlproto: RSA public key not available")
 		}
@@ -90,12 +147,16 @@ func (s *MySQLServer) authenticate(c *mysqlConn, hr *handshakeResponse) error {
 		if err != nil {
 			return err
 		}
-		plain, err = s.rsa.decryptPassword(ct)
+		plain, err = s.rsa.decryptPasswordWithScramble(ct, scramble)
 		if err != nil {
 			return err
 		}
 	} else {
-		// TLS 或客户端已直接发送明文密码（可能以 0x00 结尾）。
+		// 明文连接不接受明文密码（caching_sha2_password 协议要求非安全连接
+		// 经 RSA 公钥加密）；仅 TLS 安全连接允许直接回传明文。
+		if !c.secure {
+			return fmt.Errorf("access denied for user '%s' (insecure connection requires RSA public key auth)", hr.username)
+		}
 		plain = resp
 	}
 	// 去除尾部 0x00（明文密码终止符）。

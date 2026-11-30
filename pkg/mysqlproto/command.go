@@ -48,9 +48,24 @@ type mysqlConn struct {
 	// 响应（OK/EOF）需携带 SERVER_MORE_RESULTS_EXISTS(0x0008)，提示客户端
 	// 结果流中仍有后续结果（行为对齐 MySQL 多语句协议）。
 	moreResults bool
+	// clientCaps 客户端 HandshakeResponse 声明的能力位（H7 修复）。
+	// MySQL 8.0 客户端即使服务端未宣告也会置 CLIENT_DEPRECATE_EOF，并要求
+	// 结果集按"列定义后无 EOF、末尾以 0xfe OK 包收尾"解析；服务端若继续
+	// 无条件发传统 EOF，客户端会把列定义后的 EOF 当成结果集结束，
+	// 表现为 mysql 客户端 -e 查询零输出。
+	clientCaps uint32
+	// secure 连接是否已由 TLS 保护：只有安全连接才允许以明文回传密码，
+	// 非安全连接必须走 RSA 公钥路径（caching_sha2_password 协议要求）。
+	secure bool
 	// srv 持有服务器引用：COM_CHANGE_USER 重新认证时复用 authenticate 流程。
 	srv *MySQLServer
+	// scramble 握手阶段下发的 20 字节 challenge（H7：AuthSwitch 与 RSA 密码
+	// 异或还原均需同一 challenge，故随连接保存）。
+	scramble []byte
 }
+
+// debugWire 线级诊断开关：环境变量 OPENXDB_DEBUG_WIRE 非空时记录每个客户端命令。
+var debugWire = os.Getenv("OPENXDB_DEBUG_WIRE") != ""
 
 // serveCommands 进入命令循环，直到连接关闭或致命错误。
 // 返回值决定调用方是否打印错误日志。
@@ -67,6 +82,15 @@ func (c *mysqlConn) serveCommands() error {
 			continue
 		}
 		cmd := payload[0]
+		// 线级诊断（OPENXDB_DEBUG_WIRE=1 时输出）：记录客户端命令字节与首段内容，
+		// 用于排查 mysql CLI 零输出等客户端侧静默失败（H7）。
+		if debugWire && c.srv != nil && c.srv.Logf != nil {
+			n := len(payload) - 1
+			if n > 48 {
+				n = 48
+			}
+			c.srv.Logf("mysql wire: cmd=0x%02x len=%d body=%q", cmd, len(payload), payload[1:1+n])
+		}
 		switch cmd {
 		case comQuit:
 			return nil
@@ -85,7 +109,7 @@ func (c *mysqlConn) serveCommands() error {
 			}
 		case comFieldList:
 			// 空列定义列表（客户端少见依赖该命令）。
-			if err := c.pc.writePacket(eofPacket(c.status())); err != nil {
+			if err := c.pc.writePacket(c.eofOrOKPacket()); err != nil {
 				return err
 			}
 		case comStmtPrepare:
@@ -103,7 +127,7 @@ func (c *mysqlConn) serveCommands() error {
 		case comStmtSendLongData:
 			c.handleStmtSendLongData(payload[1:])
 		case comSetOption:
-			if err := c.pc.writePacket(eofPacket(c.status())); err != nil {
+			if err := c.pc.writePacket(c.eofOrOKPacket()); err != nil {
 				return err
 			}
 		case comRegisterSlave:

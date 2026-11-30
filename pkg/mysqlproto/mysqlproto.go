@@ -88,6 +88,10 @@ func (s *MySQLServer) ServeListener(ln net.Listener) error {
 // handleConn 处理单个 MySQL 连接：握手 → 认证 → 命令循环。
 func (s *MySQLServer) handleConn(conn net.Conn) {
 	defer conn.Close()
+	// 安全连接判定：监听层由 tls.NewListener 包装时，连接已是 *tls.Conn。
+	// 只有安全连接才允许客户端以明文回传密码（caching_sha2 协议），
+	// 明文连接必须走 RSA 公钥路径。
+	_, secure := conn.(*tls.Conn)
 	// P1-A 全量对话边界 bufio 读覆层：握手/命令/载荷读取全部经缓冲。
 	conn = &bufConn{Conn: conn, r: bufio.NewReaderSize(conn, bufReadSize)}
 	pc := &packetConn{rw: conn}
@@ -114,7 +118,7 @@ func (s *MySQLServer) handleConn(conn net.Conn) {
 	}
 	user := "root"
 	if s.verify != nil {
-		if err := s.authenticate(&mysqlConn{pc: pc}, hr); err != nil {
+		if err := s.authenticate(&mysqlConn{pc: pc, scramble: scramble, secure: secure}, hr); err != nil {
 			_ = pc.writePacket(errPacket(err))
 			if s.Logf != nil {
 				s.Logf("mysql auth failed: user=%s err=%v", hr.username, err)
@@ -139,6 +143,7 @@ func (s *MySQLServer) handleConn(conn net.Conn) {
 		stmtTypes:  map[uint32][]byte{},
 		longData:   map[uint32]map[uint16][]byte{},
 		autoCommit: true,
+		clientCaps: negotiateCaps(hr.capability),
 		srv:        s,
 	}
 	if err := c.serveCommands(); err != nil {

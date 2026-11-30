@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/zhengkuanhua/openxdb/pkg/version"
 )
@@ -39,11 +40,30 @@ const (
 	capRememberOptions  = 0x80000000
 )
 
-// serverCapabilities 服务器声明的能力：经典 EOF 协议（不设 DEPRECATE_EOF），
+// serverCapabilities 服务器声明的能力：显式宣告 CLIENT_DEPRECATE_EOF（H7），
+// 与现代 MySQL 客户端（5.7+/8.0）的默认解析口径一致——结果集列定义后不带
+// 传统 EOF，收尾改发 0xfe OK 包；客户端未置位时仍回落到经典 EOF 协议。
 // 支持事务标志（CLIENT_TRANSACTIONS，autocommit 状态位）与预处理语句多结果。
 var serverCapabilities uint32 = capLongPassword | capFoundRows | capLongFlag |
 	capConnectWithDB | capProtocol41 | capTransactions | capSecureConnection |
 	capMultiResults | capPSMultiResults | capPluginAuth | capPluginAuthLenenc
+
+// init 默认不宣告 CLIENT_DEPRECATE_EOF，走经典 EOF 协议：mysql CLI（8.0.x）
+// 实测只在“列定义后 EOF + 收尾 EOF”这一经典形态下正常取行。开放实验开关
+// OPENXDB_WIRE_DEPRECATE_EOF=1 时宣告该位，配合握手能力位交集归约（见
+// mysqlproto.go 中 clientCaps = hr.capability & serverCapabilities）使用。
+func init() {
+	if os.Getenv("OPENXDB_WIRE_DEPRECATE_EOF") == "1" {
+		serverCapabilities |= capDeprecateEOF
+	}
+}
+
+// negotiateCaps 取客户端请求能力位与服务端宣告能力位的交集。
+// MySQL 语义要求未宣告的能力一律清位：否则客户端会按自己请求的形态发包/解析，
+// 服务端却按另一形态处理，造成静默不一致（H7 的根因之一）。
+func negotiateCaps(client uint32) uint32 {
+	return client & serverCapabilities
+}
 
 // serverStatus 常量。
 const (
@@ -80,7 +100,9 @@ func (s *MySQLServer) handshakeV10(connID uint32, scramble []byte) []byte {
 	p = append(p, 0x21)                                              // character set: utf8mb4
 	p = append(p, byte(statusAutocommit), byte(statusAutocommit>>8)) // status
 	p = append(p, caps[2], caps[3])                                  // capability flags upper
-	p = append(p, byte(len(authPlugin)+8))                           // auth plugin data len (21)
+	// auth plugin data len（H7）：scramble 为 21 字节（20 随机 + 1 终止符），
+	// 实际发出 part1(8) + part2(12) + 终止符(1) = 21 字节，故此处写 len(scramble)。
+	p = append(p, byte(len(scramble)))                              // auth plugin data len (21)
 	p = append(p, make([]byte, 10)...)                               // reserved
 	// auth-plugin-data-part-2：12 字节 + 结尾 0，补齐 20 字节 scramble。
 	p = append(p, scramble[8:20]...)

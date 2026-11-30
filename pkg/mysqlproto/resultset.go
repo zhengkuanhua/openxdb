@@ -55,6 +55,33 @@ func eofPacket(status uint16) []byte {
 	return p
 }
 
+// deprecateEOF 客户端是否协商了 CLIENT_DEPRECATE_EOF。
+// 协商后结果集不再使用传统 EOF 包：列定义后省略 EOF，结果集末尾改以
+// 0xfe header 的 OK 包收尾（H7：MySQL 8.0 客户端即使服务端未宣告该能力
+// 也会置位，服务端必须按客户端声明回写，否则客户端把列定义后的 EOF 误判
+// 为结果集结束，导致 mysql CLI -e 零输出）。
+func (c *mysqlConn) deprecateEOF() bool {
+	return c.clientCaps&capDeprecateEOF != 0
+}
+
+// eofOrOKPacket 构造结果集元数据结束/结果集收尾包。
+// 非 deprecate 模式：传统 EOF（5 字节）。
+// deprecate 模式：0xfe header + lenenc affected=0 + lenenc lastInsertID=0 +
+// status + warnings，共 7 字节；客户端按包长区分 EOF 与 OK。
+func (c *mysqlConn) eofOrOKPacket() []byte {
+	if !c.deprecateEOF() {
+		return eofPacket(c.status())
+	}
+	p := make([]byte, 0, 7)
+	p = append(p, 0xfe)
+	p = appendLenencInt(p, 0)
+	p = appendLenencInt(p, 0)
+	st := c.status()
+	p = append(p, byte(st), byte(st>>8))
+	p = append(p, 0x00, 0x00) // warnings
+	return p
+}
+
 // columnDefinition 构造 ColumnDefinition41。
 func columnDefinition(name string, typ byte, charset uint16, length uint32, flags uint16, decimals byte) []byte {
 	p := make([]byte, 0, len(name)+32)
@@ -147,15 +174,18 @@ func (c *mysqlConn) writeBinaryResultSetTyped(columns []string, colTypes []strin
 			return err
 		}
 	}
-	if err := c.pc.writePacket(eofPacket(c.status())); err != nil {
-		return err
+	// deprecate EOF 模式下列定义后不再发送传统 EOF（H7）。
+	if !c.deprecateEOF() {
+		if err := c.pc.writePacket(eofPacket(c.status())); err != nil {
+			return err
+		}
 	}
 	for _, row := range rows {
 		if err := c.pc.writePacket(binaryRow(row)); err != nil {
 			return err
 		}
 	}
-	return c.pc.writePacket(eofPacket(c.status()))
+	return c.pc.writePacket(c.eofOrOKPacket())
 }
 
 // writeBinaryResultSet 写出 EXECUTE 二进制结果集（无列类型元数据，统一 VarString）。
@@ -180,15 +210,18 @@ func (c *mysqlConn) writeResultSetTyped(columns []string, colTypes []string, row
 			return err
 		}
 	}
-	if err := c.pc.writePacket(eofPacket(c.status())); err != nil {
-		return err
+	// deprecate EOF 模式下列定义后不再发送传统 EOF（H7）。
+	if !c.deprecateEOF() {
+		if err := c.pc.writePacket(eofPacket(c.status())); err != nil {
+			return err
+		}
 	}
 	for _, row := range rows {
 		if err := c.pc.writePacket(textRow(row)); err != nil {
 			return err
 		}
 	}
-	return c.pc.writePacket(eofPacket(c.status()))
+	return c.pc.writePacket(c.eofOrOKPacket())
 }
 
 // writeResultSet 写出文本结果集：列数 → 每列定义 → EOF → 每行 → EOF（无列类型元数据，统一 VarString）。
@@ -218,7 +251,7 @@ func (c *mysqlConn) writePrepareOK(stmtID uint32, numColumns, numParams int) err
 		}
 	}
 	if numParams > 0 {
-		if err := c.pc.writePacket(eofPacket(c.status())); err != nil {
+		if err := c.pc.writePacket(c.eofOrOKPacket()); err != nil {
 			return err
 		}
 	}

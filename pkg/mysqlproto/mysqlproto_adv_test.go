@@ -1,6 +1,7 @@
 package mysqlproto
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -66,10 +67,9 @@ func startTestServer(t *testing.T, verify verifyFn) (*testClient, string) {
 	go srv.ServeListener(ln)
 	c := dialClient(t, ln.Addr().String())
 	c.readGreeting()
-	c.sendHandshake("root", "x")
-	resp := c.completeAuth("x")
-	if resp[0] != 0x00 {
-		t.Fatalf("handshake auth failed: %q", resp)
+	c.sendHandshake("root", "x") // 内部 finishAuth 已完成认证往返
+	if len(c.pending) == 0 || c.pending[0] != 0x00 {
+		t.Fatalf("handshake auth failed: %q", c.pending)
 	}
 	return c, ln.Addr().String()
 }
@@ -82,7 +82,18 @@ func (c *testClient) completeAuth(password string) []byte {
 	if err != nil {
 		c.t.Fatalf("read auth response: %v", err)
 	}
-	if resp[0] == 0x01 && len(resp) >= 2 && resp[1] == 0x03 {
+	// 服务端当前以 AuthSwitchRequest(0xfe + 插件名 + challenge) 重发凭据请求；
+	// 旧形态为 AuthMoreData(0x01)+0x03。两种形态都要求客户端请求公钥后加密密码。
+	var challenge []byte
+	if resp[0] == 0xfe {
+		if sep := bytes.IndexByte(resp[1:], 0); sep >= 0 {
+			challenge = resp[1+sep+1:]
+			if len(challenge) > 20 {
+				challenge = challenge[:20]
+			}
+		}
+	}
+	if resp[0] == 0xfe || (resp[0] == 0x01 && len(resp) >= 2 && resp[1] == 0x03) {
 		if err := c.pc.writePacket([]byte{0x02}); err != nil {
 			c.t.Fatalf("request pubkey: %v", err)
 		}
@@ -106,7 +117,14 @@ func (c *testClient) completeAuth(password string) []byte {
 		if !ok {
 			c.t.Fatalf("unexpected pubkey type %T", pubAny)
 		}
-		ct, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pub, []byte(password), nil)
+		// caching_sha2：密码+NUL 与 challenge 逐字节异或后再 RSA-OAEP 加密。
+		plain := append([]byte(password), 0)
+		if len(challenge) > 0 {
+			for i := range plain {
+				plain[i] ^= challenge[i%len(challenge)]
+			}
+		}
+		ct, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pub, plain, nil)
 		if err != nil {
 			c.t.Fatalf("rsa encrypt: %v", err)
 		}

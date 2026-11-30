@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
 )
 
 // maxPacketSize 单包最大字节数（16MB，MySQL 协议上限）。
@@ -45,6 +46,14 @@ func (c *packetConn) writePacket(payload []byte) error {
 		hdr[1] = byte(len(chunk) >> 8)
 		hdr[2] = byte(len(chunk) >> 16)
 		hdr[3] = c.seq
+		// 线级诊断（H7）：记录服务端发出的每个包，便于比对客户端解析口径。
+		if debugWire {
+			n := len(chunk)
+			if n > 64 {
+				n = 64
+			}
+			fmt.Fprintf(os.Stderr, "[wire-out] seq=%d len=%d hex=%x\n", c.seq, len(chunk), chunk[:n])
+		}
 		if _, err := c.rw.Write(hdr); err != nil {
 			return err
 		}

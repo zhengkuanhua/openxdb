@@ -1,7 +1,13 @@
 package mysqlproto
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"io"
 	"net"
 	"testing"
@@ -50,6 +56,9 @@ func TestQuoteString(t *testing.T) {
 type testClient struct {
 	t  *testing.T
 	pc *packetConn
+	// pending 暂存 sendHandshake 期间已读到的认证结果包（OK/ERR），
+	// 由随后的 expectOK 消费，保持既有调用序列不变。
+	pending []byte
 }
 
 func dialClient(t *testing.T, addr string) *testClient {
@@ -112,13 +121,78 @@ func (c *testClient) sendHandshake(user, password string) {
 	if err := c.pc.writePacket(p); err != nil {
 		c.t.Fatalf("send handshake: %v", err)
 	}
+	c.finishAuth(password)
+}
+
+// finishAuth 完成 H7 后的认证交互：服务端以 AuthSwitchRequest(0xfe) 重新索取
+// 凭据，测试客户端按 caching_sha2_password 规范请求 RSA 公钥（0x02）、
+// 以 challenge 异或后用 RSA-OAEP 加密密码回传。
+func (c *testClient) finishAuth(password string) {
+	c.t.Helper()
+	p, err := c.pc.readPacket()
+	if err != nil {
+		c.t.Fatalf("read auth result: %v", err)
+	}
+	if len(p) > 0 && p[0] == 0xfe {
+		sep := bytes.IndexByte(p[1:], 0)
+		if sep < 0 {
+			c.t.Fatalf("malformed auth switch: %x", p)
+		}
+		challenge := p[1+sep+1:]
+		if len(challenge) > 20 {
+			challenge = challenge[:20]
+		}
+		if err := c.pc.writePacket([]byte{0x02}); err != nil {
+			c.t.Fatalf("request public key: %v", err)
+		}
+		pemPkt, err := c.pc.readPacket()
+		if err != nil {
+			c.t.Fatalf("read public key: %v", err)
+		}
+		if len(pemPkt) == 0 || pemPkt[0] != 0x01 {
+			c.t.Fatalf("public key packet must start with 0x01, got %x", pemPkt)
+		}
+		blk, _ := pem.Decode(pemPkt[1:])
+		if blk == nil {
+			c.t.Fatalf("public key is not PEM: %q", pemPkt[1:])
+		}
+		pubAny, err := x509.ParsePKIXPublicKey(blk.Bytes)
+		if err != nil {
+			c.t.Fatalf("parse public key: %v", err)
+		}
+		pub, ok := pubAny.(*rsa.PublicKey)
+		if !ok {
+			c.t.Fatal("public key is not RSA")
+		}
+		plain := append([]byte(password), 0)
+		xored := make([]byte, len(plain))
+		for i, b := range plain {
+			xored[i] = b ^ challenge[i%len(challenge)]
+		}
+		ct, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pub, xored, nil)
+		if err != nil {
+			c.t.Fatalf("encrypt password: %v", err)
+		}
+		if err := c.pc.writePacket(ct); err != nil {
+			c.t.Fatalf("write encrypted password: %v", err)
+		}
+		if p, err = c.pc.readPacket(); err != nil {
+			c.t.Fatalf("read auth final: %v", err)
+		}
+	}
+	c.pending = p
 }
 
 func (c *testClient) expectOK() {
 	c.t.Helper()
-	p, err := c.pc.readPacket()
-	if err != nil {
-		c.t.Fatalf("read ok: %v", err)
+	p := c.pending
+	c.pending = nil
+	if p == nil {
+		var err error
+		p, err = c.pc.readPacket()
+		if err != nil {
+			c.t.Fatalf("read ok: %v", err)
+		}
 	}
 	if p[0] != 0x00 {
 		c.t.Fatalf("expected OK (0x00), got 0x%02x payload=%q", p[0], p)

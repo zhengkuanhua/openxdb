@@ -73,8 +73,10 @@ func TestHandshakeV10Structure(t *testing.T) {
 		t.Fatalf("caps high = %#x", binary.LittleEndian.Uint16(p[off+5:off+7]))
 	}
 	off += 7 // caps low(2) + charset(1) + status(2) + caps high(2)
-	if p[off] != byte(len(authPlugin)+8) {
-		t.Fatalf("auth plugin len = %d, want %d", p[off], len(authPlugin)+8)
+	// H7：auth-plugin-data-len = 实际 auth plugin data 字节数 = 21（8 + 12 + 终止符），
+	// 与插件名长度无关（历史断言误按 len(authPlugin)+8 计，已修正）。
+	if want := len(scramble); p[off] != byte(want) {
+		t.Fatalf("auth plugin len = %d, want %d", p[off], want)
 	}
 	off += 11 // auth len + reserved 10
 	if !bytes.Equal(p[off:off+12], scramble[8:20]) {
@@ -716,25 +718,9 @@ func startTLSTestServer(t *testing.T, verify verifyFn) *testClient {
 	c := &testClient{t: t, pc: &packetConn{rw: conn}}
 	c.readGreeting()
 	c.sendHandshake("tlsuser", "tlspass")
-	// TLS 下直接发送明文密码（含 \0 终止符），完成 full auth。
-	resp, err := c.pc.readPacket()
-	if err != nil {
-		t.Fatalf("read auth more: %v", err)
-	}
-	if len(resp) < 2 || resp[0] != 0x01 || resp[1] != 0x03 {
-		t.Fatalf("expected full auth request, got %x", resp)
-	}
-	plain := append([]byte("tlspass"), 0)
-	if err := c.pc.writePacket(plain); err != nil {
-		t.Fatalf("send plain: %v", err)
-	}
-	resp, err = c.pc.readPacket()
-	if err != nil {
-		t.Fatalf("read auth result: %v", err)
-	}
-	if resp[0] != 0x00 {
-		t.Fatalf("TLS auth failed: %q", resp)
-	}
+	// H7 后服务端统一以 AuthSwitch 重新索取凭据：testClient.finishAuth 已按
+	// caching_sha2_password 完成公钥请求与 RSA 加密，此处只需确认认证结果。
+	c.expectOK()
 	return c
 }
 
@@ -774,23 +760,8 @@ func TestTLSAuthPlainPassword(t *testing.T) {
 	c2 := &testClient{t: t, pc: &packetConn{rw: conn}}
 	c2.readGreeting()
 	c2.sendHandshake("tlsuser", "wrongpass")
-	resp, err := c2.pc.readPacket()
-	if err != nil {
-		t.Fatalf("read auth more: %v", err)
-	}
-	if len(resp) < 2 || resp[0] != 0x01 || resp[1] != 0x03 {
-		t.Fatalf("expected full auth request, got %x", resp)
-	}
-	plain := append([]byte("wrongpass"), 0)
-	if err := c2.pc.writePacket(plain); err != nil {
-		t.Fatalf("send plain: %v", err)
-	}
-	resp, err = c2.pc.readPacket()
-	if err != nil {
-		t.Fatalf("read auth result: %v", err)
-	}
-	if resp[0] != 0xff {
-		t.Fatalf("wrong password should be rejected, got %x", resp)
+	if len(c2.pending) == 0 || c2.pending[0] != 0xff {
+		t.Fatalf("wrong password should be rejected, got %x", c2.pending)
 	}
 }
 
