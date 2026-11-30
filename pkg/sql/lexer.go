@@ -186,6 +186,17 @@ func lex(sql string) ([]token, error) {
 			if err := l.lexString(c); err != nil {
 				return nil, err
 			}
+		case c == '`':
+			// v2.1.0 D2/D4：反引号引用标识符（MySQL 标准写法）。
+			// mysql CLI 的 COM_INIT_DB 处理、各语言驱动在标识符与关键字/特殊
+			// 字符冲突时一律发送 `db`.`tbl` 形态；旧词法器直接报
+			// "unexpected character '`'" 导致这类语句整体不可用。
+			// 去引号后统一按 tokIdent 产出（`` 反转义为一个 `），
+			// 解析器各处的标识符分支无需改动，且引号内的关键字同名对象
+			// 不会被误判为关键字。
+			if err := l.lexBacktickIdent(); err != nil {
+				return nil, err
+			}
 		case isDigit(c):
 			if err := l.lexNumber(); err != nil {
 				return nil, err
@@ -390,6 +401,34 @@ func (l *lexer) lexIdent() {
 		return
 	}
 	l.toks = append(l.toks, token{kind: tokIdent, text: text, pos: start})
+}
+
+// lexBacktickIdent 词法识别反引号引用标识符 `name`（v2.1.0 D2/D4）。
+// 支持 MySQL 的 `` 转义（连续两个反引号表示一个字面反引号）；
+// 产出 tokIdent，text 为去引号并反转义后的名字，pos 指向起始反引号。
+func (l *lexer) lexBacktickIdent() error {
+	start := l.pos
+	l.pos++ // 跳过起始反引号
+	var sb strings.Builder
+	for l.pos < len(l.src) {
+		c := l.src[l.pos]
+		if c == '`' {
+			if l.pos+1 < len(l.src) && l.src[l.pos+1] == '`' {
+				sb.WriteByte('`')
+				l.pos += 2
+				continue
+			}
+			l.pos++ // 跳过结束反引号
+			if sb.Len() == 0 {
+				return errf("empty quoted identifier at %d", start)
+			}
+			l.toks = append(l.toks, token{kind: tokIdent, text: sb.String(), pos: start})
+			return nil
+		}
+		sb.WriteByte(c)
+		l.pos++
+	}
+	return errf("unterminated quoted identifier at %d", start)
 }
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
