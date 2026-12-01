@@ -1839,7 +1839,7 @@ func (e *Executor) execCreateTable(sess *Session, s *CreateTableStmt) (*Result, 
 		}
 	}
 	s.Name = tbl
-	if findTable(tabs, s.Name) != nil {
+	if findTableInDB(tabs, db, s.Name) != nil {
 		// T41：CREATE TABLE IF NOT EXISTS——表已存在时静默跳过
 		if s.IfNotExists {
 			return &Result{}, nil
@@ -1992,16 +1992,17 @@ func (e *Executor) execDropTable(sess *Session, s *DropTableStmt) (*Result, erro
 		return nil, err
 	}
 	// T39：DROP TABLE 表名支持 db.tbl 库前缀；s.Name 归一为表名。
+	// v2.1.2 MDB-003：库级命名空间——按（归属库, 表名）定位。
+	var refDB, refTbl string
 	{
-		var tbl string
 		var err error
-		_, tbl, err = e.resolveTableDB(sess, tx, s.Name)
+		refDB, refTbl, err = e.resolveTableDB(sess, tx, s.Name)
 		if err != nil {
 			return nil, err
 		}
-		s.Name = tbl
+		s.Name = refTbl
 	}
-	meta := findTable(tabs, s.Name)
+	meta := findTableInDB(tabs, refDB, s.Name)
 	if meta == nil {
 		if s.IfExists {
 			return &Result{}, nil
@@ -2012,12 +2013,13 @@ func (e *Executor) execDropTable(sess *Session, s *DropTableStmt) (*Result, erro
 	// 若被删表作为父表被其它表引用，则联动移除这些子表上指向它的外键定义，
 	// 避免元数据悬空引用（子表数据保留，仅解除约束关系）。
 	for _, t := range tabs {
-		if t.Name == s.Name {
+		if t == meta {
 			continue
 		}
 		var kept []ForeignKey
 		for _, fk := range t.ForeignKeys {
-			if fk.RefTable == s.Name {
+			// v2.1.2 MDB-003：仅解除同库子表上指向被删表的外键。
+			if fk.RefTable == s.Name && tableDB(t) == refDB {
 				continue
 			}
 			kept = append(kept, fk)
@@ -2049,14 +2051,15 @@ func (e *Executor) execDropTable(sess *Session, s *DropTableStmt) (*Result, erro
 			}
 		}
 	}
-	// 从目录移除
-	var kept []*TableMeta
+	// 从目录移除（v2.1.2 MDB-003：只移除本库这一张同名表）
+	var keptTabs []*TableMeta
 	for _, t := range tabs {
-		if t.Name != s.Name {
-			kept = append(kept, t)
+		if t == meta {
+			continue
 		}
+		keptTabs = append(keptTabs, t)
 	}
-	raw, err := saveTables(kept)
+	raw, err := saveTables(keptTabs)
 	if err != nil {
 		return nil, err
 	}
@@ -2329,7 +2332,12 @@ func (e *Executor) execCreateIndex(sess *Session, s *CreateIndexStmt) (*Result, 
 	if err != nil {
 		return nil, err
 	}
-	meta := findTable(tabs, s.Table)
+	// v2.1.2 MDB-003：库级命名空间——按（归属库, 表名）定位目标表。
+	tblDB, tblName, rerr := e.resolveTableDB(sess, tx, s.Table)
+	if rerr != nil {
+		return nil, rerr
+	}
+	meta := findTableInDB(tabs, tblDB, tblName)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
@@ -2392,7 +2400,12 @@ func (e *Executor) execDropIndex(sess *Session, s *DropIndexStmt) (*Result, erro
 	if err != nil {
 		return nil, err
 	}
-	meta := findTable(tabs, s.Table)
+	// v2.1.2 MDB-003：库级命名空间——按（归属库, 表名）定位目标表。
+	tblDB, tblName, rerr := e.resolveTableDB(sess, tx, s.Table)
+	if rerr != nil {
+		return nil, rerr
+	}
+	meta := findTableInDB(tabs, tblDB, tblName)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
@@ -2486,16 +2499,17 @@ func (e *Executor) execAlterTable(sess *Session, s *AlterTableStmt) (*Result, er
 		return nil, err
 	}
 	// T39：ALTER TABLE 表名支持 db.tbl 库前缀；s.Table 归一为表名。
+	// v2.1.2 MDB-003：库级命名空间——按（归属库, 表名）定位。
+	var refDB, refTbl string
 	{
-		var tbl string
 		var err error
-		_, tbl, err = e.resolveTableDB(sess, tx, s.Table)
+		refDB, refTbl, err = e.resolveTableDB(sess, tx, s.Table)
 		if err != nil {
 			return nil, err
 		}
-		s.Table = tbl
+		s.Table = refTbl
 	}
-	meta := findTable(tabs, s.Table)
+	meta := findTableInDB(tabs, refDB, s.Table)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
@@ -2634,7 +2648,8 @@ func (e *Executor) execAlterTable(sess *Session, s *AlterTableStmt) (*Result, er
 		}
 		return &Result{AffectedRows: 0}, nil
 	case "RENAME_TABLE":
-		if findTable(tabs, s.NewName) != nil {
+		// v2.1.2 MDB-003：重名检查限定在本表所属库内，跨库同名表不冲突。
+		if findTableInDB(tabs, tableDB(meta), s.NewName) != nil {
 			return nil, &SQLError{Msg: "table already exists: " + s.NewName}
 		}
 		meta.Name = s.NewName
@@ -2818,16 +2833,17 @@ func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 		return nil, err
 	}
 	// T39：INSERT 表名支持 db.tbl 库前缀；s.Table 归一为表名。
+	// v2.1.2 MDB-003：库级命名空间——按（归属库, 表名）定位。
+	var refDB, refTbl string
 	{
-		var tbl string
 		var err error
-		_, tbl, err = e.resolveTableDB(sess, tx, s.Table)
+		refDB, refTbl, err = e.resolveTableDB(sess, tx, s.Table)
 		if err != nil {
 			return nil, err
 		}
-		s.Table = tbl
+		s.Table = refTbl
 	}
-	meta := findTable(tabs, s.Table)
+	meta := findTableInDB(tabs, refDB, s.Table)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
@@ -3589,13 +3605,20 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 		return nil, err
 	}
 	// T39：普通 schema.table 限定名解析归属库并校验库存在（信息表保留全名）。
+	// v2.1.2 MDB-003：查询按（归属库, 表名）定位，避免跨库同名表串用。
+	selDB := defaultDB
+	if sess.CurrentDB != "" {
+		selDB = sess.CurrentDB
+	}
 	if strings.Contains(s.From, "."+infoSchemaPrefix) {
 		// 兼容 default.information_schema.tables 等带库前缀的信息表写法：剥去库前缀。
 		s.From = s.From[strings.Index(s.From, "."+infoSchemaPrefix)+1:]
 	} else if !isInfoSchemaName(s.From) {
-		_, tbl, err := e.resolveTableDB(sess, tx, s.From)
-		if err != nil {
-			return nil, err
+		var tbl string
+		var rerr error
+		selDB, tbl, rerr = e.resolveTableDB(sess, tx, s.From)
+		if rerr != nil {
+			return nil, rerr
 		}
 		s.From = tbl
 	}
@@ -3646,7 +3669,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 	if err != nil {
 		return nil, err
 	}
-	meta := findTable(tabs, s.From)
+	meta := findTableInDB(tabs, selDB, s.From)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.From}
 	}
@@ -3731,7 +3754,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 			// 各分片按物理键序取足量即可免排序（无 WHERE 已由 canDistributedOrder
 			// 保证；截断前丢行无法事后验证，故仅限静态安全类型）。
 			if orderBySinglePKSafe(meta, s) {
-				pairs, err := e.scanMergedClusterTop(sess, tx, e.rowRanges(meta), s.Offset+s.Limit)
+				pairs, err := e.scanMergedClusterTop(sess, tx, e.rowRanges(meta), s.windowFetch())
 				if err != nil {
 					return nil, err
 				}
@@ -3761,7 +3784,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 			var err error
 			if e.canDistributedTop(meta, s) {
 				// M12-2 无 ORDER BY 仅 LIMIT/OFFSET：各分片取足量再截断
-				pairs, err = e.scanMergedClusterTop(sess, tx, e.rowRanges(meta), s.Offset+s.Limit)
+				pairs, err = e.scanMergedClusterTop(sess, tx, e.rowRanges(meta), s.windowFetch())
 			} else {
 				pairs, err = e.scanMergedCluster(sess, tx, e.rowRanges(meta))
 			}
@@ -3935,18 +3958,9 @@ func (e *Executor) finishSelect(sess *Session, meta *TableMeta, s *SelectStmt, r
 			})
 		}
 	}
-	// LIMIT / OFFSET（M12-2：OFFSET 在排序后截断，与 LIMIT 同一语义位置）
-	if s.Offset > 0 {
-		if s.Offset >= len(rows) {
-			rows = rows[:0]
-		} else {
-			rows = rows[s.Offset:]
-		}
-	}
-	if s.Limit > 0 && len(rows) > s.Limit {
-		rows = rows[:s.Limit]
-	}
-	// 聚合
+	// 聚合/窗口判定需先于分页：v2.1.2 REG-001 补充——分页作用于“结果集”，
+	// 含聚合或窗口函数时不能在明细行上先分页，否则 OFFSET 会少算输入行数
+	// （如 COUNT(*) 配 OFFSET 1 会计成少一行）、LIMIT 会截断聚合输入。
 	hasAgg := false
 	hasWindow := false
 	for _, c := range s.Columns {
@@ -3958,15 +3972,44 @@ func (e *Executor) finishSelect(sess *Session, meta *TableMeta, s *SelectStmt, r
 			hasAgg = true
 		}
 	}
+	// LIMIT / OFFSET（M12-2：OFFSET 在排序后截断，与 LIMIT 同一语义位置）
+	// 含全局聚合/窗口时延后到结果集生成后应用（见下方分支）；GROUP BY 分页
+	// 仍由上层 Rel 路径负责，此处保持原位置。
+	deferAggPaging := hasAgg && len(s.GroupBy) == 0
+	pagingDeferred := hasWindow || deferAggPaging
+	if !pagingDeferred {
+		if s.Offset > 0 {
+			if s.Offset >= len(rows) {
+				rows = rows[:0]
+			} else {
+				rows = rows[s.Offset:]
+			}
+		}
+		if s.HasLimit && len(rows) > s.Limit {
+			rows = rows[:s.Limit]
+		}
+	}
 	if hasWindow {
 		// 窗口函数与全局聚合混用不支持
 		if hasAgg {
 			return nil, &SQLError{Msg: "window function cannot be mixed with aggregate without GROUP BY"}
 		}
-		return e.finishSelectWindow(meta, s, rows)
+		res, err := e.finishSelectWindow(meta, s, rows)
+		if err != nil {
+			return nil, err
+		}
+		res.Rows = applyOffsetLimit(res.Rows, s.Offset, s.HasLimit, s.Limit)
+		return res, nil
 	}
 	if hasAgg {
-		return e.doAgg(sess, meta, s, rows)
+		res, err := e.doAgg(sess, meta, s, rows)
+		if err != nil {
+			return nil, err
+		}
+		if deferAggPaging {
+			res.Rows = applyOffsetLimit(res.Rows, s.Offset, s.HasLimit, s.Limit)
+		}
+		return res, nil
 	}
 	// 投影
 	res := &Result{}
@@ -4938,7 +4981,7 @@ func (e *Executor) tryCountFastPath(sess *Session, tx txn.Txn, s *SelectStmt) (*
 		ColNullable: []bool{false},
 		Rows:        [][]Value{{IntVal(total)}},
 	}
-	res.Rows = applyOffsetLimit(res.Rows, 0, s.Limit)
+	res.Rows = applyOffsetLimit(res.Rows, 0, s.HasLimit, s.Limit)
 	return res, true, nil
 }
 
@@ -5812,20 +5855,21 @@ func (e *Executor) aggRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) (*
 		}
 	}
 	// T40 遗留：全局聚合结果同样应用 LIMIT/OFFSET（先 OFFSET 跳过、再 LIMIT 截断；LIMIT<=0 不截断）。
-	res.Rows = applyOffsetLimit(res.Rows, s.Offset, s.Limit)
+	res.Rows = applyOffsetLimit(res.Rows, s.Offset, s.HasLimit, s.Limit)
 	return res, nil
 }
 
 // applyOffsetLimit 对结果行应用 LIMIT/OFFSET，语义与 finishRel 截断一致：
-// 先 OFFSET 跳过、再 LIMIT 截断；LIMIT<=0 不截断。
-func applyOffsetLimit(rows [][]Value, offset, limit int) [][]Value {
+// 先 OFFSET 跳过、再 LIMIT 截断；hasLimit=false 表示未写 LIMIT（不限），
+// hasLimit=true 且 limit=0 时返回空集（v2.1.2 REG-001 修正 LIMIT 0 语义）。
+func applyOffsetLimit(rows [][]Value, offset int, hasLimit bool, limit int) [][]Value {
 	if offset > 0 {
 		if offset >= len(rows) {
 			return rows[:0]
 		}
 		rows = rows[offset:]
 	}
-	if limit > 0 && len(rows) > limit {
+	if hasLimit && len(rows) > limit {
 		rows = rows[:limit]
 	}
 	return rows
@@ -6009,7 +6053,7 @@ func (e *Executor) groupRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) 
 		return nil, err
 	}
 	// T40 遗留：GROUP BY 分组完成后同样应用 LIMIT/OFFSET（先 OFFSET 跳过、再 LIMIT 截断；LIMIT<=0 不截断）。
-	res.Rows = applyOffsetLimit(res.Rows, s.Offset, s.Limit)
+	res.Rows = applyOffsetLimit(res.Rows, s.Offset, s.HasLimit, s.Limit)
 	return res, nil
 }
 
@@ -6342,7 +6386,7 @@ func (e *Executor) finishRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel,
 			keep = keep[s.Offset:]
 		}
 	}
-	if s.Limit > 0 && len(keep) > s.Limit {
+	if s.HasLimit && len(keep) > s.Limit {
 		keep = keep[:s.Limit]
 	}
 	for _, ri := range keep {
@@ -6380,16 +6424,17 @@ func (e *Executor) execUpdate(sess *Session, s *UpdateStmt) (*Result, error) {
 		return nil, err
 	}
 	// T39：UPDATE 表名支持 db.tbl 库前缀；s.Table 归一为表名。
+	// v2.1.2 MDB-003：库级命名空间——按（归属库, 表名）定位。
+	var refDB, refTbl string
 	{
-		var tbl string
 		var err error
-		_, tbl, err = e.resolveTableDB(sess, tx, s.Table)
+		refDB, refTbl, err = e.resolveTableDB(sess, tx, s.Table)
 		if err != nil {
 			return nil, err
 		}
-		s.Table = tbl
+		s.Table = refTbl
 	}
-	meta := findTable(tabs, s.Table)
+	meta := findTableInDB(tabs, refDB, s.Table)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
@@ -6659,16 +6704,17 @@ func (e *Executor) execDelete(sess *Session, s *DeleteStmt) (*Result, error) {
 		return nil, err
 	}
 	// T39：DELETE 表名支持 db.tbl 库前缀；s.Table 归一为表名。
+	// v2.1.2 MDB-003：库级命名空间——按（归属库, 表名）定位。
+	var refDB, refTbl string
 	{
-		var tbl string
 		var err error
-		_, tbl, err = e.resolveTableDB(sess, tx, s.Table)
+		refDB, refTbl, err = e.resolveTableDB(sess, tx, s.Table)
 		if err != nil {
 			return nil, err
 		}
-		s.Table = tbl
+		s.Table = refTbl
 	}
-	meta := findTable(tabs, s.Table)
+	meta := findTableInDB(tabs, refDB, s.Table)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
@@ -8700,7 +8746,7 @@ func (e *Executor) planLines(s *SelectStmt, meta *TableMeta, tableRows int64) []
 		lines = append(lines, fmt.Sprintf("sort: %s %s rows=%d est_ms=%.2f",
 			s.OrderBy.Col, orderDir(s.OrderBy.Desc), prevRows, 0.05+0.005*float64(prevRows)))
 	}
-	if s.Limit > 0 {
+	if s.HasLimit { // v2.1.2 REG-001：LIMIT 0 也应输出估计行
 		rows := prevRows
 		if int64(s.Limit) < rows {
 			rows = int64(s.Limit)

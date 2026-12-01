@@ -42,8 +42,11 @@ func (e *Executor) canDistributedOrder(meta *TableMeta, s *SelectStmt) bool {
 	if s.Distinct {
 		return false // DISTINCT 去重须在全量结果上进行，分片截断会丢行
 	}
-	if s.Limit <= 0 && s.Offset <= 0 {
+	if !s.hasPaging() {
 		return false // 无分页需求，走既有全量排序（索引序优化等）
+	}
+	if !s.HasLimit {
+		return false // v2.1.2 REG-001：仅 OFFSET 无 LIMIT，分片窗口无法界定
 	}
 	for _, c := range s.Columns {
 		if c.Ref != "" || c.Alias != "" || c.Agg != "" || c.Window != nil {
@@ -59,7 +62,7 @@ func (e *Executor) canDistributedOrder(meta *TableMeta, s *SelectStmt) bool {
 // canDistributedTop 判定无 ORDER BY 仅 LIMIT/OFFSET 时是否走"取足量再截断"：
 // 集群启用 + 有分页 + 无 WHERE + 至少一个远端 region。
 func (e *Executor) canDistributedTop(meta *TableMeta, s *SelectStmt) bool {
-	if !e.clusterEnabled() || s.OrderBy != nil || (s.Limit <= 0 && s.Offset <= 0) {
+	if !e.clusterEnabled() || s.OrderBy != nil || !s.hasPaging() || !s.HasLimit {
 		return false
 	}
 	if s.Distinct {
@@ -92,7 +95,7 @@ func (e *Executor) execDistributedOrder(sess *Session, tx txn.Txn, meta *TableMe
 	if ci < 0 {
 		return nil, &SQLError{Msg: "order by column not found: " + ob.Col}
 	}
-	fetchN := s.Offset + s.Limit // canDistributedOrder 保证 > 0
+	fetchN := s.windowFetch() // canDistributedOrder 保证 HasLimit
 	spec := &cluster.SortSpec{
 		ColIndex: ci,
 		Kind:     meta.Columns[ci].Type,

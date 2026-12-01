@@ -467,6 +467,24 @@ func findTable(tabs []*TableMeta, name string) *TableMeta {
 	return nil
 }
 
+// findTableInDB 按 (db, name) 精确查找表（v2.1.2 MDB-003/MDB-004）。
+// db 为空按 default；TableMeta.DB 为空的存量表同样视为 default。
+// 与 findTable 的区别：不做跨库同名回退，保证库级命名空间隔离。
+func findTableInDB(tabs []*TableMeta, db, name string) *TableMeta {
+	if db == "" {
+		db = defaultDB
+	}
+	for _, t := range tabs {
+		if t.Name != name {
+			continue
+		}
+		if tableDB(t) == db {
+			return t
+		}
+	}
+	return nil
+}
+
 // nextTableID 分配新表 ID。
 func nextTableID(tabs []*TableMeta) uint64 {
 	var max uint64

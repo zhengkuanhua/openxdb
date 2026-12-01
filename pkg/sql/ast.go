@@ -379,11 +379,30 @@ type SelectStmt struct {
 	OrderBy   *OrderBy
 	OrderBys  []OrderBy // M18-C：多列 ORDER BY（首列同步写入 OrderBy 保持既有单列路径兼容）
 	Limit     int       // <=0 不限
+	HasLimit  bool      // v2.1.2 REG-001：LIMIT 子句显式出现（区分 LIMIT 0 与不写 LIMIT）
 	Offset    int       // <=0 不偏移（M12-2 分页）
 	ForUpdate bool      // FOR UPDATE（MySQL TPC-C 语句语法；无行锁语义，仅吞掉保证可解析）
 }
 
 func (SelectStmt) stmt() {}
+
+// hasPaging v2.1.2 REG-001：是否含分页子句。LIMIT 显式出现即算分页（含 LIMIT 0），
+// 不能再用 Limit > 0 判定，否则 LIMIT 0 被误当成"不限"。
+func (s *SelectStmt) hasPaging() bool {
+	if s == nil {
+		return false
+	}
+	return s.HasLimit || s.Offset > 0
+}
+
+// windowFetch 分片窗口需取行数 = OFFSET + LIMIT；调用方须先确认 HasLimit。
+// 仅 OFFSET 无 LIMIT 时分片无法界定窗口，相关分布式捷径一律不走。
+func (s *SelectStmt) windowFetch() int {
+	if s == nil {
+		return 0
+	}
+	return s.Offset + s.Limit
+}
 
 // OrderBy 排序。
 type OrderBy struct {

@@ -350,10 +350,10 @@ func TestT40GroupByLimitLarge(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("group by + limit 100: want 2 rows, got %d", len(rows))
 	}
-	// LIMIT <= 0 不截断
+	// v2.1.2 REG-001：LIMIT 0 是合法分页值，返回 0 行（旧语义“<=0 不截断”已废止）
 	rows = mustRows(t, e, "SELECT grp, COUNT(*) FROM t40 GROUP BY grp LIMIT 0")
-	if len(rows) != 2 {
-		t.Fatalf("group by + limit 0: want 2 rows, got %d", len(rows))
+	if len(rows) != 0 {
+		t.Fatalf("group by + limit 0: want 0 rows, got %d", len(rows))
 	}
 }
 

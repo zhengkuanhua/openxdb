@@ -163,7 +163,7 @@ func (e *Executor) buildInSubquerySet(sess *Session, tx txn.Txn, tabs []*TableMe
 //   - 子查询 WHERE 无嵌套子查询（路由命中后的行级校验走 matchWhere，不支持 Sub）。
 func (e *Executor) inSubqueryRoutable(tabs []*TableMeta, sub *SelectStmt) (*TableMeta, bool) {
 	if sub == nil || sub.From == "" || sub.Subquery != nil || len(sub.Joins) > 0 ||
-		len(sub.GroupBy) > 0 || sub.OrderBy != nil || sub.Limit > 0 || sub.Offset > 0 ||
+		len(sub.GroupBy) > 0 || sub.OrderBy != nil || sub.HasLimit || sub.Offset > 0 ||
 		len(sub.Columns) != 1 {
 		return nil, false
 	}
@@ -260,8 +260,9 @@ func (e *Executor) evalInSubqueryRouted(sess *Session, tx txn.Txn, metaS *TableM
 // 无 ORDER BY/LIMIT 时克隆子查询并设 LIMIT 1 尽早截断（不改变存在性）。
 func (e *Executor) existsSubquery(sess *Session, tx txn.Txn, sub *SelectStmt) (bool, error) {
 	sub2 := *sub
-	if sub2.OrderBy == nil && sub2.Limit <= 0 && sub2.Offset <= 0 {
+	if sub2.OrderBy == nil && !sub2.HasLimit && sub2.Offset <= 0 {
 		sub2.Limit = 1
+		sub2.HasLimit = true
 	}
 	res, err := e.execSelect(sess, &sub2)
 	if err != nil {

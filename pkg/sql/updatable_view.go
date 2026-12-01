@@ -79,7 +79,7 @@ func buildViewUpdatable(tabs []*TableMeta, views []*ViewMeta, sel *SelectStmt) (
 		return nil, "GROUP BY in definition"
 	case sel.Having != nil:
 		return nil, "HAVING in definition"
-	case sel.Limit > 0:
+	case sel.HasLimit: // v2.1.2 REG-001：视图定义含 LIMIT（含 0）不可下推更新
 		return nil, "LIMIT in definition"
 	case sel.Offset > 0:
 		return nil, "OFFSET in definition"

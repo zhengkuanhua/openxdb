@@ -304,7 +304,7 @@ func simpleMatViewInfoOf(s *SelectStmt, tabs []*TableMeta, mvs []*MatViewMeta, v
 		return nil, nil
 	}
 	if s.Distinct || s.Having != nil || len(s.GroupBy) > 0 || s.OrderBy != nil ||
-		len(s.OrderBys) > 0 || s.Limit > 0 || s.Offset > 0 || s.ForUpdate {
+		len(s.OrderBys) > 0 || s.HasLimit || s.Offset > 0 || s.ForUpdate {
 		return nil, nil
 	}
 	// FROM 必须是真实基表：物化视图影子表（findTable 命中）与虚拟视图排除。

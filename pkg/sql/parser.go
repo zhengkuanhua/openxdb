@@ -2794,6 +2794,7 @@ func (p *parser) parseSelect() (Stmt, error) {
 			return nil, err
 		}
 		stmt.Limit = int(n)
+		stmt.HasLimit = true
 		if p.cur().kind == tokKeyword && p.cur().text == "OFFSET" {
 			p.next()
 			mTok, err := p.expect(tokNumber, "offset number")

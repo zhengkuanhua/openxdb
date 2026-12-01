@@ -185,6 +185,9 @@ func TestD1CreateDatabaseBroadcastToPeer(t *testing.T) {
 	}
 
 	// A 在新建库内建表：表目录随 T34 广播到 B（既有轨道）。
+	// v2.1.2 MDB-003：表元数据按 (db, name) 隔离后，表须建在目标库内才归属该库，
+	// 故先切库再建表（修复前按名全局可见，未切库也能在 B 的 d1_shop 下查到）。
+	d1Exec(t, a.e, sessA, "USE d1_shop")
 	d1Exec(t, a.e, sessA, "CREATE TABLE items (id INT, name TEXT, PRIMARY KEY (id))")
 	d1Exec(t, a.e, sessA, "INSERT INTO items (id, name) VALUES (1, 'pen'), (2, 'book')")
 
