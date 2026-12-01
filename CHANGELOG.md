@@ -6,6 +6,15 @@ OpenXDB 版本变更记录。
 
 ## Unreleased
 
+- **D1-R 周期性 catalog 全局对齐（2026-12-01，v2.1.1 首条；解决 v2.1.0 遗留的「节点短重启不补齐历史库目录」）**：v2.1.0 D1 把库目录（`m:databases`）纳入广播链后，离线追赶只挂在心跳回调的 `DOWN -> UP`（`HandleNodeUp`）上；节点**短重启**（停机时长小于心跳超时、不产生 `DOWN` 事件）回来时，其余节点从未观察其离线，不会为它触发追赶，该节点就长期缺历史库目录，只能等下一次真实 `DOWN -> UP` 或人工 `SyncDatabaseCatalogToNode`。本项新增**不依赖任何节点状态事件**的周期对齐，把缺口收敛窗口压到分钟级。
+  - **新增 `pkg/sql/catalog_align.go`**：`DefaultCatalogAlignInterval` 默认 60s；`catalogAligner` 后台循环（`ticker` + `stopCh`/`doneCh`，`sync.Once` 关闭）由 `StartCatalogAlign` 启动、`StopCatalogAlign` 停止并等待循环退出；`AlignCatalogOnce` 执行一轮"尽力而为"对齐——**先** `ReplayPendingDDL` 收敛积压广播（pending 为空时零 RPC 直接返回），**再**向每个在线远端节点（跳过自身、空 ID、`IsDown`）单向补齐库目录，单节点失败只记首个错误、不中断其余节点。语义严格对齐 D1：只补 create、不抹除对端多余库，对端已存在的库在 apply 侧幂等空操作。
+  - **观测口径**：`CatalogAlignRuns()` 返回已执行轮次，`CatalogAlignLast()` 返回最近一轮的触及节点数 / 成功推送条目数 / 首个错误（均为测试与运维诊断用，不改变任何 SQL 可见行为）。
+  - **开关与间隔**：环境变量 `OPENXDB_CATALOG_ALIGN_INTERVAL`（单位秒，`0` 关闭，非法值回落 60s）。关闭后行为与 v2.1.0 完全一致——只靠事件驱动追赶，适用于要求 catalog 完全静态的部署与"只验证事件路径"的回归场景。
+  - **接线**：`pkg/sql/executor.go` 的 `Executor` 新增 `aligner *catalogAligner`（受 `e.mu` 守护）；`pkg/sql/sql.go` 的 `Engine` 增加 `StartCatalogAlign` / `StopCatalogAlign` / `AlignCatalogOnce` 三个转发；`pkg/db/db.go` 在 `StartHeartbeat` 之后按环境变量决定是否启动，`db.Close` 在 `stopReplicaMaintainer` 之后、`Cluster.Stop` 之前停止（先停循环再拆集群，避免 tick 打到正在关闭的传输层）。
+  - **顺带重构（不改变既有语义）**：`SyncDatabaseCatalogToNode` 主体拆出 `syncDatabaseCatalogToNode(nodeID) (int, error)`，额外返回成功推送的库条目数供周期对齐打点；原公开方法签名与行为不变（`ddl_broadcast.go`）。
+  - **回归用例**（`pkg/sql/catalog_align_test.go`（新增），5 例）：环境变量口径（空 / `0` / 正整数 / 非法 / 负数）、**短重启缺口只靠一次 `AlignCatalogOnce` 补齐且不经过 UP 事件**（同时校验幂等与 pending 零泄漏）、后台循环在无任何 UP 事件下自动补齐且 `StopCatalogAlign` 后轮次不再增长（含停止后可重启）、单机零触发零 pending、`interval <= 0` 不启动且对端看不到库。
+  - **测试结论**：`go build ./...` exit 0；`go test ./pkg/sql -run 'TestD1R'` 5/5 PASS；`pkg/sql` 全量 `ok`（131.4s），唯一失败为既有 Windows 删除挂起类 flaky `TestBackupScheduleRetainRotation`（单跑 PASS，与本项无代码交集，见 v2.1.0 加固记录）；`pkg/db` 全量 `ok`（409.8s）。
+  - **已知性能边界（登记于 `KNOWN_LIMITATIONS.md` §3.13）**：对齐沿用 D1 的"持执行器锁逐库短连接推送"，稳定态 pending 为空时不产生 RPC，库目录变更后才按间隔推送；节点数或库目录规模极大、或对端在"未判 DOWN 但响应挂起"时，单轮 tick 会延长持锁时间，用 `OPENXDB_CATALOG_ALIGN_INTERVAL` 拉长间隔或置 0 关闭即可。
 - **H3 quorum 默认值定稿与存量 flaky 加固（2026-12-02，v2.1.0 发版遗留项收口）**：本项不改动任何产品行为语义，只做"默认值结论代码化 + 测试稳定性加固"。
   - **H3 定稿（默认值保留 `off`）**：`ha.quorumEnabled` 维持默认 `false`，并把默认值由"结构体零值"显式化为受测常量——`pkg/db/epoch.go` 新增 `DefaultEpochEnabled=true` / `DefaultQuorumEnabled=false`，`db.Open` 改用常量赋值（原先 quorum 靠零值兜底，属对外部署契约却无显式出处）。定稿依据：三独立 IP 真机复跑 T3 真分区 fencing / NEW-1 陈旧主写拒绝 / NEW-2 重启矩阵三项已于 2026-11-30 全部 PASS（见 docs/REPORT_20261130_v2.1.0_H7H3H6_真机复验.md），但 ① `1->N` 滚动起集群时首节点 N<2 满足不了多数派，默认开会让"先起一台再扩容"的正常流程直接拒绝升主；② 两节点拓扑多数派即 2/2，任一节点抖动就拒写，可用性低于默认关；③ 集群轨尚无一致性协议（无 raft 式日志复制与选举），默认开关对"单副本可写窗口"与 RPO>0 无改善。启用条件与摘流规范见 KNOWN_LIMITATIONS §3.4。
   - **新增默认值契约测试** `pkg/db/quorum_default_test.go`：锁定常量取值、`Open` 后 `QuorumEnabled()` / `EpochEnabled()` 与常量一致、默认配置放行单机写入、`SetQuorumEnabled(true)` 后未组网（N<2）时 `QuorumOK()` 必须返回 `ErrQuorumNotMet`。

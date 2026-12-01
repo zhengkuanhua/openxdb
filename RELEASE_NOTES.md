@@ -57,7 +57,7 @@
 
 - `v2.1.0` 未纳入 H1 / H2 / H3 的代码改动：H1、H2 已于三机复验通过并入库报告，H3 quorum 默认值仍待定稿，均留后续版本。
 - 存量 flaky 用例（`TestDoctorCorruptWAL`、`TestDoctorCorruptEngine`、`TestBackupScheduleRetainRotation`、`TestM13ServerSlowQueryView`）未在本版加固，单跑均 PASS、整仓批量下偶发失败集合漂移，属资源/时序竞争。
-- 节点短重启（未触发心跳 DOWN）不补齐历史库目录；离线期新增 DDL 走 pending 追赶可收敛，周期性 catalog 全局对齐尚未实现。
+- 节点短重启（未触发心跳 DOWN）不补齐历史库目录；离线期新增 DDL 走 pending 追赶可收敛，周期性 catalog 全局对齐尚未实现。（`v2.1.1` 已补：D1-R 周期性 catalog 全局对齐，见 `CHANGELOG.md` Unreleased 段）
 - 库名 / 表名大小写与 MySQL `lower_case_table_names` 语义未对齐。
 
 ---
