@@ -203,6 +203,9 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 - **需要注意的场景**：① 库目录规模很大（数十库）× 节点数较多时，单轮 tick 的 RPC 次数随之上升；② 对端"心跳未超时但响应挂起"时 `IsDown` 判不出来，该轮 tick 会持有执行器锁等待 RPC 返回，期间 SQL 执行被阻塞。两种场景都用 `OPENXDB_CATALOG_ALIGN_INTERVAL` 拉长间隔（或置 `0` 关闭）规避，关闭后行为回到 v2.1.0（纯事件驱动）。
 - **可观测性**：进程内 `CatalogAlignRuns()`（已执行轮次）与 `CatalogAlignLast()`（最近一轮触及节点数 / 成功推送条目数 / 首个错误）；对齐不产生 SQL 可见状态，不改变 `SHOW DATABASES` 口径。
 
+- **D1-R-1 已删库可能被落后节点"复活"并扩散（v2.1.1 真机已复现，本版未修复）**：单向"只补 create、不删"的对齐语义下，删除事件在短重启窗口内丢失时，落后节点会把自身（已过期）的库目录当作权威来源向健康节点 create 推送，使已删除的库在全网重新出现。真机复现（192.168.100.203）：203 停机 → 201 执行 `DROP DATABASE victim` → 203 拉起，其本地旧目录被当作权威 create 推给 201/202，`victim` 在三端全部复活；把 203 的 aligner 置 `OPENXDB_CATALOG_ALIGN_INTERVAL=0` 后同样构造，`victim` 三端最终保持 0，反证复活由"落后节点开放 aligner + 单向 create 语义"造成。**影响**：`DROP DATABASE` 在"窗口内曾有节点停机"时不可信任，可能被无限期回滚，且回滚后没有任何报错。**规避**：跨节点删除窗口内先停全部 aligner（`OPENXDB_CATALOG_ALIGN_INTERVAL=0`），删除完成并核对三端一致后再恢复；或删除后对全网显式 `SyncDatabaseCatalogToNode` 并核对 `SHOW DATABASES`。**修复方向**：v2.1.2 排期 D1-R-1（catalog 版本号 / 删除墓碑 / 按最新 DDL 序号或 quorum 裁决权威）。
+- **D1-R-2 单节点调小间隔不修复本节点自身缺口（v2.1.1 真机已复现，本版不修）**：`AlignCatalogOnce` 只做"本端 → 远端"单向补齐，没有入向拉取；对缺库节点把 `OPENXDB_CATALOG_ALIGN_INTERVAL` 调小（实测 15s）不会让它更快补齐，补齐延迟仍取决于**健康节点**的下一轮 tick。**影响**：运维按"调小间隔"处置缺口会误判为无效，节点短重启后的缺库看起来"怎么调都修不好"。**规避**：缺口侧保持默认 60s 即可，要缩短延迟应在**健康节点**上调间隔；或直接 `SyncDatabaseCatalogToNode` 显式补一次。**修复方向**：v2.1.2 排期 D1-R-2（入向拉取补齐，或在运维文档中显式写明"间隔只在健康节点生效"）。
+
 ## 4. 文档边界
 
 - **限制描述**：docs/ 下设计文档（T1–T42、M 系列、E 系列）为中文开发记录，供实现追溯与深入阅读；产品手册提供中英文 11 章节面向用户文档。
@@ -217,6 +220,23 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 - **告警通知通道**：告警引擎内置 logx 通知与 v1.11.0 新增的规则级 webhook 回调（触发/恢复异步 POST JSON 载荷）；钉钉/企业微信等原生渠道未接入，可经 webhook 网关转发。
 - **测试规模**：全仓回归 694+ 测试覆盖主要路径，但非商用级验证范围；E5 真实用户验证覆盖 30+ 商业场景检查，生产使用仍需独立验收。
 - **Windows 发行包运行时依赖（构建期强制）**：Windows 版 `openxdb.exe` 必须静态链接 MinGW 运行时——`scripts/build.ps1` 已固定把 `-static -static-libgcc -static-libstdc++` 追加进 `CGO_LDFLAGS`，并在构建后用 `objdump -p` 校验导入表，一旦仍含 `libwinpthread-1.dll`（或 `libgcc_s_*.dll`、`libstdc++-6.dll`）即报错退出、不出包。**影响**：若动态链接，exe 会导入 `libwinpthread-1.dll` 等 MinGW 私有 DLL；这类 DLL 不在 Windows 系统目录中，在未安装 MinGW 的机器上进程会在启动阶段直接静默退出、无任何报错输出（表现为"进程飞掉"，用户与应用日志均无痕迹可查）。**建议**：Windows 发行包一律经 `scripts/build.ps1` 构建，不要绕过其校验；手工或交叉构建 Windows 版时切勿省略上述三个链接参数，并自行用 `objdump -p bin\openxdb.exe`（查看 `DLL Name` 项）确认无 MinGW 运行时 DLL。
+
+## 6. v2.1.2 真机回归修复口径
+
+> 来源：`openxdb_test_suite.sh` 于 192.168.100.201（`OX_PORT=3307`）对 v2.1.1 实测，`TOTAL PASS=114 FAIL=0 KNOWN(未实现)=42 DEFECT(缺陷)=4`。本节登记本轮修复后的口径变化与仍然存在的边界。
+
+### 6.1 已修复（原口径失效）
+
+- **显式 `LIMIT 0`**：v2.1.1 及以前 `LIMIT 0` 等价于"无 LIMIT"并返回全部行；v2.1.2 起 `LIMIT 0` 是合法分页值，恒返回 0 行——`SelectStmt.HasLimit` 区分"未写 LIMIT"与"显式 `LIMIT 0`"，不再用 `Limit > 0` 判定分页。
+- **全局聚合 + `LIMIT` / `OFFSET`**：v2.1.1 及以前分页作用在聚合输入明细行上（`SELECT COUNT(*) ... OFFSET 1` 的计数被截断）；v2.1.2 起窗口与全局聚合的分页只作用于结果集，GROUP BY 分页位置不变。
+- **表名跨库同名**：v2.1.1 及以前表按 `Name` 全局唯一，不同库建同名表报 `table already exists`、新库内 `SHOW TABLES` 为空；v2.1.2 起表元数据按 `(db, name)` 隔离，建表判重、删表、索引、`ALTER`、DML、`SELECT` 与 `RENAME` 判重均按库寻址，`SHOW TABLES` 只列本库表，存量空 `DB` 元数据仍兼容为 `default`。
+
+### 6.2 仍存在的边界（本轮未处理）
+
+- **派生查询路径的库解析**：`execSelect` 主路径已按 `(db, name)` 寻址，但排序 / 分布式 / 半连接等派生辅助函数仍以解析后的裸表名调用 `findTable`，在"会话库与表所属库不一致且库内无同名表"的组合下可能命中他库同名表；后续应统一改为按库寻址。
+- **跨库外键**：`DROP TABLE` 的外键联动解绑只处理同库子表，跨库同名父表引用不会自动解绑。
+- **唯一索引重复校验（TC-ERR-002）**：源码复核与探针实测已生效（插入 / 更新 / 存量重复建索引三路均报 `duplicate unique key`），旧套件判定为旧版脚本或输出截断误判，待真机复跑旧脚本确认后关闭该条。
+- **`SHOW AUDITLOG LIMIT n`**：该语句未接入 parser，`Limit <= 0` 表示"全部"的口径保留——属 SHOW 类语句的条数上限，非 SELECT 的 `LIMIT` 分页语义，不在本轮范围。
 
 ---
 
