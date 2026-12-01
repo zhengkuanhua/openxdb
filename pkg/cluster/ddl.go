@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	msgDDLPush    byte = 30
-	msgDDLPushOK  byte = 31
+	msgDDLPush   byte = 30
+	msgDDLPushOK byte = 31
 )
 
 // DDL 目录操作类型（Op 字段取值）。
@@ -26,6 +26,12 @@ const (
 	DDLOpCreate = "create" // CREATE TABLE：目标节点无该表则追加，有则覆盖（幂等）
 	DDLOpAlter  = "alter"  // ALTER TABLE：按 TableID 覆盖最新表条目
 	DDLOpDrop   = "drop"   // DROP TABLE：按 TableID 移除表条目
+
+	// v2.1.0 D1（库目录跨节点同步）：database 库目录 DDL 复用同一 DDL_PUSH 帧，
+	// TableID 恒为 0、Name 为库名、Meta 为空。Op 取独立取值而与表级操作区分，
+	// 使表级按 TableID 幂等收敛与库级按库名幂等收敛互不干扰。
+	DDLOpCreateDatabase = "create_database" // CREATE DATABASE：目标节点无该库则追加（幂等）
+	DDLOpDropDatabase   = "drop_database"   // DROP DATABASE：按库名移除目录条目（级联表 DROP 另逐表广播）
 )
 
 // DDLPushReq DDL_PUSH 载荷。

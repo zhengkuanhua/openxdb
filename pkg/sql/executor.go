@@ -7816,6 +7816,9 @@ func (e *Executor) execCreateDatabase(sess *Session, s *CreateDatabaseStmt) (*Re
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
+		// v2.1.0 D1：库目录纳入全局 catalog 复制轨——本地提交成功后广播到在线节点，
+		// 离线节点登记 pending，节点回 UP 时由 HandleNodeUp 重放追赶。
+		e.broadcastDatabaseDDL(cluster.DDLOpCreateDatabase, s.Name)
 	}
 	return &Result{AffectedRows: 0}, nil
 }
@@ -7871,12 +7874,15 @@ func (e *Executor) execDropDatabase(sess *Session, s *DropDatabaseStmt) (*Result
 	// 级联删除：归属该库的全部表（行/索引键/目录）。
 	var removed int
 	var kept []*TableMeta
+	// v2.1.0 D1：记录被级联删除的表，提交后逐表广播 DROP，使远端表目录与库目录同一收敛顺序。
+	var dropped []*TableMeta
 	for _, t := range tabs {
 		if tableDB(t) != s.Name {
 			kept = append(kept, t)
 			continue
 		}
 		removed++
+		dropped = append(dropped, t)
 		// M9 外键联动清理：被删表作为 RefTable 时移除引用。
 		for _, ot := range tabs {
 			if ot.Name == t.Name && tableDB(ot) == tableDB(t) {
@@ -7941,6 +7947,12 @@ func (e *Executor) execDropDatabase(sess *Session, s *DropDatabaseStmt) (*Result
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
+		// v2.1.0 D1：库目录跨节点同步——先逐表广播 DROP（远端表目录与级联删除保持一致），
+		// 再广播库目录 DROP；离线节点登记 pending，由节点回 UP 追赶重放。
+		for _, t := range dropped {
+			e.broadcastDDL(cluster.DDLOpDrop, nil, t.ID, t.Name)
+		}
+		e.broadcastDatabaseDDL(cluster.DDLOpDropDatabase, s.Name)
 	}
 	return &Result{AffectedRows: removed}, nil
 }

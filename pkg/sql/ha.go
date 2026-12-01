@@ -618,6 +618,19 @@ func (e *Executor) HandleNodeUp(nodeID string) (int, error) {
 	if e.mgr == nil || nodeID == "" || nodeID == e.selfID {
 		return 0, nil
 	}
+	// v2.1.0 D1（库目录跨节点同步）：节点回 UP 先做元数据追赶，再走路由同步/回迁。
+	//  1. 重放积压的表目录/库目录 DDL（离线期 broadcastDatabaseDDL 已把请求落盘到
+	//     m:ddl:pending，此处按序重放，节点在线即收敛）；
+	//  2. 以本机库目录为准，把该节点缺失的库逐库补齐（覆盖"节点加入晚于建库"以及
+	//     pending 丢失的极端场景）。
+	// 两步均幂等、尽力而为：失败仍登记 pending，不阻断路由同步与 failover 回迁，
+	// 也不改变返回值语义。
+	if n, err := e.ReplayPendingDDL(); err != nil {
+		log.Printf("sql: node up %s replay pending ddl failed (left %d): %v", nodeID, n, err)
+	}
+	if err := e.SyncDatabaseCatalogToNode(nodeID); err != nil {
+		log.Printf("sql: node up %s database catalog sync failed: %v", nodeID, err)
+	}
 	var lastErr error
 	for attempt := 0; attempt < nodeUpSyncAttempts; attempt++ {
 		if attempt > 0 {

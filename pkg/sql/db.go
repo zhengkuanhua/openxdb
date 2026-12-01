@@ -5,8 +5,10 @@ package sql
 // 仓库为单库模型（默认库 default 恒存在，表目录单一 meta 键 m:tables）。
 // 新增库仅登记在数据库目录键 m:databases（库名列表），不参与表目录；
 // default 库恒存在但不在目录中落盘（SHOW DATABASES 时动态前置）。
-// 数据库目录经 WAL 原子持久化；跨节点目录广播不在 T34 表级 DDL 广播范围内
-// （库目录属全局命名元数据，本节点为权威，单机/多机部署均零回归）。
+// 数据库目录经 WAL 原子持久化；v2.1.0 D1 起库目录已纳入全局 catalog 的跨节点
+// DDL 广播/复制轨（见 ddl_broadcast.go：broadcastDatabaseDDL / applyRemoteDatabaseDDL，
+// 复用 DDL_PUSH 帧并以独立 Op 与表级 DDL 区分），节点离线期变更记 pending 由
+// HandleNodeUp 重放追赶，使任一节点建的库在其他节点均可见可用；单机部署零触发零回归。
 
 import (
 	"encoding/json"

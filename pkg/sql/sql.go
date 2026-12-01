@@ -89,6 +89,13 @@ func (e *Engine) ApplyRemoteDDL(req cluster.DDLPushReq) error { return e.ex.Appl
 // ReplayPendingDDL 重放待同步的 DDL 广播（启动/运维/测试）。
 func (e *Engine) ReplayPendingDDL() (int, error) { return e.ex.ReplayPendingDDL() }
 
+// SyncDatabaseCatalogToNode 把本机库目录中目标节点缺失的库补齐到该节点
+// （v2.1.0 D1：节点离线期/加入晚于建库时的库目录追赶；幂等、尽力而为，
+// 失败登记 pending 由 HandleNodeUp / ReplayPendingDDL 重放）。
+func (e *Engine) SyncDatabaseCatalogToNode(nodeID string) error {
+	return e.ex.SyncDatabaseCatalogToNode(nodeID)
+}
+
 // RemoteBackupPrepare 节点侧 T35 备份候选点回调（db.StartCluster 装配到 cluster.Server）。
 func (e *Engine) RemoteBackupPrepare(req cluster.BackupPrepareReq) (cluster.BackupPrepareResp, error) {
 	return e.ex.RemoteBackupPrepare(req)

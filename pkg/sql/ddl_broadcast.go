@@ -43,6 +43,12 @@ type pendingDDL struct {
 // 幂等：TableID 由 nextTableID 单调分配不复用，按 ID upsert/delete 重复应用安全；
 // 目标节点无该表时直接追加，保证后续 ASSIGN REGION 时目录已就绪。
 func (e *Executor) ApplyRemoteDDL(req cluster.DDLPushReq) error {
+	// v2.1.0 D1：库目录（database catalog）DDL 与表目录 DDL 共用同一 DDL_PUSH 帧，
+	// 在 apply 入口按 Op 分流——库级操作只改 m:databases，不触碰表目录
+	// （DROP DATABASE 的级联删表由协调者逐表广播 DDLOpDrop，保持两条轨的收敛顺序一致）。
+	if req.Op == cluster.DDLOpCreateDatabase || req.Op == cluster.DDLOpDropDatabase {
+		return e.applyRemoteDatabaseDDL(req)
+	}
 	tx, err := e.tm.Begin()
 	if err != nil {
 		return err
@@ -119,6 +125,13 @@ func (e *Executor) broadcastDDL(op string, meta *TableMeta, dropID uint64, dropN
 	default:
 		return
 	}
+	e.pushDDLToNodesLocked(req)
+}
+
+// pushDDLToNodesLocked 把同一条 DDL 广播请求推送到全部在线远端节点。
+// 离线或推送失败的节点记入 pending（落盘 m:ddl:pending），待节点回 UP 或下次广播前重放。
+// 调用方须已持有 e.mu。
+func (e *Executor) pushDDLToNodesLocked(req cluster.DDLPushReq) {
 	for _, n := range e.mgr.ListNodes() {
 		if n.ID == e.selfID {
 			continue
@@ -131,6 +144,133 @@ func (e *Executor) broadcastDDL(op string, meta *TableMeta, dropID uint64, dropN
 			e.recordPendingDDLLocked(pendingDDL{NodeID: n.ID, Req: req})
 		}
 	}
+}
+
+// broadcastDatabaseDDL 协调者侧：库目录（CREATE/DROP DATABASE）本地提交成功后广播
+// （v2.1.0 D1 缺陷修复）。
+//
+// 缺陷背景（H3 三机复验 D1）：表目录 m:tables 经 T34 广播全网共享，库目录 m:databases
+// 却只落本节点，导致"在 201 建的库在 202/203 不存在"，从其他入口访问即报
+// `table not exists`——同一集群出现语义割裂。修复口径：把库目录一并纳入全局 catalog
+// 的 DDL 广播/复制轨，与表级 DDL 同构：
+//   - 单机（mgr==nil / 无远端节点）零触发，单机行为零回归；
+//   - 先收敛历史 pending 再广播新变更，保证节点按序收敛；
+//   - 离线 / 推送失败节点登记 pending，节点回 UP 时由 HandleNodeUp 触发重放追赶。
+//
+// 调用方须在库 DDL autocommit 提交成功后调用（显式事务内不广播，与表级 DDL 约束一致）。
+func (e *Executor) broadcastDatabaseDDL(op, name string) {
+	if op != cluster.DDLOpCreateDatabase && op != cluster.DDLOpDropDatabase {
+		return
+	}
+	if name == "" || name == defaultDB {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.mgr == nil || !e.mgr.HasRemoteNodes() {
+		return
+	}
+	e.replayPendingDDLLocked()
+	e.pushDDLToNodesLocked(cluster.DDLPushReq{DDLID: newDDLID(), Op: op, Name: name})
+}
+
+// applyRemoteDatabaseDDL 节点侧应用远端库目录变更（v2.1.0 D1）。
+//
+// 幂等：create 按库名追加（已存在则空操作）、drop 按库名移除（不存在则空操作），
+// 重复应用安全；只做增量收敛，不会删除本节点其它库。default 恒存在：
+// 远端 create default 视为空操作，远端 drop default 直接拒绝。
+func (e *Executor) applyRemoteDatabaseDDL(req cluster.DDLPushReq) error {
+	if err := normalizeDBName(req.Name); err != nil {
+		return fmt.Errorf("ddl broadcast: bad database name for %s: %w", req.Op, err)
+	}
+	if req.Name == defaultDB {
+		if req.Op == cluster.DDLOpDropDatabase {
+			return fmt.Errorf("ddl broadcast: cannot drop default database")
+		}
+		return nil
+	}
+	tx, err := e.tm.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	dbs, err := loadDatabases(tx.Get)
+	if err != nil {
+		return err
+	}
+	has := findDatabase(dbs, req.Name)
+	if req.Op == cluster.DDLOpCreateDatabase {
+		if has {
+			return nil
+		}
+		dbs = append(dbs, req.Name)
+	} else {
+		if !has {
+			return nil
+		}
+		kept := make([]string, 0, len(dbs))
+		for _, d := range dbs {
+			if d != req.Name {
+				kept = append(kept, d)
+			}
+		}
+		dbs = kept
+	}
+	raw, err := saveDatabases(dbs)
+	if err != nil {
+		return err
+	}
+	if err := tx.Put(dbKey, raw); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SyncDatabaseCatalogToNode 把本机库目录中目标节点缺失的库补齐到该节点（v2.1.0 D1）。
+//
+// 用途：节点离线期或加入时间晚于建库时，增量广播无法覆盖的历史库由本方法单向补齐
+// （逐库 create 推送；不删除目标节点的其它库）。推送失败与离线节点的请求记入 pending，
+// 与库级 DDL 共享同一重放队列。返回首个错误供调用方记录日志——离线期追赶属尽力而为，
+// 不阻断节点上线主流程。
+func (e *Executor) SyncDatabaseCatalogToNode(nodeID string) error {
+	if nodeID == "" || nodeID == e.selfID {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.mgr == nil || !e.mgr.HasRemoteNodes() {
+		return nil
+	}
+	tx, err := e.tm.Begin()
+	if err != nil {
+		return err
+	}
+	dbs, err := loadDatabases(tx.Get)
+	tx.Rollback()
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, name := range dbs {
+		if name == defaultDB {
+			continue
+		}
+		req := cluster.DDLPushReq{DDLID: newDDLID(), Op: cluster.DDLOpCreateDatabase, Name: name}
+		if e.mgr.IsDown(nodeID) {
+			e.recordPendingDDLLocked(pendingDDL{NodeID: nodeID, Req: req})
+			if firstErr == nil {
+				firstErr = fmt.Errorf("ddl broadcast: node %s is down", nodeID)
+			}
+			continue
+		}
+		if err := e.mgr.PushDDL(nodeID, req); err != nil {
+			e.recordPendingDDLLocked(pendingDDL{NodeID: nodeID, Req: req})
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // ReplayPendingDDL 重放所有待同步的 DDL 广播（启动/运维/测试调用）。
