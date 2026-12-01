@@ -6,6 +6,17 @@ OpenXDB 版本变更记录。
 
 ## Unreleased
 
+- **D1-R-1 删库墓碑与权威裁决（2026-12-01，v2.1.2；修复 v2.1.1 真机复现的「落后节点把已删库推回、三端复活」）**：v2.1.1 的对齐只有"只补 create、不删"单向语义，删除事件在短重启窗口丢失后，落后节点会把过期本地库目录当作权威推回，`DROP DATABASE` 被无限期回滚且过程中没有任何报错。本项新增**删除墓碑（tombstone）**，把"某库已被删除"变成持久事实并作为 create 的裁决依据。
+  - **新增 `pkg/sql/db_tombstone.go`**：键 `m:db_tombstones`（库名 → `{Name, DroppedAt, Node}`）记录删除事实，键 `m:db_created_at`（库名 → 建库时刻 unixnano）记录建库时刻，用于"删除后重建"判新旧；`DefaultDBTombstoneTTL = 24h`。裁决函数 `tombstoneBlocks`：墓碑存在且 create 载荷的建库时刻 **≤** 墓碑 `DroppedAt` 时阻止，建库时刻缺失（旧载荷 / 升级前建库）视为未知、一律阻止。`writeDBTombstone` / `clearDBTombstone` / `touchDBCreatedAt` 均接受事务句柄，可与库目录写入同事务提交。观测口：`DBTombstones()` / `DBTombstoneCount()` / `PruneDBTombstones(ttl, now)`。
+  - **写入点**：`execDropDatabase` 在删除库目录的**同一事务**内写墓碑（避免"删了库没写墓碑"的半状态）；`execCreateDatabase` 在同一事务内写建库时刻并清除同库旧墓碑（删除后重建是对旧墓碑的合法覆盖）；远端 apply 收到 `drop_database` 时，即使本地已无该库也落墓碑，使本节点此后不再把该库推回。
+  - **裁决点**：`applyRemoteDatabaseDDL` 的 create 分支先查墓碑，命中即回滚事务、拒绝 apply（不复活），并经新增的 `Executor.rejectDatabaseRevival` 回推 `drop_database` 给发起节点，让落后节点删掉自己的过期条目实现自我收敛；`syncDatabaseCatalogToNode` 推送前逐库过滤，命中墓碑的库改推 `drop_database` 而非 create。
+  - **协议扩展（向后兼容）**：`cluster.DDLPushReq` 新增 `Source`（发起方节点 ID）与 `DBCreatedAt`（发起方建库时刻），两者仅库级 Op 使用。旧载荷缺字段时 `DBCreatedAt` 为 0（保守拒绝）、`Source` 为空（只拒绝不回推）。
+  - **回收**：`AlignCatalogOnce` 每轮在 `ReplayPendingDDL` 之后顺带 `PruneDBTombstones(DefaultDBTombstoneTTL, now)`，按 TTL 清理过期墓碑，清理失败不阻断对齐；墓碑不进入 `SHOW DATABASES` 口径。
+  - **稳定态成本**：无墓碑时建库/删库仅多一次同事务内本地读写，不产生额外 RPC；pending 为空且库目录未变更的 tick 只多读两张小表，不发 RPC。
+  - **回归用例**（`pkg/sql/d1_r_tombstone_v212_test.go`（新增），6 例）：删库写墓碑且用户不可见、过期 create 被墓碑拒绝且删除后重建放行、远端 drop 落墓碑、**进程内等价真机 D1-R-1 场景（落后节点把残留库推回被拒、回推 drop 使其自我收敛、健康两节点均不复活）**、TTL 窗口内保留 / 超期回收后不再拦截、单机稳定态零额外 pending 且建库时刻有记录。
+  - **启动即对齐（真机复验后补充）**：`catalogAligner.loop` 在进入 ticker 之前先执行一轮 `tick()`。真机复验首轮发现：短重启节点从进程起来到首个 tick 之间（最长一个间隔，默认 60s）既不主动推送本地残留库被拒、也收不到回推的 drop，这段窗口里已删库对连到该节点的客户端仍然可见（实测 201 重启后 15s/30s/45s 三个采样点仍可见，60s 后消失）。首帧对齐把该窗口压到"服务可连接前即完成一轮"。
+  - **裁决留痕**：`rejectDatabaseRevival` 在拒绝时按 `db / source / dropped_at / created_at` 记一条日志（`sql: d1-r-1 tombstone rejects stale create ...`），回推失败另记一条；此前该路径静默，真机只能靠"最终是否收敛"间接推断裁决是否生效。
+  - **真机复验（192.168.100.201/202/203，v2.1.2 新二进制 md5 `411e9ca25d13585c9450ae3e6f89c314`）**：三轮"离线节点残留库目录推回"场景（离线节点分别为 203 / 202 / 201，各自由自身建库）全部不复活，三端 120~180s 采样一致；重建同名库成功；日志取到裁决证据（如 `tombstone rejects stale create db=r1_v4 source=node-a`、`db=r1_v6 source=node-b`），含 pending 重放路径上的 stale create 同样被拦。201 离线轮（改动前 15~45s 可见旧库）在改动后从服务可连接的第 2 秒起即为"三端均无该库"，重启窗口消失。
 - **真机回归缺陷修复（2026-12-01，v2.1.2 首批；来源 `openxdb_test_suite.sh` 于 192.168.100.201 实测 `PASS=114 FAIL=0 KNOWN=42 DEFECT=4`）**：四条 DEFECT 中三条经源码定位与探针复现确认为真实缺陷并修复，第四条判定为旧脚本或输出截断导致的误判。
   - **TC-REG-001 显式 `LIMIT 0`**：原实现以 `SelectStmt.Limit == 0` 表示"无 LIMIT"，显式 `LIMIT 0` 会返回全量行。新增 `SelectStmt.HasLimit` 区分"未写 LIMIT"与"显式 LIMIT 0"，`parser` 解析到 LIMIT 子句即置位；分页入口统一为 `applyOffsetLimit(rows, offset, hasLimit, limit)`，`orderlimit.go` 的分布式窗口判定改用 `hasPaging()` / `HasLimit`，`distributed_subquery.go`、`matview_incremental.go`、`updatable_view.go` 同步改口径。
   - **连带修复全局聚合分页语义**：`finishSelect` 原先在聚合前对明细行应用 OFFSET/LIMIT，`SELECT COUNT(*) ... OFFSET n` 会对被截断后的明细计数。改为 `deferAggPaging = hasAgg && len(GroupBy) == 0`，窗口与全局聚合在结果集生成后再分页，GROUP BY 分页位置保持不变。
