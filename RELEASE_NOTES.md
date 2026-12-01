@@ -1,4 +1,69 @@
+# OpenXDB v2.1.0 Release Notes
+
+发布日期：2026-12-01（tag `v2.1.0`）
+
+## 版本口径
+
+承接 v2.0.9。本版为 `v2.0.9..v2.1.0` 提交区间的汇总发布：**MySQL 客户端工具链兼容收口**（D1 / D2 / D3 / D5 + 反引号标识符）+ **会话与部署侧能力补齐**（H5 / H6 / H7），并把 `pkg/version/version.go` 版本常量同步为 `v2.1.0`。不改变既有语句语法口径，D 系列均为缺陷修复而非行为重定义。
+
+## 版本亮点
+
+- **D1（P0）库目录纳入全局 catalog 跨节点同步**：建库/删库原先只落本机元数据，导致同一集群各节点 `SHOW DATABASES` 不一致、跨机建表报"库不存在"。本版把 `m:databases` 纳入全局 catalog 复制与广播链路（复用 `DDL_PUSH` 帧，新增 `DDLOpCreateDatabase` / `DDLOpDropDatabase`），`HandleNodeUp` 先 `ReplayPendingDDL()` 再 `SyncDatabaseCatalogToNode`，离线期新增库可追赶补齐。
+- **D2（P0）`SHOW TABLES` 按会话当前库过滤**：`COM_INIT_DB` 由"接受并忽略"改为转交 SQL 层 `USE \`db\``，复用库存在性校验与错误码；修复会话 `CurrentDB` 恒为 `default`、`SHOW TABLES` 跨库全量列出。
+- **D3（P0）`SHOW VARIABLES [LIKE]`**：JDBC / DBeaver / Navicat 连接初始化普遍探测该命令。新增 `ShowVariablesStmt` 与 `serverVariables()`，支持 `SESSION` / `GLOBAL` 作用域与 `%` / `_` 通配；`HasLike` 区分未写 `LIKE` 与 `LIKE ''`。
+- **D5（P1）`SHOW TABLES FROM/IN <db>`**：原先报 `unexpected token "FROM" at 12`。解析器接受可选 `FROM` / `IN <db>`，库名走标识符通道（支持反引号）；执行器以显式库优先于会话 `CurrentDB`，显式库不存在时按 `execUse` 同口径报 `database not exists: <db>`，不静默返回空结果集。
+- **H5（新增能力）会话信息标量函数**：补齐 `DATABASE()` / `SCHEMA()` / `USER()` / `CURRENT_USER()` / `SESSION_USER()` / `SYSTEM_USER()`，新增 `pkg/sql/session_func.go` 统一入口并回退 `evalScalarFunc`；含这些函数的 `SELECT` 不进 M9 查询缓存（缓存键仅规范化 SQL 文本，跨会话复用会串号）。顺带修复「聚合列 + 标量函数列」混写（`SELECT COUNT(*), VERSION() FROM t`）空指针崩溃。
+- **H6（部署侧）**：收录 systemd 单元模板，修复停机与自动拉起缺陷。
+- **H7（协议侧）**：修复 MySQL 协议 CLI 零输出——能力位交集归约、收尾包按协商形态发送。
+- **反引号标识符**：SQL 层支持 MySQL 反引号引用标识符。
+
+## 变更明细
+
+| 项目 | 内容 |
+| --- | --- |
+| 修复（D1） | `pkg/cluster/ddl.go`、`pkg/sql/db.go`、`pkg/sql/ddl_broadcast.go`、`pkg/sql/executor.go`、`pkg/sql/ha.go`、`pkg/sql/sql.go` |
+| 修复（D2/D3） | `pkg/mysqlproto/command.go`、`pkg/sql/ast.go`、`pkg/sql/parser.go`、`pkg/sql/executor.go` |
+| 修复（D5） | `pkg/sql/ast.go`（`ShowTablesStmt.Database`）、`pkg/sql/parser.go`（`parseShow` 接受 FROM/IN）、`pkg/sql/executor.go`（`execShowTables`） |
+| 新增（H5） | `pkg/sql/session_func.go`；`pkg/sql/executor.go`、`pkg/sql/parser.go`、`pkg/sql/session.go` |
+| 新增（H6） | systemd 单元模板与停机/自动拉起修复 |
+| 新增用例 | `pkg/sql/d1_database_catalog_test.go`、`pkg/sql/d5_show_tables_from_test.go`、`pkg/sql/h5_session_func_test.go`、NEW-6 部分读验收基准回归 |
+| 版本 | `pkg/version/version.go` → `v2.1.0`（`SELECT version()` 返回 `8.0.36-OpenXDB v2.1.0`） |
+
+## 验证（三机真机，192.168.100.201/202/203）
+
+| 项目 | 结果 |
+| --- | --- |
+| 滚动升级（202 → 203 → 201） | 三机 `/usr/local/bin/openxdb` md5 一致 `c6184845a5d6a2e37ccf54fa60007b10`，systemd 均 active，3307 / 7788 / 7791 监听 |
+| 版本串 | 三机 `SELECT version()` 均为 `8.0.36-OpenXDB v2.1.0` |
+| `SHOW TABLES FROM/IN d5_probe` | 三机均可跨库列举；未知库三机一致报 `database not exists` |
+| `SHOW TABLES` 会话语义 | `USE d5_probe` 后仅见本库表，无跨库泄漏 |
+| `SHOW VARIABLES` | 三机一致（含 `LIKE` 过滤），`max_connections=151` |
+| D1 建库/删库广播 | 201 建库后三机 4 秒内可见；201 删库后探针库残留数 0 |
+| 跨机读写 | 202 写入后三机均可读；H7 B→A / C→A / A→C 跨库 `COUNT(*)` 一致 |
+| 离线追赶 | 203 停机期间新建库表，恢复后 5 秒内补齐并 `COUNT(*)` 一致 |
+
+## 全量回归
+
+| 项目 | 结果 |
+| --- | --- |
+| `go build ./...` | exit 0 |
+| `go vet ./pkg/...` | exit 0 |
+| `go test ./pkg/sql -run TestD5 -count=1` | 5/5 PASS |
+| 全仓 `go test ./... -count=1` × 3 轮（R1 / R2 / R4） | 每轮 22 包通过、0 失败 |
+
+> 第 R3 轮曾出现 `TestD44RestartPrunesSupersededRegions` 单例 flaky（重启后 stale region 修剪在 CPU 饱和下超期）；单跑 3 次与整包复跑均绿，判定为测试时序偶发而非功能回归，已把该用例等待窗口由 20s 放宽至 60s（仅加等待余量，断言口径不变）。
+
+## 已知事项
+
+- `v2.1.0` 未纳入 H1 / H2 / H3 的代码改动：H1、H2 已于三机复验通过并入库报告，H3 quorum 默认值仍待定稿，均留后续版本。
+- 存量 flaky 用例（`TestDoctorCorruptWAL`、`TestDoctorCorruptEngine`、`TestBackupScheduleRetainRotation`、`TestM13ServerSlowQueryView`）未在本版加固，单跑均 PASS、整仓批量下偶发失败集合漂移，属资源/时序竞争。
+- 节点短重启（未触发心跳 DOWN）不补齐历史库目录；离线期新增 DDL 走 pending 追赶可收敛，周期性 catalog 全局对齐尚未实现。
+- 库名 / 表名大小写与 MySQL `lower_case_table_names` 语义未对齐。
+
+---
+
 # OpenXDB v2.0.9 Release Notes
+
 
 发布日期：2026-11-27（tag `v2.0.9` 于 2026-11-29 创建并推送 `gitee` / `origin` 双远端）
 
