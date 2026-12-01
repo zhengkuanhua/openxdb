@@ -45,7 +45,11 @@ func regionIDSet(t *testing.T, d *db.DB) map[storage.ID]sharding.RegionInfo {
 // 且不再包含 staleRID（陈旧历史 region）。
 func waitRouteViewConverged(t *testing.T, dA, dB *db.DB, staleRID storage.ID) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	// 2026-12-01：整仓 go test 全并发（CPU 饱和）时曾出现重启后 stale region 尚未
+	// 修剪即到期判失败的偶发（单跑/整包均绿）。修剪依赖心跳 UP 触发与 leader 视图
+	// 下发，饱和负载下时序被拉长，故 deadline 由 20s 放宽到 60s，仅加等待余量，
+	// 不改断言口径与产品行为。
+	deadline := time.Now().Add(60 * time.Second)
 	var gotA, gotB map[storage.ID]sharding.RegionInfo
 	for time.Now().Before(deadline) {
 		gotA = regionIDSet(t, dA)
