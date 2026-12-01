@@ -14,6 +14,7 @@ package sql
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"sync/atomic"
 	"time"
 
@@ -171,7 +172,32 @@ func (e *Executor) broadcastDatabaseDDL(op, name string) {
 		return
 	}
 	e.replayPendingDDLLocked()
-	e.pushDDLToNodesLocked(cluster.DDLPushReq{DDLID: newDDLID(), Op: op, Name: name})
+	req := cluster.DDLPushReq{DDLID: newDDLID(), Op: op, Name: name, Source: e.selfID}
+	if op == cluster.DDLOpCreateDatabase {
+		// v2.1.2 D1-R-1：create 携带建库时刻，供接收端与本地墓碑对照判新旧；
+		// drop 不需要（接收端按到达时刻落墓碑）。
+		req.DBCreatedAt = e.dbCreatedAtOf(name)
+	}
+	e.pushDDLToNodesLocked(req)
+}
+
+// dbCreatedAtOf 读取某库的建库时刻（0 = 未知 / 升级前创建的老库）。
+//
+// 调用方若已持有 e.mu 可直接调用（本方法只开只读事务，不再取 e.mu）。
+func (e *Executor) dbCreatedAtOf(name string) int64 {
+	if name == "" || name == defaultDB {
+		return 0
+	}
+	tx, err := e.tm.Begin()
+	if err != nil {
+		return 0
+	}
+	defer tx.Rollback()
+	created, err := loadDBCreatedAt(tx.Get)
+	if err != nil {
+		return 0
+	}
+	return created[name]
 }
 
 // applyRemoteDatabaseDDL 节点侧应用远端库目录变更（v2.1.0 D1）。
@@ -200,13 +226,46 @@ func (e *Executor) applyRemoteDatabaseDDL(req cluster.DDLPushReq) error {
 	}
 	has := findDatabase(dbs, req.Name)
 	if req.Op == cluster.DDLOpCreateDatabase {
+		// v2.1.2 D1-R-1：墓碑优先于 create。落后节点（离线期错过 DROP DATABASE）
+		// 把本地残留的过期库目录条目当权威推回来时，这里的墓碑裁决是最后一道闸：
+		// 建库时刻不晚于本地删除时刻 -> 拒绝 apply（不复活），并回推 drop 让源节点收敛。
+		tombs, terr := loadTombstones(tx.Get)
+		if terr != nil {
+			return terr
+		}
+		if tomb, blocked := tombstoneBlocks(tombs, req.Name, req.DBCreatedAt); blocked {
+			_ = tx.Rollback()
+			e.rejectDatabaseRevival(req.Name, req.Source, tomb.DroppedAt, req.DBCreatedAt)
+			return nil
+		}
 		if has {
 			return nil
 		}
 		dbs = append(dbs, req.Name)
+		// 删除后重建的同名库：清掉本地旧墓碑，避免它继续判死后续 create。
+		if err := clearDBTombstone(tx, req.Name); err != nil {
+			return err
+		}
+		if req.DBCreatedAt > 0 {
+			if err := touchDBCreatedAt(tx, req.Name, req.DBCreatedAt); err != nil {
+				return err
+			}
+		}
 	} else {
+		// v2.1.2 D1-R-1：远端 drop 同样落墓碑（即使本地已无该库），
+		// 使本节点此后也不会把该库再推回来。
+		if err := writeDBTombstone(tx, req.Name, time.Now().UnixNano(), req.Source); err != nil {
+			return err
+		}
 		if !has {
-			return nil
+			raw, err := saveDatabases(dbs)
+			if err != nil {
+				return err
+			}
+			if err := tx.Put(dbKey, raw); err != nil {
+				return err
+			}
+			return tx.Commit()
 		}
 		kept := make([]string, 0, len(dbs))
 		for _, d := range dbs {
@@ -224,6 +283,36 @@ func (e *Executor) applyRemoteDatabaseDDL(req cluster.DDLPushReq) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// rejectDatabaseRevival 拒绝一次"已删库被推回"，并回推 drop_database 给发起节点（v2.1.2 D1-R-1）。
+//
+// 用同步短连接回推而不是异步 goroutine：一条被拒 create 最多引发一条 drop，
+// 而 drop 的 apply 不再产生回推，因此不会成环；同步实现让"被拒节点删掉自己的
+// 过期目录条目"在本次 DDL_PUSH 返回前完成，回归用例无需额外等待窗口。
+// 源节点未知（老版本载荷无 Source）或源就是自己时只拒绝不回推。
+func (e *Executor) rejectDatabaseRevival(name, source string, droppedAt, createdAt int64) {
+	// 真机取证需要：被墓碑拒绝的每一次 stale create 都留痕（库名、来源节点、
+	// 删除时刻与建库时刻），否则只能靠"最终是否收敛"间接判断裁决是否生效。
+	log.Printf("sql: d1-r-1 tombstone rejects stale create db=%s source=%s dropped_at=%d created_at=%d",
+		name, source, droppedAt, createdAt)
+	if name == "" || name == defaultDB || source == "" || source == e.selfID {
+		return
+	}
+	e.mu.Lock()
+	mgr := e.mgr
+	e.mu.Unlock()
+	if mgr == nil || mgr.IsDown(source) {
+		return
+	}
+	if err := mgr.PushDDL(source, cluster.DDLPushReq{
+		DDLID:  newDDLID(),
+		Op:     cluster.DDLOpDropDatabase,
+		Name:   name,
+		Source: e.selfID,
+	}); err != nil {
+		log.Printf("sql: d1-r-1 push drop-back failed db=%s source=%s: %v", name, source, err)
+	}
 }
 
 // SyncDatabaseCatalogToNode 把本机库目录中目标节点缺失的库补齐到该节点（v2.1.0 D1）。
@@ -253,17 +342,52 @@ func (e *Executor) syncDatabaseCatalogToNode(nodeID string) (int, error) {
 		return 0, err
 	}
 	dbs, err := loadDatabases(tx.Get)
-	tx.Rollback()
 	if err != nil {
+		tx.Rollback()
 		return 0, err
 	}
+	// v2.1.2 D1-R-1：补齐路径必须同时看墓碑与建库时刻，否则"落后节点把过期
+	// 目录条目当权威推回"的路径仍然存在（真机 D1-R-1 复现的正是这一条）。
+	tombs, err := loadTombstones(tx.Get)
+	if err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	created, err := loadDBCreatedAt(tx.Get)
+	if err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	tx.Rollback()
 	pushed := 0
 	var firstErr error
 	for _, name := range dbs {
 		if name == defaultDB {
 			continue
 		}
-		req := cluster.DDLPushReq{DDLID: newDDLID(), Op: cluster.DDLOpCreateDatabase, Name: name}
+		if _, blocked := tombstoneBlocks(tombs, name, created[name]); blocked {
+			// 本机墓碑判死：该库在本机已删除，绝不推 create；反向给对端补一条 drop，
+			// 让对端也收敛到"无此库"（对端若本来就没有，apply 侧是幂等空操作）。
+			req := cluster.DDLPushReq{DDLID: newDDLID(), Op: cluster.DDLOpDropDatabase, Name: name, Source: e.selfID}
+			if e.mgr.IsDown(nodeID) {
+				e.recordPendingDDLLocked(pendingDDL{NodeID: nodeID, Req: req})
+				continue
+			}
+			if err := e.mgr.PushDDL(nodeID, req); err != nil {
+				e.recordPendingDDLLocked(pendingDDL{NodeID: nodeID, Req: req})
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+			continue
+		}
+		req := cluster.DDLPushReq{
+			DDLID:       newDDLID(),
+			Op:          cluster.DDLOpCreateDatabase,
+			Name:        name,
+			Source:      e.selfID,
+			DBCreatedAt: created[name],
+		}
 		if e.mgr.IsDown(nodeID) {
 			e.recordPendingDDLLocked(pendingDDL{NodeID: nodeID, Req: req})
 			if firstErr == nil {

@@ -38,12 +38,20 @@ const (
 // DDLID 为协调者生成的广播标识（审计/测试用，幂等不依赖它）。
 // Meta 为 TableMeta 的 JSON 序列化字节（Op=create/alter 时携带，JSON 帧自动 base64）；
 // Op=drop 时 Meta 为空，以 TableID+Name 定位删除目标。
+//
+// v2.1.2 D1-R-1（删除墓碑）新增两个可选字段，仅库级 Op 使用：
+//   - Source：发起方节点 ID。接收端在"create_database 被本地墓碑拒绝"时需要回推
+//     一条 drop_database 给发起方使其收敛；老版本载荷缺该字段时不做回推。
+//   - DBCreatedAt：被推库在发起方记录到的建库时刻（unixnano，0 = 未知）。
+//     接收端用它对照本地墓碑的删除时刻判新旧：建库时刻不晚于删除时刻即拒绝复活。
 type DDLPushReq struct {
-	DDLID   string `json:"ddl_id"`
-	Op      string `json:"op"`
-	TableID uint64 `json:"table_id"`
-	Name    string `json:"name"`
-	Meta    []byte `json:"meta,omitempty"`
+	DDLID       string `json:"ddl_id"`
+	Op          string `json:"op"`
+	TableID     uint64 `json:"table_id"`
+	Name        string `json:"name"`
+	Meta        []byte `json:"meta,omitempty"`
+	Source      string `json:"source,omitempty"`
+	DBCreatedAt int64  `json:"db_created_at,omitempty"`
 }
 
 // DDLPushResp DDL_PUSH_OK 载荷。

@@ -141,6 +141,12 @@ func (e *Executor) CatalogAlignLast() (nodes int, pushes int, err error) {
 }
 
 func (a *catalogAligner) loop() {
+	// v2.1.2 D1-R-1 补充：启动（或运行期首次拉起 aligner）先立即对齐一轮，
+	// 不等首个 ticker 周期。真机复验发现：短重启节点从进程起来到首个 tick 之间
+	// （最长一个间隔，默认 60s）既不会主动把"本地残留的已删库"推出去被拒绝，
+	// 也不会收到回推的 drop，这段窗口里已删库对连到该节点的客户端仍然可见。
+	// 首帧对齐把这段窗口压到"进程就绪后立刻一轮"，与 D1-R-2 入向拉取互补。
+	a.tick()
 	tk := time.NewTicker(a.interval)
 	defer tk.Stop()
 	defer close(a.doneCh)
@@ -181,6 +187,9 @@ func (e *Executor) AlignCatalogOnce() (int, int, error) {
 	if _, err := e.ReplayPendingDDL(); err != nil {
 		return 0, 0, fmt.Errorf("catalog align: replay pending ddl: %w", err)
 	}
+	// v2.1.2 D1-R-1：顺带回收过期墓碑（默认 24h）。失败不阻断对齐——墓碑多留一轮
+	// 只让裁决更保守，不影响正确性。
+	_, _ = e.PruneDBTombstones(DefaultDBTombstoneTTL, time.Now())
 	nodesTouched, pushes := 0, 0
 	var firstErr error
 	for _, n := range mgr.ListNodes() {

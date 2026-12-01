@@ -7876,6 +7876,14 @@ func (e *Executor) execCreateDatabase(sess *Session, s *CreateDatabaseStmt) (*Re
 	if err := tx.Put(dbKey, raw); err != nil {
 		return nil, err
 	}
+	// v2.1.2 D1-R-1：登记建库时刻（供接收端与墓碑对照判新旧），并清除同名库的
+	// 本地旧墓碑——删除之后重建，本身就是对旧删除的合法覆盖。
+	if err := touchDBCreatedAt(tx, s.Name, time.Now().UnixNano()); err != nil {
+		return nil, err
+	}
+	if err := clearDBTombstone(tx, s.Name); err != nil {
+		return nil, err
+	}
 	if auto {
 		if err := tx.Commit(); err != nil {
 			return nil, err
@@ -8005,6 +8013,11 @@ func (e *Executor) execDropDatabase(sess *Session, s *DropDatabaseStmt) (*Result
 		return nil, err
 	}
 	if err := tx.Put(metaKey, raw); err != nil {
+		return nil, err
+	}
+	// v2.1.2 D1-R-1：与库目录删除同一事务写删除墓碑——既杜绝"删了库没写墓碑"，
+	// 也杜绝"写了墓碑没删库"；此后任何节点把该库 create 推回来，都以墓碑为准拒绝。
+	if err := writeDBTombstone(tx, s.Name, time.Now().UnixNano(), e.selfID); err != nil {
 		return nil, err
 	}
 	if auto {
