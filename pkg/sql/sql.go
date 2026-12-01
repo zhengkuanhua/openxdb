@@ -96,6 +96,20 @@ func (e *Engine) SyncDatabaseCatalogToNode(nodeID string) error {
 	return e.ex.SyncDatabaseCatalogToNode(nodeID)
 }
 
+// StartCatalogAlign 启动周期性 catalog 全局对齐（v2.1.1 D1-R）：每个 tick 重放积压
+// DDL 并向各在线远端节点单向补齐库目录，覆盖"节点短重启未触发 DOWN→UP 事件、
+// HandleNodeUp 追赶不被触发"的缺口。interval<=0 表示关闭；重复调用幂等。
+// 由 db.Open 在心跳启动后调用。
+func (e *Engine) StartCatalogAlign(interval time.Duration) time.Duration {
+	return e.ex.StartCatalogAlign(interval)
+}
+
+// StopCatalogAlign 停止周期对齐并等待后台循环退出（db.Close 调用）。
+func (e *Engine) StopCatalogAlign() { e.ex.StopCatalogAlign() }
+
+// AlignCatalogOnce 立即执行一轮全局对齐（返回触及节点数、推送库条目数、首个错误）。
+func (e *Engine) AlignCatalogOnce() (int, int, error) { return e.ex.AlignCatalogOnce() }
+
 // RemoteBackupPrepare 节点侧 T35 备份候选点回调（db.StartCluster 装配到 cluster.Server）。
 func (e *Engine) RemoteBackupPrepare(req cluster.BackupPrepareReq) (cluster.BackupPrepareResp, error) {
 	return e.ex.RemoteBackupPrepare(req)

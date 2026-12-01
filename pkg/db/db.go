@@ -501,6 +501,15 @@ func (d *DB) StartCluster(addr string) (string, error) {
 		d.startReplicaMaintainer()
 	}
 	d.Cluster.StartHeartbeat(2*time.Second, 6*time.Second)
+	// v2.1.1 D1-R 周期性 catalog 全局对齐：与下面 D4.4 的"快速重启未超时标 DOWN"
+	// 同源——节点短重启（停机时长小于心跳超时）不产生 DOWN→UP 事件，其余节点也就
+	// 不会为它触发 HandleNodeUp 追赶，该节点上历史库目录会长期缺失。此循环由每个
+	// 节点各自周期执行、不依赖任何状态变化事件：一个 tick 内健康节点就会把缺失的
+	// 库推回短重启节点。间隔由 OPENXDB_CATALOG_ALIGN_INTERVAL（秒）覆盖，置 0
+	// 关闭；单机（无远端节点）零触发、零 pending。
+	if iv := sql.CatalogAlignIntervalFromEnv(); iv > 0 {
+		d.SQL.StartCatalogAlign(iv)
+	}
 	// P3 读聚合 READY 前置：本节点重启后路由可能落后于全网（down 期间其他节点
 	// 可能完成 failover/迁移），先声明数据面未就绪并广播，读路径 READY 前置拒绝
 	// 其他节点转发；待其他节点 HandleNodeUp 全量对齐推送成功后置回就绪。
@@ -886,6 +895,11 @@ func (d *DB) Close() error {
 	d.stopPartitionWatch()
 	// B1：停止副本维护循环（避免关闭后仍推送副本），幂等。
 	d.stopReplicaMaintainer()
+	// v2.1.1 D1-R：停止周期 catalog 对齐循环并等待其退出，避免关闭后仍向对端
+	// 发起 DDL 推送（幂等；未启动时为空操作）。
+	if d.SQL != nil {
+		d.SQL.StopCatalogAlign()
+	}
 	if d.Cluster != nil {
 		d.Cluster.Stop() // 停止心跳并关闭复用连接
 	}

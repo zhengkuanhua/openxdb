@@ -150,6 +150,10 @@ type Executor struct {
 	// db.Open 装配后注入；selfID 供"本节点"归属判断。
 	mgr    *cluster.Manager
 	selfID string
+	// v2.1.1 D1-R 周期库目录对齐循环（nil = 未启动/已停止，零回归）。
+	// 由 db.Open 在心跳启动后注入，覆盖"节点短重启未触发 DOWN→UP"的
+	// HandleNodeUp 追赶缺口，详见 catalog_align.go。
+	aligner *catalogAligner
 	// M8 分布式快照隔离：ts 为全局时间戳源（nil = 未装配，旧路径零回归）。
 	// 快照版本与会话状态见 Session（显式事务 curBeginTS / autocommit
 	// 语句 stmtBeginTS）。

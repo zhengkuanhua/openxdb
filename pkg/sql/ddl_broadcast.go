@@ -233,23 +233,31 @@ func (e *Executor) applyRemoteDatabaseDDL(req cluster.DDLPushReq) error {
 // 与库级 DDL 共享同一重放队列。返回首个错误供调用方记录日志——离线期追赶属尽力而为，
 // 不阻断节点上线主流程。
 func (e *Executor) SyncDatabaseCatalogToNode(nodeID string) error {
+	_, err := e.syncDatabaseCatalogToNode(nodeID)
+	return err
+}
+
+// syncDatabaseCatalogToNode 是 SyncDatabaseCatalogToNode 的主体实现，
+// 额外返回本次成功推送到目标节点的库条目数（v2.1.1 D1-R 周期对齐的观测量）。
+func (e *Executor) syncDatabaseCatalogToNode(nodeID string) (int, error) {
 	if nodeID == "" || nodeID == e.selfID {
-		return nil
+		return 0, nil
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.mgr == nil || !e.mgr.HasRemoteNodes() {
-		return nil
+		return 0, nil
 	}
 	tx, err := e.tm.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	dbs, err := loadDatabases(tx.Get)
 	tx.Rollback()
 	if err != nil {
-		return err
+		return 0, err
 	}
+	pushed := 0
 	var firstErr error
 	for _, name := range dbs {
 		if name == defaultDB {
@@ -268,9 +276,11 @@ func (e *Executor) SyncDatabaseCatalogToNode(nodeID string) error {
 			if firstErr == nil {
 				firstErr = err
 			}
+			continue
 		}
+		pushed++
 	}
-	return firstErr
+	return pushed, firstErr
 }
 
 // ReplayPendingDDL 重放所有待同步的 DDL 广播（启动/运维/测试调用）。
