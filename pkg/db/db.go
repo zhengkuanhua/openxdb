@@ -342,7 +342,12 @@ func Open(dir string) (*DB, error) {
 	// 主/单机零回归——masterEpoch=0 时 AllowWrite 放行、无广播不触发降级；
 	// 仅已授权主被更高 epoch 取代时才 fencing）。quorum 升主仲裁保留默认
 	// 关闭（需集群注册表，无集群环境直接拒绝升主，见 HA_BRAIN_SPLIT_DESIGN.md）。
-	db.epochEnabled = true
+	db.epochEnabled = DefaultEpochEnabled
+	// H3 定稿（v2.1.0 发版遗留项）：quorum 默认值一并显式化，不再依赖结构体零值——
+	// 默认值属对外部署契约，必须可检索、可测试（见 epoch.go 常量注释与
+	// quorum_default_test.go）。打开后未注册 peer（N<2）的升主会被直接拒绝，
+	// 故生产启用需 >=3 独立节点并显式 SET PERSIST ha_quorum_enabled='on'。
+	db.quorumEnabled = DefaultQuorumEnabled
 	// P0 HA：加载 epoch.meta（已知最大 clusterEpoch 单调下限，防回退）。
 	db.epochFilePath = filepath.Join(dir, EpochMetaFile)
 	db.loadEpochMeta()

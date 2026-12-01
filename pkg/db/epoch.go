@@ -15,8 +15,9 @@ package db
 //   - fencing：本节点 epoch > masterEpoch 说明已被更高 epoch 的授权取代
 //     （陈旧主），AllowWrite 拒绝写路径（SQL 层经 WriteFence 装配调用）。
 //
-// 开关：ha_epoch_enabled / ha_quorum_enabled 默认关闭；关闭时所有方法
-// 保持旧行为（零回归）。
+// 开关：ha_epoch_enabled 默认开启（v1.10.0 起；masterEpoch=0 或单机时放行，
+// 零回归）、ha_quorum_enabled 默认关闭（H3 定稿，见下方常量与
+// KNOWN_LIMITATIONS §3.4）；关闭时所有方法保持旧行为（零回归）。
 
 import (
 	"errors"
@@ -25,6 +26,28 @@ import (
 	"os"
 	"strconv"
 	"strings"
+)
+
+// HA 开关默认值（H3 定稿，v2.1.0 发版遗留项）：把此前的"零值即默认"显式化为受测常量，
+// 避免后续改动无意漂移部署侧契约。
+//
+//   - DefaultEpochEnabled = true：epoch fencing 对未授权主/单机恒放行，零回归，
+//     是防双主的安全兜底，默认开启。
+//   - DefaultQuorumEnabled = false：H3 已在三个独立 IP 真机拓扑复跑 T3 /
+//     NEW-1 / NEW-2 并全部 PASS（docs/REPORT_20261130_v2.1.0_H7H3H6_真机复验.md），
+//     但默认值仍保留关闭，理由有三：
+//     1) quorumGuard 要求集群注册表 N>=2，单节点直接拒绝升主——"1→N 滚动起
+//     集群"与两节点主从拓扑会被误伤（见 quorumGuard 注释）；
+//     2) 两节点下多数派为 2/2，任一节点抖动即整体拒写，可用性与收益倒挂；
+//     3) 集群轨尚无一致性协议（无 raft 式日志复制与选举），写入为归属节点本地
+//     提交 + 异步副本补齐，RPO>0 与"单副本可写窗口"与开关无关。
+//
+// 生产启用条件：>=3 个独立节点、网络稳定、已按报告 §7 摘流规范运维，
+// 部署侧显式 SET PERSIST ha_quorum_enabled='on'（并建议同时 ha_replica_enabled='on'
+// 以满足 quorum 下的冗余要求，见 pkg/sql/ha_b1.go b1Enabled）。
+const (
+	DefaultEpochEnabled  = true
+	DefaultQuorumEnabled = false
 )
 
 // P0 HA 标准错误。

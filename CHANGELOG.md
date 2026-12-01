@@ -6,6 +6,12 @@ OpenXDB 版本变更记录。
 
 ## Unreleased
 
+- **H3 quorum 默认值定稿与存量 flaky 加固（2026-12-02，v2.1.0 发版遗留项收口）**：本项不改动任何产品行为语义，只做"默认值结论代码化 + 测试稳定性加固"。
+  - **H3 定稿（默认值保留 `off`）**：`ha.quorumEnabled` 维持默认 `false`，并把默认值由"结构体零值"显式化为受测常量——`pkg/db/epoch.go` 新增 `DefaultEpochEnabled=true` / `DefaultQuorumEnabled=false`，`db.Open` 改用常量赋值（原先 quorum 靠零值兜底，属对外部署契约却无显式出处）。定稿依据：三独立 IP 真机复跑 T3 真分区 fencing / NEW-1 陈旧主写拒绝 / NEW-2 重启矩阵三项已于 2026-11-30 全部 PASS（见 docs/REPORT_20261130_v2.1.0_H7H3H6_真机复验.md），但 ① `1->N` 滚动起集群时首节点 N<2 满足不了多数派，默认开会让"先起一台再扩容"的正常流程直接拒绝升主；② 两节点拓扑多数派即 2/2，任一节点抖动就拒写，可用性低于默认关；③ 集群轨尚无一致性协议（无 raft 式日志复制与选举），默认开关对"单副本可写窗口"与 RPO>0 无改善。启用条件与摘流规范见 KNOWN_LIMITATIONS §3.4。
+  - **新增默认值契约测试** `pkg/db/quorum_default_test.go`：锁定常量取值、`Open` 后 `QuorumEnabled()` / `EpochEnabled()` 与常量一致、默认配置放行单机写入、`SetQuorumEnabled(true)` 后未组网（N<2）时 `QuorumOK()` 必须返回 `ErrQuorumNotMet`。
+  - **4 例存量 flaky 加固（仅测试侧观察方式，不改产品行为）**：`TestDoctorCorruptWAL` / `TestDoctorCorruptEngine` 改用 `removeWithRetry`（删除后轮询确认目录项真正消失，20s 上限）；`TestM13ServerSlowQueryView` 的 `SHOW SLOWQUERIES` 结果与 slow.log 落盘观测改为 15s 轮询收敛；`TestBackupScheduleRetainRotation` 的 `waitBackupFileCount` deadline 由 5s 放宽至 30s（断言口径不变）。
+  - **第 5 例（全仓 R3 暴露的清理期 flaky）一并收口**：`pkg/server` 中 `t.TempDir()` 的一次性 RemoveAll 清理在 Windows 上会因 rocksdb 句柄短暂残留返回 ENOTEMPTY，直接以 `TempDir RemoveAll cleanup` 把用例误判 FAIL（表现为断言全过、仅清理报错）。新增 `tempDirSafe`（MkdirTemp + 20s 重试清理 + 清理失败不判 FAIL）并替换该包 11 处代码调用点。
+  - **验证**：加固后四例连跑 6 次、`TestH3QuorumDefaultValues` 连跑 3 次全 PASS；全仓 `go test ./... -count=1` 连跑三轮全绿（22 包，167.1s / 160.7s / 159.5s），零回归、无随机 hang。
 - **v2.1.0 D1/D2/D3/D5 真机复验缺陷收敛与版本号升级（2026-12-01，版本号 v2.0.9 -> v2.1.0）**：2026-12-01 三机（192.168.100.201/202/203）真机复验暴露 MySQL 客户端工具链兼容缺口，本版按"SHOW 层 + 库目录层"一次性收敛，均为缺陷修复而非行为重定义。
   - **D1（库目录跨节点不同步）**：建库/删库原先只落本机元数据，导致同一集群各节点 `SHOW DATABASES` 结果不一致、跨机建表因"库不存在"失败。本版把库目录（`m:databases`）纳入全局 catalog 的复制与广播链路，建库/删库随复制日志同步，节点重启后按心跳 `DOWN -> UP`（`notifyUp`）触发离线追赶补齐。
   - **D2（`SHOW TABLES` 未按库过滤）**：此前返回全库表清单，跨库泄漏且在客户端"当前库表"语义下错误。本版按会话当前库（`USE`）过滤，未指定时归 `default`，与 MySQL 口径一致。
