@@ -1,6 +1,6 @@
 # OpenXDB v2.1.0 Release Notes
 
-发布日期：2026-12-01（tag `v2.1.0`）
+发布日期：2026-12-01（tag `v2.1.0`，tag 对象 `5479b05`，指向发布提交 `cb39311`；已推送 `gitee` / `origin` 双远端并经 `git ls-remote refs/tags/v2.1.0` 核验三端一致）
 
 ## 版本口径
 
