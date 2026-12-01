@@ -40,7 +40,7 @@ func genTestCert(t *testing.T, notBefore, notAfter time.Time, dnsNames []string)
 	if err != nil {
 		t.Fatalf("x509.CreateCertificate: %v", err)
 	}
-	dir := t.TempDir()
+	dir := tempDirSafe(t)
 	certFile := filepath.Join(dir, "cert.pem")
 	keyFile := filepath.Join(dir, "key.pem")
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})

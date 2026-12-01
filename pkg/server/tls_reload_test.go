@@ -151,7 +151,7 @@ func TestServerReloadTLS(t *testing.T) {
 	}
 
 	// 重载失败：路径不存在 → 报错，旧配置（证书B）保留且服务可用。
-	bad := filepath.Join(t.TempDir(), "missing.pem")
+	bad := filepath.Join(tempDirSafe(t), "missing.pem")
 	if err := s.ReloadTLS(bad, bad); err == nil {
 		t.Fatalf("ReloadTLS with missing files must fail")
 	}

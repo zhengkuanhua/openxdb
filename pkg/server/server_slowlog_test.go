@@ -6,15 +6,58 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zhengkuanhua/openxdb/pkg/db"
 )
+
+// waitSlowLogContains 轮询等待慢查询落盘文件中出现 needle（deadline 15s）。
+// 根因：慢日志落盘是执行路径上的副作用（打开/追加/关闭文件），全仓高并发
+// 跑测试时 I/O 抖动会拉长写入可见时间，"写完之后紧邻一次 os.ReadFile"的
+// 一次性断言会偶发读到空文件或旧内容，即 TestM13ServerSlowQueryView 的既有
+// flaky 表现（单跑恒 PASS、整包偶发失败）。此处只把观测改为带超时轮询收敛，
+// 不改动慢日志产品侧写入语义。
+func waitSlowLogContains(t *testing.T, path, needle string) string {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var last string
+	for {
+		if b, err := os.ReadFile(path); err == nil {
+			last = string(b)
+			if strings.Contains(last, needle) {
+				return last
+			}
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("slow.log 未在 15s 内出现 %q，最后内容: %q", needle, last)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// waitSlowQueryViewContains 轮询 SHOW SLOWQUERIES 直到包含 needle（deadline 15s），
+// 与落盘观测同理：内存环形记录的就绪时机在高负载下同样会被拉长。
+func waitSlowQueryViewContains(t *testing.T, s *Server, needle string) string {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var last string
+	for {
+		last = mustResp(t, s, "SHOW SLOWQUERIES")
+		if strings.Contains(last, needle) {
+			return last
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("SHOW SLOWQUERIES 未在 15s 内出现 %q，最后输出: %q", needle, last)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
 
 // newTestSQLServer 装配 SQL 引擎的测试服务器（模拟 cmd start 装配：
 // s.SQL = d.SQL，慢查询落盘路径可后续 SetSlowLog 指定）。
 func newTestSQLServer(t *testing.T) (*Server, func()) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := tempDirSafe(t)
 	if err := db.Init(dir); err != nil {
 		t.Fatalf("db.Init: %v", err)
 	}
@@ -33,7 +76,7 @@ func TestM13ServerSlowQueryView(t *testing.T) {
 	s, closeFn := newTestSQLServer(t)
 	defer closeFn()
 
-	logPath := filepath.Join(t.TempDir(), "slow.log")
+	logPath := filepath.Join(tempDirSafe(t), "slow.log")
 	mustResp(t, s, "CREATE TABLE big (id INT PRIMARY KEY, name TEXT)")
 	// 造 500 行数据，保证 SELECT 跨阈值
 	// （v1.16.0 C6 共享快照使 200 行全表扫描降至 ~1ms 阈值临界，偶发不记录，
@@ -54,18 +97,12 @@ func TestM13ServerSlowQueryView(t *testing.T) {
 		t.Fatalf("SELECT failed: %q", got)
 	}
 
-	out := mustResp(t, s, "SHOW SLOWQUERIES")
-	if !strings.Contains(out, "root") || !strings.Contains(out, "SELECT * FROM big") {
+	out := waitSlowQueryViewContains(t, s, "SELECT * FROM big")
+	if !strings.Contains(out, "root") {
 		t.Fatalf("SHOW SLOWQUERIES missing record: %q", out)
 	}
 
-	data, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read slow.log: %v", err)
-	}
-	if !strings.Contains(string(data), "SELECT * FROM big") {
-		t.Fatalf("slow.log missing entry: %q", string(data))
-	}
+	waitSlowLogContains(t, logPath, "SELECT * FROM big")
 }
 
 // TestM13ServerSlowQueryDisable SET slow_query_log = off 停止落盘（内存仍可查）。
@@ -73,7 +110,7 @@ func TestM13ServerSlowQueryDisable(t *testing.T) {
 	s, closeFn := newTestSQLServer(t)
 	defer closeFn()
 
-	logPath := filepath.Join(t.TempDir(), "slow.log")
+	logPath := filepath.Join(tempDirSafe(t), "slow.log")
 	mustResp(t, s, "CREATE TABLE big (id INT PRIMARY KEY, name TEXT)")
 	vals := make([]string, 500)
 	for i := range vals {

@@ -23,13 +23,16 @@ func newBackupSchedTestEngine(t *testing.T) (*Executor, *BackupScheduler) {
 	return e, e.backupSched
 }
 
-// waitBackupFileCount 轮询等待 dir 下调度备份文件数达到 want（deadline 5s），返回最后一次匹配结果。
+// waitBackupFileCount 轮询等待 dir 下调度备份文件数达到 want（deadline 30s），返回最后一次匹配结果。
 // Windows 上 os.Remove 返回成功后目录项仍可能短暂处于 delete-pending 状态（杀软/索引持句柄），
 // 紧邻的一次性 filepath.Glob 会偶发读到"未删除"的旧列表并误判为轮转失效，故统一改为带超时轮询收敛。
+// 30s 上限（原 5s）：全仓并发编译 + 多包测试时该 delete-pending 窗口会被显著拉长，
+// 5s 曾使 TestBackupScheduleRetainRotation 在整包连跑下偶发失败（单跑恒 PASS），属等待余量不足，
+// 而非轮转逻辑回归，故仅放宽等待上限，断言口径不变。
 func waitBackupFileCount(t *testing.T, dir string, want int) []string {
 	t.Helper()
 	pattern := filepath.Join(dir, backupSchedFilePrefix+"*"+backupSchedFileSuffix)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	var matches []string
 	for {
 		matches, _ = filepath.Glob(pattern)

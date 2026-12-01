@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/zhengkuanhua/openxdb/pkg/db"
 )
@@ -63,12 +64,34 @@ func TestDoctorHealthyDir(t *testing.T) {
 	}
 }
 
+// removeWithRetry 删除文件/目录并轮询确认已真正消失（deadline 20s）。
+// 根因：Windows 上 d.Close() 返回后 rocksdb 后台线程与系统索引/杀软仍可能短暂
+// 持有句柄，紧邻的 os.Remove/os.RemoveAll 会偶发返回 sharing violation 或
+// delete-pending（返回成功但目录项仍可见，随后 doctor 读到旧状态误判为 ok）。
+// 全仓高并发跑测试时该窗口被显著拉长，是 doctor 两例偶发失败的唯一来源，
+// 故统一改为"重试 + 确认消失"，不改动 doctor 产品侧判定逻辑。
+func removeWithRetry(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	var lastErr error
+	for {
+		lastErr = os.RemoveAll(path)
+		if lastErr == nil {
+			if _, statErr := os.Stat(path); statErr != nil {
+				return
+			}
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("remove %s after 20s: %v", path, lastErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // TestDoctorCorruptWAL：删除 WAL 文件 → 错误级退出码 2。
 func TestDoctorCorruptWAL(t *testing.T) {
 	dir := openHealthyDir(t)
-	if err := os.Remove(filepath.Join(dir, db.WALFile)); err != nil {
-		t.Fatalf("remove WAL: %v", err)
-	}
+	removeWithRetry(t, filepath.Join(dir, db.WALFile))
 	rep := runDoctorChecks(dir, "")
 	if rep.ExitCode != 2 {
 		t.Fatalf("corrupt WAL expect exit 2, got %d", rep.ExitCode)
@@ -81,9 +104,7 @@ func TestDoctorCorruptWAL(t *testing.T) {
 // TestDoctorCorruptEngine：删除 RocksDB 引擎目录 → 错误级退出码 2。
 func TestDoctorCorruptEngine(t *testing.T) {
 	dir := openHealthyDir(t)
-	if err := os.RemoveAll(filepath.Join(dir, db.DataSubDir)); err != nil {
-		t.Fatalf("remove engine dir: %v", err)
-	}
+	removeWithRetry(t, filepath.Join(dir, db.DataSubDir))
 	rep := runDoctorChecks(dir, "")
 	if rep.ExitCode != 2 {
 		t.Fatalf("corrupt engine expect exit 2, got %d", rep.ExitCode)

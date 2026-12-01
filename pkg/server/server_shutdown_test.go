@@ -143,7 +143,7 @@ func TestShutdownTimeoutForcesExit(t *testing.T) {
 // TestShutdownCloseHookAndReopen 优雅停机 flush/关闭存储后数据完整，可重新
 // 打开（进行中事务不被截断、已提交数据不丢失）。
 func TestShutdownCloseHookAndReopen(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirSafe(t)
 	if err := db.Init(dir); err != nil {
 		t.Fatalf("db.Init: %v", err)
 	}

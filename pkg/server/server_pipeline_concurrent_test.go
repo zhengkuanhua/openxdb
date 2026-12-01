@@ -12,7 +12,10 @@ import (
 // newSQLTestServer 挂载引擎的测试 Server（server_pipeline_test.go 同款）。
 func newSQLTestServerV113(t *testing.T) (*Server, func()) {
 	t.Helper()
-	dir := t.TempDir()
+	// 目录用 tempDirSafe 而非 t.TempDir()：后者的清理是一次性 RemoveAll，
+	// Windows 上 rocksdb 句柄短暂残留会以 ENOTEMPTY 把用例误判为 FAIL
+	// （见 testdir_helper_test.go 说明）。
+	dir := tempDirSafe(t)
 	if err := db.Init(dir); err != nil {
 		t.Fatalf("db.Init: %v", err)
 	}

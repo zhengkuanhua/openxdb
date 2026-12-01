@@ -20,7 +20,7 @@ import (
 //   - 返回 Server 与清理函数。
 func newAuthTestServer(t *testing.T, allowLegacy bool) (*Server, func()) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := tempDirSafe(t)
 	if err := db.Init(dir); err != nil {
 		t.Fatalf("db.Init: %v", err)
 	}

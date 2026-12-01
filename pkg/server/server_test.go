@@ -12,7 +12,7 @@ import (
 
 func newTestServer(t *testing.T) (*Server, func()) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := tempDirSafe(t)
 	if err := db.Init(dir); err != nil {
 		t.Fatalf("db.Init: %v", err)
 	}

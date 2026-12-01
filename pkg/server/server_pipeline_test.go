@@ -12,7 +12,7 @@ import (
 // newTestServer 不挂 SQL，仅覆盖 KV 命令面）。
 func newSQLTestServer(t *testing.T) (*Server, func()) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := tempDirSafe(t)
 	if err := db.Init(dir); err != nil {
 		t.Fatalf("db.Init: %v", err)
 	}
