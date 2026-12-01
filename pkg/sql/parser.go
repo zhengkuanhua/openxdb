@@ -4204,7 +4204,17 @@ func (p *parser) parseShow() (Stmt, error) {
 	switch strings.ToUpper(p.cur().text) {
 	case "TABLES":
 		p.next()
-		return &ShowTablesStmt{}, nil
+		// v2.1.0 D5：SHOW TABLES [FROM|IN <db>] —— 指定库列举，缺省沿用会话当前库。
+		stmt := &ShowTablesStmt{}
+		if p.cur().kind == tokKeyword && (strings.EqualFold(p.cur().text, "FROM") || strings.EqualFold(p.cur().text, "IN")) {
+			p.next()
+			nameTok, err := p.expect(tokIdent, "database name")
+			if err != nil {
+				return nil, err
+			}
+			stmt.Database = nameTok.text
+		}
+		return stmt, nil
 	case "STATS":
 		p.next()
 		return &ShowStatsStmt{}, nil

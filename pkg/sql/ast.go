@@ -702,8 +702,15 @@ type ShowDatabasesStmt struct{}
 
 func (ShowDatabasesStmt) stmt() {}
 
-// ShowTablesStmt SHOW TABLES：列出全部表（含列定义/主键/索引概要）。
-type ShowTablesStmt struct{}
+// ShowTablesStmt SHOW TABLES [FROM|IN <db>]：列出当前库（或指定库）的表，
+// 含列定义/主键/索引概要。
+//
+// v2.1.0 D5：MySQL 客户端/ORM 与 mysqldump 常用 `SHOW TABLES FROM <db>` 形式
+// 跨库列举表，此前解析器只接受裸 SHOW TABLES（FROM 直报 unexpected token）；
+// Database 为空表示沿用会话当前库语义（与 D2 修复口径一致）。
+type ShowTablesStmt struct {
+	Database string
+}
 
 func (ShowTablesStmt) stmt() {}
 

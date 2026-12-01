@@ -1055,7 +1055,7 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 	case *ShowUsersStmt:
 		return e.execShowUsers(sess)
 	case *ShowTablesStmt:
-		return e.execShowTables(sess)
+		return e.execShowTables(sess, s.Database)
 	case *ShowDatabasesStmt:
 		return e.execShowDatabases(sess)
 	case *ShowVariablesStmt:
@@ -7736,7 +7736,7 @@ func cyclicView(stack []string, name string) bool {
 }
 
 // execShowTables SHOW TABLES：列出全部表（表名 / 列定义 / 主键 / 索引概要）。
-func (e *Executor) execShowTables(sess *Session) (*Result, error) {
+func (e *Executor) execShowTables(sess *Session, dbName string) (*Result, error) {
 	tx, err := e.getTx(sess)
 	if err != nil {
 		return nil, err
@@ -7750,9 +7750,23 @@ func (e *Executor) execShowTables(sess *Session) (*Result, error) {
 	}
 	res := &Result{Columns: []string{"table", "columns", "pk", "indexes"}}
 	// T39：SHOW TABLES 仅列出会话当前库（USE 切换）中的表；空/默认归 default。
-	cur := sess.CurrentDB
+	// v2.1.0 D5：SHOW TABLES FROM <db> 显式指定库时以指定库为准，并按 MySQL 语义
+	// 对不存在的库报错（与 execUse 同一口径），避免静默返回空结果集掩盖库名拼写错误。
+	cur := dbName
+	if cur == "" {
+		cur = sess.CurrentDB
+	}
 	if cur == "" {
 		cur = defaultDB
+	}
+	if cur != defaultDB {
+		dbs, err := loadDatabases(tx.Get)
+		if err != nil {
+			return nil, err
+		}
+		if !findDatabase(dbs, cur) {
+			return nil, &SQLError{Msg: "database not exists: " + cur}
+		}
 	}
 	sort.Slice(tabs, func(i, j int) bool { return tabs[i].Name < tabs[j].Name })
 	for _, t := range tabs {

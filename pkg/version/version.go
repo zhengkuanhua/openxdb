@@ -7,9 +7,10 @@
 package version
 
 // Version OpenXDB 当前发布版本号（发版唯一改动点）。
-// v2.0.8 已发布（含 Q1~Q4 修复线），当前开发线为 v2.0.9（Q4 BALANCE 收敛修复），
-// 故此处随本版一并推进；握手串与 select version() 随常量派生，无需另改。
-const Version = "v2.0.9"
+// v2.0.9 已发布（Q4 BALANCE 收敛修复线）；当前 v2.1.0 为韧性/一致性收敛线
+// （H1~H8 与 D1~D5：库目录跨节点同步、SHOW 兼容补齐、HA 隔离与自愈），
+// 发版前须与 tag 一致；握手串与 select version() 随常量派生，无需另改。
+const Version = "v2.1.0"
 
 // MySQLServerPrefix MySQL 兼容版本串前缀（mysql CLI 依赖该前缀识别服务端版本）。
 const MySQLServerPrefix = "8.0.36-OpenXDB "
