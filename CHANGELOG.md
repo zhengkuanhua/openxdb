@@ -6,6 +6,12 @@ OpenXDB 版本变更记录。
 
 ## Unreleased
 
+- **v2.1.0 D1/D2/D3/D5 真机复验缺陷收敛与版本号升级（2026-12-01，版本号 v2.0.9 -> v2.1.0）**：2026-12-01 三机（192.168.100.201/202/203）真机复验暴露 MySQL 客户端工具链兼容缺口，本版按"SHOW 层 + 库目录层"一次性收敛，均为缺陷修复而非行为重定义。
+  - **D1（库目录跨节点不同步）**：建库/删库原先只落本机元数据，导致同一集群各节点 `SHOW DATABASES` 结果不一致、跨机建表因"库不存在"失败。本版把库目录（`m:databases`）纳入全局 catalog 的复制与广播链路，建库/删库随复制日志同步，节点重启后按心跳 `DOWN -> UP`（`notifyUp`）触发离线追赶补齐。
+  - **D2（`SHOW TABLES` 未按库过滤）**：此前返回全库表清单，跨库泄漏且在客户端"当前库表"语义下错误。本版按会话当前库（`USE`）过滤，未指定时归 `default`，与 MySQL 口径一致。
+  - **D3（`SHOW VARIABLES` 未实现）**：JDBC / DBeaver / Navicat 连接初始化与 `information_schema` 兜底脚本普遍探测该命令，缺失时报 `unsupported statement`。本版新增 `SHOW VARIABLES [LIKE '<pattern>']`，覆盖 `version` / `max_connections` / `sql_mode` 等会话与全局变量，`LIKE` 支持 `%` / `_` 通配。
+  - **D5（`SHOW TABLES FROM/IN <db>` 缺解析）**：原先 `SHOW TABLES FROM <db>` 报 `unexpected token "FROM" at 12`。本版解析器接受可选 `FROM` / `IN <db>`（`IN` 为 MySQL 同义词），库名走标识符通道（支持反引号）；执行器以显式库名优先于会话 `CurrentDB`，显式库不存在时按 `execUse` 同口径报 `database not exists: <db>`，不静默返回空结果集。
+  - **验证**：新增 `pkg/sql/d5_show_tables_from_test.go` 5 个用例（跨库列举 / 显式库优先且不污染会话 / 未知库报错 / `default` 与反引号库名 / 裸 `SHOW TABLES` 不回退）；真机三机滚动升级后复验版本号 `8.0.36-OpenXDB v2.1.0` 三机一致、`SHOW TABLES FROM` 三机结果一致（探针库 1 表 / `default` 36 表）、未知库报错一致、`SHOW VARIABLES` 54 项一致、跨机建库/删库双向广播、跨机 TCP 写入回读一致。
 - **会话信息标量函数（v2.1.0 H5，新增能力）**：v1.17.0 D7 引入的无参标量函数求值（`evalScalarFunc`）只登记了 `VERSION()`，MySQL 客户端与 ORM 在连接初始化阶段普遍会探测 `DATABASE()` / `USER()`（Connector/J 会话初始化、GORM/MyBatis 连接校验、Navicat 库信息展示），缺失时直接得到 `unsupported scalar function`，连接建立后的首屏体验与 MySQL 明显偏离。本版以**纯新增**方式补齐会话信息函数族：`DATABASE()`、`SCHEMA()`、`USER()`、`CURRENT_USER()`、`SESSION_USER()`、`SYSTEM_USER()`，大小写不敏感。
   - **求值路径**：新增 `pkg/sql/session_func.go`——`evalScalarFuncWithSession` 作为统一入口，先按会话信息函数求值、未命中回退 `evalScalarFunc`（`VERSION()` 等原样保留）；三个投影点（无 `FROM` 常量投影、`finishSelect` 投影、`finishRel` 投影）由 `evalScalarFunc(...)` 改调该入口，另在聚合投影三条路径（单表 `doAgg`、JOIN 聚合 `aggRel`、`GROUP BY` 投影）补标量函数列分支。不新增执行路径，`WHERE`/`ORDER BY` 表达式求值不受影响。
   - **顺带修复（P1，同源缺陷）**：`SELECT COUNT(*), VERSION() FROM t` 这类「聚合列 + 标量函数列」混写此前会空指针崩溃——`aggResultType` → `aggOperand` → `relValue` 对 `Col`/`Expr` 均为空的函数列调用 `relColIndex(nil, "")`。本次在聚合投影入口统一拦截函数列（按会话求值、列类型 `TEXT`），`VERSION()` 与新增函数族同时受益，`GROUP BY` 下也不再报 `column not in GROUP BY`。
