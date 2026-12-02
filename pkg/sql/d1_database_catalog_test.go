@@ -67,6 +67,8 @@ func newD1Node(t *testing.T, id string) *d1Node {
 	e.selfID = id
 	srv := cluster.NewServer(st, id)
 	srv.SetDDLApply(e.ApplyRemoteDDL)
+	// v2.1.2 D1-R-2：装配库目录快照回调，使本节点可被对端 CATALOG_PULL 拉取。
+	srv.SetCatalogSnapshot(e.CatalogSnapshot)
 	addr, err := srv.ListenAndServe("127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("%s ListenAndServe: %v", id, err)

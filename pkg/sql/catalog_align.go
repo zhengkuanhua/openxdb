@@ -9,20 +9,26 @@ package sql
 // 一次追赶——该节点上就会长期缺失历史库目录，直到下一次真正的 DOWN→UP 或人工介入。
 //
 // 本文件的做法：每个节点按固定间隔做一次"尽力而为"的全局对齐——先重放积压的 DDL
-// 广播，再把自身库目录中远端缺失的库单向补齐。它不依赖任何节点状态变化事件，因此
-// 短重启场景由"其余健康节点"在下一个 tick 内自然覆盖（各自把库推给回来的节点）。
+// 广播，再向每个在线对端出向补齐（本端有、对端缺的库），最后向同一批对端入向拉取
+// （v2.1.2 D1-R-2：本端缺、对端有的库）。它不依赖任何节点状态变化事件，因此短重启
+// 场景由"其余健康节点"在下一个 tick 内自然覆盖（各自把库推给回来的节点）；反过来，
+// "只有本节点缺库、对端都把本节点判 DOWN 或对端不跑对齐"的场景由入向拉取在**本节点
+// 自己**的 tick 内自愈——运维直觉"哪台缺就调哪台"因此成立。
 //
 // 语义边界（与 D1 保持一致，不扩大）：
 //   - 只做 create 补齐，不做删除对齐——远端多出来的库不会被本节点抹掉；
 //   - 幂等：对端已存在的库在 apply 侧空操作，不产生写放大；
+//   - 入向拉取带摘要比对前置（v2.1.2 D1-R-2）：两端库名集合一致时对端只回摘要命中、
+//     不回全量目录，稳定态因此不产生全量条目传输、不产生写入、无错误；
 //   - 单机（mgr == nil 或无远端节点）零触发、零 pending；
-//   - 失败不阻断主流程，失败条目落 pending 由下一轮 tick 重试。
+//   - 失败不阻断主流程，失败条目落 pending 由下一轮 tick 重试；入向失败不影响出向。
 
 import (
 	"fmt"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -171,10 +177,39 @@ func (a *catalogAligner) tick() {
 	a.mu.Unlock()
 }
 
-// AlignCatalogOnce 执行一轮全局对齐：重放积压 DDL，再向每个在线远端节点单向补齐库目录。
+// CatalogAlignPulls 返回最近一轮 AlignCatalogOnce 的入向拉取观测值
+// （从对端回填的库条数、被本地墓碑拒绝的条数）。v2.1.2 D1-R-2 新增。
+func (e *Executor) CatalogAlignPulls() (added int, rejects int) {
+	return int(atomic.LoadInt64(&e.pullAdded)), int(atomic.LoadInt64(&e.pullRejects))
+}
+
+// CatalogAlignPullTraffic 返回入向拉取的**累计**流量观测（v2.1.2 D1-R-2）：
+// fetches 为发起的 CATALOG_PULL 次数，digestHits 为其中"摘要一致、未回传条目"
+// 的次数，entries 为对端实际回传的库条目总数。
+//
+// 稳定态判据：多轮 tick 之间 entries 零增长、digestHits 与 fetches 同步增长，
+// 即每轮只做一次摘要比对而不搬运全量目录。
+func (e *Executor) CatalogAlignPullTraffic() (fetches int, digestHits int, entries int) {
+	return int(atomic.LoadInt64(&e.pullFetches)),
+		int(atomic.LoadInt64(&e.pullDigestHits)),
+		int(atomic.LoadInt64(&e.pullEntries))
+}
+
+// AlignCatalogOnce 执行一轮全局对齐：重放积压 DDL，先向每个在线远端节点出向补齐
+// 库目录（D1-R），再把"只有本节点缺"的库从对端入向拉取回来（D1-R-2）。
+//
+// 顺序按排期 §4 固定为"先出向、再入向"：
+//   - 出向先行，保证本轮内本地已知的库先推出去（对端缺库时本节点是供方）；
+//   - 入向在后，本端缺库在本轮末自愈，且不会把"刚拉回来的库"在同一轮又推回去
+//     造成一次多余往返；
+//   - 两条通道在同一轮内共享同一批在线节点，不额外增加 tick 次数。
 //
 // 返回本轮触及的在线远端节点数与成功推送的库条目数；首个错误一并返回，但不会中断
 // 对其它节点的处理（尽力而为，失败条目已落 pending 等下一轮）。
+//
+// 入向拉取失败不并入返回错误（出向语义保持不变）：对端可能是未装配快照回调的老版本
+// 节点，拉取能力缺失属于降级而非对齐失败，出向通道仍然覆盖；同理，入向失败也绝不
+// 阻断下一节点的出向补齐。拉取观测值见 CatalogAlignPulls / CatalogAlignPullTraffic。
 func (e *Executor) AlignCatalogOnce() (int, int, error) {
 	e.mu.Lock()
 	mgr := e.mgr
@@ -191,17 +226,30 @@ func (e *Executor) AlignCatalogOnce() (int, int, error) {
 	// 只让裁决更保守，不影响正确性。
 	_, _ = e.PruneDBTombstones(DefaultDBTombstoneTTL, time.Now())
 	nodesTouched, pushes := 0, 0
+	pulled, pullRejects := 0, 0
+	// 本端库目录摘要每轮只算一次：入向拉取对每个对端都用同一份摘要做前置比对，
+	// 避免"节点数 × 快照事务"的重复读（v2.1.2 D1-R-2）。
+	localDigest := e.localCatalogDigest()
 	var firstErr error
 	for _, n := range mgr.ListNodes() {
 		if n.ID == "" || n.ID == e.selfID || mgr.IsDown(n.ID) {
 			continue
 		}
 		nodesTouched++
+		// ① 出向补齐（D1-R）：把本地掌握、对端缺失的库推过去。
 		c, err := e.syncDatabaseCatalogToNode(n.ID)
 		pushes += c
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
+		// ② 入向补齐（D1-R-2）：把"只有本节点缺"的库从对端要回来。
+		// 拉取失败只降级（对端可能未装配快照回调 / 老版本不识别摘要），
+		// 不并入出向错误语义，也不影响本循环后续节点的出向补齐。
+		added, rejects, _ := e.pullDatabaseCatalogFromNodeWithDigest(n.ID, localDigest)
+		pulled += added
+		pullRejects += rejects
 	}
+	atomic.StoreInt64(&e.pullAdded, int64(pulled))
+	atomic.StoreInt64(&e.pullRejects, int64(pullRejects))
 	return nodesTouched, pushes, firstErr
 }

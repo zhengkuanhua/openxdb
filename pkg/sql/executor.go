@@ -154,6 +154,18 @@ type Executor struct {
 	// 由 db.Open 在心跳启动后注入，覆盖"节点短重启未触发 DOWN→UP"的
 	// HandleNodeUp 追赶缺口，详见 catalog_align.go。
 	aligner *catalogAligner
+	// v2.1.2 D1-R-2 入向拉取观测值：最近一轮 AlignCatalogOnce 从对端回填的库条数
+	// 与被本地墓碑拒绝的条数（atomic；不参与任何裁决，仅供测试与运维诊断）。
+	pullAdded   int64
+	pullRejects int64
+	// v2.1.2 D1-R-2 摘要比对前置的累计观测（atomic，跨轮累加，供测试取差值）：
+	// pullFetches 为实际发起 CATALOG_PULL 的次数，pullDigestHits 为其中
+	// "对端摘要与本端一致、未回传全量条目"的次数，pullEntries 为对端实际
+	// 回传的库条目总数。稳定态应表现为 pullFetches/pullDigestHits 同步增长、
+	// pullEntries 零增长，即"每轮只做一次摘要比对、不传全量目录"。
+	pullFetches    int64
+	pullDigestHits int64
+	pullEntries    int64
 	// M8 分布式快照隔离：ts 为全局时间戳源（nil = 未装配，旧路径零回归）。
 	// 快照版本与会话状态见 Session（显式事务 curBeginTS / autocommit
 	// 语句 stmtBeginTS）。

@@ -410,6 +410,8 @@ func (d *DB) StartCluster(addr string) (string, error) {
 	srv.SetManager(d.Cluster)
 	// T34：装配节点侧 DDL 元数据 apply（跨节点 DDL 广播的接收端）。
 	srv.SetDDLApply(d.SQL.ApplyRemoteDDL)
+	// v2.1.2 D1-R-2：装配库目录快照回调，供对端 CATALOG_PULL 入向拉取。
+	srv.SetCatalogSnapshot(d.SQL.CatalogSnapshot)
 	// T35：装配节点侧分布式备份/恢复回调（备份候选点、对齐备份、对齐恢复）。
 	srv.SetBackupPrepare(d.SQL.RemoteBackupPrepare)
 	srv.SetBackupDo(d.SQL.RemoteBackupDo)

@@ -60,6 +60,9 @@ type Server struct {
 	// ddlApply 节点侧 DDL 元数据 apply 回调（T34）：由 db.StartCluster 装配
 	// sql.Executor.ApplyRemoteDDL；nil = 未装配（不接收目录变更）。
 	ddlApply func(req DDLPushReq) error
+	// catalogSnapshot 节点侧库目录快照回调（v2.1.2 D1-R-2）：由 db.StartCluster 装配
+	// sql.Executor.CatalogSnapshot，供对端 CATALOG_PULL 入向拉取；nil = 未装配。
+	catalogSnapshot func() ([]CatalogDBEntry, error)
 	// backupPrepare 节点侧 T35 备份候选点回调（db.StartCluster 装配
 	// sql.Executor.RemoteBackupPrepare）；nil = 未装配（回执 Err）。
 	backupPrepare func(req BackupPrepareReq) (BackupPrepareResp, error)
@@ -359,6 +362,9 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.handleTsoLeaseRenew(conn, payload)
 		case msgDDLPush:
 			s.handleDDLPush(conn, payload)
+		case msgCatalogPull:
+			// v2.1.2 D1-R-2：对端入向拉取库目录快照（落后节点自愈通道）
+			s.handleCatalogPull(conn, payload)
 		case msgBackupPrepare:
 			s.handleBackupPrepare(conn, payload)
 		case msgBackupDo:
