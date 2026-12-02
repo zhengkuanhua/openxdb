@@ -5857,16 +5857,9 @@ func (e *Executor) aggRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) (*
 	// P0-4：无 GROUP BY 的全局聚合 HAVING 过滤（条件引用聚合列/聚合别名，如 HAVING COUNT(*) > 0）。
 	if s.Having != nil {
 		hrel := &Rel{Cols: append([]string{}, res.Columns...)}
-		ok := true
-		for _, c := range s.Having.Conds {
-			m, err := e.havingMatch(sess, tx, rel, rel.Rows, hrel, out, &c)
-			if err != nil {
-				return nil, err
-			}
-			if !m {
-				ok = false
-				break
-			}
+		ok, hErr := e.havingMatchWhere(sess, tx, rel, rel.Rows, hrel, out, s.Having)
+		if hErr != nil {
+			return nil, hErr
 		}
 		if !ok {
 			res.Rows = res.Rows[:0]
@@ -6048,16 +6041,9 @@ func (e *Executor) groupRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) 
 		kept := res.Rows[:0]
 		keptKeys := groupKeyVals[:0]
 		for ri, row := range res.Rows {
-			ok := true
-			for _, c := range s.Having.Conds {
-				m, err := e.havingMatch(sess, tx, rel, groups[order[ri]].rows, hrel, append(row, groupKeyVals[ri]...), &c)
-				if err != nil {
-					return nil, err
-				}
-				if !m {
-					ok = false
-					break
-				}
+			ok, hErr := e.havingMatchWhere(sess, tx, rel, groups[order[ri]].rows, hrel, append(row, groupKeyVals[ri]...), s.Having)
+			if hErr != nil {
+				return nil, hErr
 			}
 			if ok {
 				kept = append(kept, row)
@@ -6073,6 +6059,76 @@ func (e *Executor) groupRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) 
 	// T40 遗留：GROUP BY 分组完成后同样应用 LIMIT/OFFSET（先 OFFSET 跳过、再 LIMIT 截断；LIMIT<=0 不截断）。
 	res.Rows = applyOffsetLimit(res.Rows, s.Offset, s.HasLimit, s.Limit)
 	return res, nil
+}
+
+// havingMatchWhere 对 HAVING 条件组求值（v2.1.3 W3 后续：支持条件表达式树）。
+//
+// 与 matchWhere 双轨策略一致：IsFlat 为真时走历史 AND 循环（短路、顺序不变），
+// 否则按 Root 递归求值。HAVING 单条件求值本身是二值语义（NULL 参与比较视为不成立），
+// 故 NOT 按布尔取反，与 WHERE 的三值 UNKNOWN 路径存在差异（见 KNOWN_LIMITATIONS §1.10）。
+func (e *Executor) havingMatchWhere(sess *Session, tx txn.Txn, rel *Rel, groupRows [][]Value, hrel *Rel, hrow []Value, w *Where) (bool, error) {
+	if w == nil {
+		return true, nil
+	}
+	if w.IsFlat() {
+		for i := range w.Conds {
+			m, err := e.havingMatch(sess, tx, rel, groupRows, hrel, hrow, &w.Conds[i])
+			if err != nil {
+				return false, err
+			}
+			if !m {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	return e.havingMatchNode(sess, tx, rel, groupRows, hrel, hrow, w.Root)
+}
+
+// havingMatchNode 递归求值 HAVING 条件树（叶子复用 havingMatch）。
+func (e *Executor) havingMatchNode(sess *Session, tx txn.Txn, rel *Rel, groupRows [][]Value, hrel *Rel, hrow []Value, n *CondNode) (bool, error) {
+	if n == nil {
+		return true, nil
+	}
+	switch n.Kind {
+	case CondNodeLeaf:
+		if n.Leaf == nil {
+			return true, nil
+		}
+		return e.havingMatch(sess, tx, rel, groupRows, hrel, hrow, n.Leaf)
+	case CondNodeAnd:
+		for _, ch := range n.Children {
+			m, err := e.havingMatchNode(sess, tx, rel, groupRows, hrel, hrow, ch)
+			if err != nil {
+				return false, err
+			}
+			if !m {
+				return false, nil
+			}
+		}
+		return true, nil
+	case CondNodeOr:
+		for _, ch := range n.Children {
+			m, err := e.havingMatchNode(sess, tx, rel, groupRows, hrel, hrow, ch)
+			if err != nil {
+				return false, err
+			}
+			if m {
+				return true, nil
+			}
+		}
+		return false, nil
+	case CondNodeNot:
+		for _, ch := range n.Children {
+			m, err := e.havingMatchNode(sess, tx, rel, groupRows, hrel, hrow, ch)
+			if err != nil {
+				return false, err
+			}
+			return !m, nil
+		}
+		return true, nil
+	}
+	return true, nil
 }
 
 // havingMatch 求值 HAVING 单条件。左操作数可为聚合调用（LeftAgg，在组内原始行上聚合）、
@@ -6235,21 +6291,18 @@ func inGroupBy(groups []string, qname string) bool {
 func (e *Executor) finishRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel, rows [][]Value, ordered bool) (*Result, error) {
 	// P0-4：无 GROUP BY/聚合的 HAVING 等价于行过滤（仅支持列/表达式条件；聚合调用报错）。
 	if s.Having != nil {
+		// 无 GROUP BY/聚合场景：聚合调用一律报错。Conds 为全部叶子的中序快照，
+		// 非平面树（Root 承载语义）同样覆盖，故此处按快照扫描即可。
+		for i := range s.Having.Conds {
+			if s.Having.Conds[i].LeftAgg != nil {
+				return nil, &SQLError{Msg: "aggregate in HAVING requires GROUP BY or aggregate select"}
+			}
+		}
 		var filtered [][]Value
 		for _, r := range rows {
-			ok := true
-			for _, c := range s.Having.Conds {
-				if c.LeftAgg != nil {
-					return nil, &SQLError{Msg: "aggregate in HAVING requires GROUP BY or aggregate select"}
-				}
-				m, err := e.havingMatch(sess, tx, rel, nil, rel, r, &c)
-				if err != nil {
-					return nil, err
-				}
-				if !m {
-					ok = false
-					break
-				}
+			ok, hErr := e.havingMatchWhere(sess, tx, rel, nil, rel, r, s.Having)
+			if hErr != nil {
+				return nil, hErr
 			}
 			if ok {
 				filtered = append(filtered, r)

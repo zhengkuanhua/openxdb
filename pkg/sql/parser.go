@@ -3631,7 +3631,7 @@ func (p *parser) tryParseTupleIn(c *Cond) error {
 // 叶子快照（仅供下推取必要条件）。
 func (p *parser) parseWhere() (Where, error) {
 	var w Where
-	node, err := p.parseWhereOr()
+	node, err := p.parseCondTree(p.parseCond)
 	if err != nil {
 		return w, err
 	}
@@ -3646,9 +3646,16 @@ func (p *parser) parseWhere() (Where, error) {
 	return w, nil
 }
 
-// parseWhereOr 解析 OR 层（优先级最低）。
-func (p *parser) parseWhereOr() (*CondNode, error) {
-	left, err := p.parseWhereAnd()
+// parseCondTree 以 leaf 为叶子解析器解析条件表达式树：WHERE / HAVING / CASE WHEN
+// 共用同一套递归下降（OR < AND < NOT < 括号条件组 < 叶子）。
+// 叶子差异由 leaf 注入：WHERE 用 parseCond，HAVING 用 parseHavingCond（聚合左操作数）。
+func (p *parser) parseCondTree(leaf func() (Cond, error)) (*CondNode, error) {
+	return p.parseTreeOr(leaf)
+}
+
+// parseTreeOr 解析 OR 层（优先级最低）。
+func (p *parser) parseTreeOr(leaf func() (Cond, error)) (*CondNode, error) {
+	left, err := p.parseTreeAnd(leaf)
 	if err != nil {
 		return nil, err
 	}
@@ -3658,7 +3665,7 @@ func (p *parser) parseWhereOr() (*CondNode, error) {
 	parts := []*CondNode{left}
 	for p.isCondWord("OR") {
 		p.next()
-		right, err := p.parseWhereAnd()
+		right, err := p.parseTreeAnd(leaf)
 		if err != nil {
 			return nil, err
 		}
@@ -3670,9 +3677,9 @@ func (p *parser) parseWhereOr() (*CondNode, error) {
 	return OrNode(parts...), nil
 }
 
-// parseWhereAnd 解析 AND 层。BETWEEN 的 AND 由 parseCond 内部消费，不会走到这里。
-func (p *parser) parseWhereAnd() (*CondNode, error) {
-	left, err := p.parseWhereNot()
+// parseTreeAnd 解析 AND 层。BETWEEN 的 AND 由叶子解析器内部消费，不会走到这里。
+func (p *parser) parseTreeAnd(leaf func() (Cond, error)) (*CondNode, error) {
+	left, err := p.parseTreeNot(leaf)
 	if err != nil {
 		return nil, err
 	}
@@ -3682,7 +3689,7 @@ func (p *parser) parseWhereAnd() (*CondNode, error) {
 	parts := []*CondNode{left}
 	for p.isCondWord("AND") {
 		p.next()
-		right, err := p.parseWhereNot()
+		right, err := p.parseTreeNot(leaf)
 		if err != nil {
 			return nil, err
 		}
@@ -3694,14 +3701,14 @@ func (p *parser) parseWhereAnd() (*CondNode, error) {
 	return AndNode(parts...), nil
 }
 
-// parseWhereNot 解析 NOT 层与括号条件组（优先级最高）。
+// parseTreeNot 解析 NOT 层与括号条件组（优先级最高）。
 //
-// NOT IN / NOT LIKE / NOT BETWEEN / NOT EXISTS 属否定谓词形态，交给 parseCond
+// NOT IN / NOT LIKE / NOT BETWEEN / NOT EXISTS 属否定谓词形态，交给叶子解析器
 // 以 Negated 标记处理——保持 Op 为肯定形态，索引下推与范围扫描可原样复用。
-func (p *parser) parseWhereNot() (*CondNode, error) {
+func (p *parser) parseTreeNot(leaf func() (Cond, error)) (*CondNode, error) {
 	if p.isCondWord("NOT") && !p.notStartsPredicate() {
 		p.next()
-		child, err := p.parseWhereNot()
+		child, err := p.parseTreeNot(leaf)
 		if err != nil {
 			return nil, err
 		}
@@ -3710,19 +3717,19 @@ func (p *parser) parseWhereNot() (*CondNode, error) {
 		}
 		return NotNode(child), nil
 	}
-	// 括号条件组：(cond OR cond)。解析失败或未闭合时回退，交给 parseCond
+	// 括号条件组：(cond OR cond)。解析失败或未闭合时回退，交给叶子解析器
 	// 处理 (col1, col2) IN (...) 等以左括号开头的历史形态。
 	if p.cur().kind == tokLParen {
 		save := p.pos
 		p.next()
-		inner, err := p.parseWhereOr()
+		inner, err := p.parseTreeOr(leaf)
 		if err == nil && inner != nil && p.cur().kind == tokRParen {
 			p.next()
 			return inner, nil
 		}
 		p.pos = save
 	}
-	c, err := p.parseCond()
+	c, err := leaf()
 	if err != nil {
 		return nil, err
 	}
@@ -3754,20 +3761,24 @@ func (p *parser) notStartsPredicate() bool {
 	return false
 }
 
-// parseHaving 解析 HAVING 条件组（AND 组合，至少一个条件）。
+// parseHaving 解析 HAVING 条件组（至少一个条件）。
+//
+// v2.1.3 W3 后续：与 WHERE 共用 parseCondTree 递归下降，支持 OR / NOT / 括号
+// 条件组，叶子由 parseHavingCond 解析（聚合左操作数优先）。纯 AND 场景仍产出
+// 历史平面表示（Root=nil、Conds=全部条件），求值走原 AND 循环零回归。
 func (p *parser) parseHaving() (Where, error) {
 	var w Where
-	for {
-		c, err := p.parseHavingCond()
-		if err != nil {
-			return w, err
-		}
-		w.Conds = append(w.Conds, c)
-		if p.cur().kind == tokKeyword && p.cur().text == "AND" {
-			p.next()
-			continue
-		}
-		break
+	node, err := p.parseCondTree(p.parseHavingCond)
+	if err != nil {
+		return w, err
+	}
+	if node == nil {
+		return w, errf("expected condition after HAVING at %d", p.cur().pos)
+	}
+	w.setRoot(node)
+	if w.IsFlat() {
+		// 纯 AND：退化为历史表示（Root=nil，Conds=全部条件）。
+		w.Root = nil
 	}
 	return w, nil
 }
@@ -4159,20 +4170,23 @@ func (p *parser) parseCaseWhen() (*CaseWhenClause, error) {
 	}
 }
 
-// parseWhenConds 解析 WHEN 分支条件组（AND 组合，至少一个条件）。
+// parseWhenConds 解析 WHEN 分支条件组（至少一个条件）。
+//
+// v2.1.3 W3 后续：与 WHERE 共用 parseCondTree 递归下降，支持 OR / NOT / 括号
+// 条件组；纯 AND 场景保持历史平面表示，求值路径零回归。
 func (p *parser) parseWhenConds() (Where, error) {
 	var w Where
-	for {
-		c, err := p.parseCond()
-		if err != nil {
-			return w, err
-		}
-		w.Conds = append(w.Conds, c)
-		if p.cur().kind == tokKeyword && p.cur().text == "AND" {
-			p.next()
-			continue
-		}
-		break
+	node, err := p.parseCondTree(p.parseCond)
+	if err != nil {
+		return w, err
+	}
+	if node == nil {
+		return w, errf("expected condition after WHEN at %d", p.cur().pos)
+	}
+	w.setRoot(node)
+	if w.IsFlat() {
+		// 纯 AND：退化为历史表示（Root=nil，Conds=全部条件）。
+		w.Root = nil
 	}
 	return w, nil
 }

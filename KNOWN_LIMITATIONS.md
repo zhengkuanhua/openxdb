@@ -76,11 +76,11 @@
 - **查询缓存**：返回值随会话身份与当前库变化，含上述函数的 `SELECT` **不进入 M9 查询缓存**（缓存键只有规范化 SQL 文本，跨会话复用会串号）。
 - **建议**：以 `DATABASE()` 做库探测的 ORM/客户端可直接使用；需要「库是否已选中」的严格判定时，请改用 `SHOW TABLES` 的行为或应用层状态，不要依赖 `DATABASE() IS NULL`。
 
-### 1.10 条件表达式树（`WHERE` 逻辑组合）边界
+### 1.10 条件表达式树（`WHERE` / `HAVING` / `CASE WHEN` 逻辑组合）边界
 
-- **限制描述**：v2.1.3 W3 把 `WHERE` 从「全 `AND` 平面」升级为条件表达式树。`WHERE` 支持 `OR`、`NOT`、括号嵌套条件组，优先级 `NOT` > `AND` > `OR`，括号最高；支持 `IS NULL` / `IS NOT NULL`、前置 `NOT`，以及否定谓词形态 `NOT IN` / `NOT LIKE` / `NOT BETWEEN` / `NOT EXISTS`；`BETWEEN a AND b` 内部的 `AND` 属谓词自身，不参与布尔解析，可与外层 `AND` / `OR` 任意组合。求值按 SQL 三值逻辑：比较遇 `NULL` 得 `UNKNOWN`，`OR` / `AND` / `NOT` 按标准真值表传播，出口只在 `TRUE` 放行。纯 `AND` 条件仍以 `Where.Conds` 平面表示，行为与旧版一致；含 `OR` / `NOT` / 嵌套时 `Conds` 退化为叶子快照，仅供应遍历收集（子查询预计算、列引用收集、触发器/视图重写）使用，不再具备「合取式」语义。仍未覆盖：`HAVING` 与 `CASE WHEN` 分支条件只支持 `AND` 平面；`information_schema` 虚拟表条件含 `OR` / `NOT` 时显式报 `information_schema: OR/NOT conditions are not supported yet`；关联（correlated）子查询的外层列绑定未实现——`EXISTS` / `IN` 子查询可引用自身表，引用外层列仍解析失败；跨分片关联子查询不静默降级。
-- **影响**：非平面条件下的优化一律放弃——点查（`pkCondPlan`）、二级索引范围（`indexLookup`）、物化视图增量刷新、`EXPLAIN` 访问路径估算均退化为全表扫描 + 树求值，大表上 `OR` 的代价可能明显高于等价的 `AND` 组合；`EXPLAIN` 对非平面条件统一报全表扫描口径。视图 `WITH CHECK OPTION` 在定义含 `OR` / `NOT` 时按完整条件树校验（拷贝时叶子重新绑定到规范化后的条件副本），不会因条件树与叶子快照分离而放过越界写入；物化视图定义含 `OR` / `NOT` 时增量刷新把主键等值条件以 `AND` 节点并入条件树，不写入叶子快照。`information_schema` 与关联子查询的拒绝均为显式报错，不会静默返回错误行集。
-- **建议**：能用 `AND` 表达的谓词保持 `AND`（继续走点查 / 索引下推）；大表上需要 `OR` 时优先改成两次查询在应用层合并，或确认全表扫描代价可接受；`OR` 各分支即使都能命中同一索引列，当前版本仍退化为全表扫描。需要 `HAVING` 内 `OR` 时改写为子查询或视图在外层过滤。关联子查询改写为 `JOIN` 或两次查询（子查询内不要引用外层表列）。
+- **限制描述**：v2.1.3 W3 把 `WHERE` 从「全 `AND` 平面」升级为条件表达式树；W3 后续把同一套条件树解析与求值设施泛化复用到 `HAVING` 子句与 `CASE WHEN` 分支条件（条件树递归下降解析器抽为 `parseCondTree` 并按叶子解析器注入，`HAVING` 叶子由 `parseHavingCond` 解析、保留以聚合函数为左操作数的能力，`CASE WHEN` 叶子复用 `parseCond`）。`WHERE` 支持 `OR`、`NOT`、括号嵌套条件组，优先级 `NOT` > `AND` > `OR`，括号最高；支持 `IS NULL` / `IS NOT NULL`、前置 `NOT`，以及否定谓词形态 `NOT IN` / `NOT LIKE` / `NOT BETWEEN` / `NOT EXISTS`；`BETWEEN a AND b` 内部的 `AND` 属谓词自身，不参与布尔解析，可与外层 `AND` / `OR` 任意组合。求值按 SQL 三值逻辑：比较遇 `NULL` 得 `UNKNOWN`，`OR` / `AND` / `NOT` 按标准真值表传播，出口只在 `TRUE` 放行。纯 `AND` 条件仍以 `Where.Conds` 平面表示，行为与旧版一致；含 `OR` / `NOT` / 嵌套时 `Conds` 退化为叶子快照，仅供应遍历收集（子查询预计算、列引用收集、触发器/视图重写）使用，不再具备「合取式」语义。`HAVING` 与 `CASE WHEN` 分支条件现已同样支持 `OR` / `NOT` / 括号嵌套：`HAVING` 的逻辑节点在组级求值（`havingMatchWhere` / `havingMatchNode`，纯 `AND` 仍走历史短路循环、顺序不变），`CASE WHEN` 分支条件复用 `matchWhereRelCached` 的行级树求值（`evalCaseRel`）。需注意 `HAVING` 与 `CASE WHEN` 的单条件求值本身是二值语义（比较遇 `NULL` 视为「不成立」而非 `UNKNOWN`），其 `NOT` 按布尔取反：某行 `x` 为 `NULL` 时 `HAVING NOT (x > 1)` 为真，而等价 `WHERE NOT (x > 1)` 因 `UNKNOWN` 被过滤。仍未覆盖：`information_schema` 虚拟表条件含 `OR` / `NOT` 时显式报 `information_schema: OR/NOT conditions are not supported yet`；关联（correlated）子查询的外层列绑定未实现——`EXISTS` / `IN` 子查询可引用自身表，引用外层列仍解析失败；跨分片关联子查询不静默降级。
+- **影响**：非平面条件下的优化一律放弃——点查（`pkCondPlan`）、二级索引范围（`indexLookup`）、物化视图增量刷新、`EXPLAIN` 访问路径估算均退化为全表扫描 + 树求值，大表上 `OR` 的代价可能明显高于等价的 `AND` 组合；`EXPLAIN` 对非平面条件统一报全表扫描口径。视图 `WITH CHECK OPTION` 在定义含 `OR` / `NOT` 时按完整条件树校验（拷贝时叶子重新绑定到规范化后的条件副本），不会因条件树与叶子快照分离而放过越界写入；物化视图定义含 `OR` / `NOT` 时增量刷新把主键等值条件以 `AND` 节点并入条件树，不写入叶子快照。`information_schema` 与关联子查询的拒绝均为显式报错，不会静默返回错误行集。`HAVING` 与 `CASE WHEN` 的条件树不引入新的优化降级：二者本就不具备索引下推能力（`HAVING` 是聚合/组级过滤，`CASE WHEN` 是投影期逐行求值），非平面条件下每行多出的是节点遍历开销，量级与条件数同阶；无聚合 `HAVING`（等价行过滤）在非平面下同样逐行树求值，聚合调用检查提前到过滤前一次性扫描叶子快照，报错口径不变。
+- **建议**：能用 `AND` 表达的谓词保持 `AND`（继续走点查 / 索引下推）；大表上需要 `OR` 时优先改成两次查询在应用层合并，或确认全表扫描代价可接受；`OR` 各分支即使都能命中同一索引列，当前版本仍退化为全表扫描。需要 `HAVING` / `CASE WHEN` 内的 `OR` 时可直接书写，但若该列可为 `NULL` 且要求与 `WHERE` 一致的三值取反语义，请显式补 `IS NULL` 分支（如 `NOT (x > 1) OR x IS NULL`），不要依赖 `NOT` 自动吞掉 `NULL` 行。关联子查询改写为 `JOIN` 或两次查询（子查询内不要引用外层表列）。
 
 ## 2. 性能边界
 
@@ -282,6 +282,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-QRY-107 | `EXISTS` 关联子查询（有关联列时解析失败） | 1.1 | v2.1.3 | W3 |
 
 > v2.1.3 W3 落地状态（2026-12-02）：`TC-QRY-101` / `102` / `103` / `104` 已实现并通过 `pkg/sql` 条件树用例（`cond_tree_w3_test.go`），口径见 §1.10，可从 KNOWN 清单移出；`TC-QRY-107` 仅非关联 `EXISTS` 可用，关联列绑定仍未实现，继续保留 KNOWN。
+>
+> v2.1.3 W3 后续（2026-12-02）：`HAVING` 与 `CASE WHEN` 分支条件已由 `AND` 平面升级为条件表达式树，`TC-QRY-101` / `103` / `104` 的能力边界随之覆盖这两个位置，用例见 `cond_tree_w3_having_case_test.go`；`NULL` 相关差异（`HAVING` / `CASE WHEN` 的 `NOT` 为二值取反）已在 §1.10 显式记录。
 
 ### 7.3 M4 内置函数（13 条）
 
