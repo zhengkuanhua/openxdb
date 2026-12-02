@@ -319,7 +319,7 @@ func TestParseErrors(t *testing.T) {
 	e := newEngine(t)
 	mustErr(t, e, "SELEC * FROM x", "expected statement")
 	mustErr(t, e, "SELECT * FROM users WHERE", "expected")
-	mustErr(t, e, "CREATE TABLE bad (id FLOAT)", "unsupported column type")
+	mustErr(t, e, "CREATE TABLE bad (id GEOGRAPHY)", "unsupported column type")
 	mustErr(t, e, "INSERT INTO t VALUES (1, 2, 3)", "table not exists")
 }
 

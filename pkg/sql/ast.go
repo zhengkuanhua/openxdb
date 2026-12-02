@@ -23,7 +23,7 @@ func StrVal(s string) Value { return Value{Kind: "TEXT", S: s} }
 // ColumnDef 列定义。
 type ColumnDef struct {
 	Name          string
-	Type          string // INT | TEXT | DATE | DECIMAL | BLOB
+	Type          string // INT | TEXT | DATE | DECIMAL | BLOB（DDL 声明类型经 canonicalColumnType 归一到此五值，v2.1.4 W1）
 	Params        []int  // 类型精度参数：varchar(10)→[10]、decimal(12,2)→[12,2]（仅解析接受，不强制长度）
 	Scale         int    // DECIMAL 小数位（v1.12.0 高精度；decimal(p,s)→s，<=0 默认 4；非 DECIMAL 恒 0）
 	AutoIncrement bool   // AUTO_INCREMENT 列属性（v2.1.3 W2：缺省插入时由执行层分配自增值）

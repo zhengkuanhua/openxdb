@@ -55,7 +55,7 @@
 
 ### 1.7 SQL JSON 函数族边界
 
-- **限制描述**：v1.19.0 落地 8 个 JSON 标量函数——`JSON_VALID`、`JSON_EXTRACT`、`JSON_UNQUOTE`、`JSON_TYPE`、`JSON_LENGTH`、`JSON_OBJECT`、`JSON_ARRAY`、`JSON_SET`（函数名大小写不敏感），可在投影列（含算术与 `AS` 别名组合）、`WHERE` 条件、`UPDATE SET` 赋值、`CASE` 分支及函数实参嵌套位置使用，实参可为列引用、字面量与嵌套函数。路径语法为子集：根 `$`、成员 `.key`、引号成员 `$."key with space"`、数组下标 `[n]`（非负整数），**不支持**通配符 `*` / `[*]`、递归下降 `..`、过滤表达式与负数下标（`$[-1]` 报 `invalid array index`）。`JSON_SET` 为 copy-on-write 深拷贝写入，可替换既有键、追加缺失键、数组末尾追加与根替换，但中间层级已是标量时写入报错（不自动覆盖中间层），数组下标仅允许等于长度处追加（越界报 `out of range`）。非法 JSON 文本报 `invalid JSON text`、非法路径报 `invalid JSON path` 系列错误，**不静默返回 `NULL`**；`JSON_VALID` 例外——对任意（含非法）文本返回 `1` / `0`；`NULL` 实参按 SQL 语义传播为 `NULL`。结果类型仅使用既有 `TEXT` / `INT` / `NULL`：文档类结果（`JSON_EXTRACT` 的对象 / 数组 / 字符串、`JSON_OBJECT`、`JSON_ARRAY`、`JSON_SET`）为紧凑 JSON 文本（分隔符 `", "` / `": "`，字符串值带引号），数值类结果（`JSON_LENGTH`、`JSON_VALID`）为 `INT`，无 `BOOLEAN` / `DOUBLE` 结果类型——`JSON_TYPE` 以文本返回 `OBJECT` / `ARRAY` / `STRING` / `INTEGER` / `DOUBLE` / `BOOLEAN` / `NULL`。建表侧无独立 `JSON` 列类型（`CREATE TABLE ... j JSON` 报 `unsupported column type`），JSON 文档以 `TEXT` 列承载。
+- **限制描述**：v1.19.0 落地 8 个 JSON 标量函数——`JSON_VALID`、`JSON_EXTRACT`、`JSON_UNQUOTE`、`JSON_TYPE`、`JSON_LENGTH`、`JSON_OBJECT`、`JSON_ARRAY`、`JSON_SET`（函数名大小写不敏感），可在投影列（含算术与 `AS` 别名组合）、`WHERE` 条件、`UPDATE SET` 赋值、`CASE` 分支及函数实参嵌套位置使用，实参可为列引用、字面量与嵌套函数。路径语法为子集：根 `$`、成员 `.key`、引号成员 `$."key with space"`、数组下标 `[n]`（非负整数），**不支持**通配符 `*` / `[*]`、递归下降 `..`、过滤表达式与负数下标（`$[-1]` 报 `invalid array index`）。`JSON_SET` 为 copy-on-write 深拷贝写入，可替换既有键、追加缺失键、数组末尾追加与根替换，但中间层级已是标量时写入报错（不自动覆盖中间层），数组下标仅允许等于长度处追加（越界报 `out of range`）。非法 JSON 文本报 `invalid JSON text`、非法路径报 `invalid JSON path` 系列错误，**不静默返回 `NULL`**；`JSON_VALID` 例外——对任意（含非法）文本返回 `1` / `0`；`NULL` 实参按 SQL 语义传播为 `NULL`。结果类型仅使用既有 `TEXT` / `INT` / `NULL`：文档类结果（`JSON_EXTRACT` 的对象 / 数组 / 字符串、`JSON_OBJECT`、`JSON_ARRAY`、`JSON_SET`）为紧凑 JSON 文本（分隔符 `", "` / `": "`，字符串值带引号），数值类结果（`JSON_LENGTH`、`JSON_VALID`）为 `INT`，无 `BOOLEAN` / `DOUBLE` 结果类型——`JSON_TYPE` 以文本返回 `OBJECT` / `ARRAY` / `STRING` / `INTEGER` / `DOUBLE` / `BOOLEAN` / `NULL`。自 v2.1.4 W1 起建表侧接受 `JSON` 类型声明（`CREATE TABLE ... j JSON`），但声明归一为 `TEXT` 存储（见 1.12），JSON 文档仍以 `TEXT` 列承载，不做列级 JSON 校验。
 - **影响**：每个函数调用都在执行期对实参文本做一次**完整单遍解析**（`encoding/json` + `UseNumber`，保留数字原始字面量与对象键序，并校验值之后无多余内容），无计划期缓存、无路径预编译、无列级 JSON 索引，因此含 JSON 函数的查询开销与「行数 × 每行文档大小 × 函数调用次数」同阶；同一行内多次引用同一文档会重复解析（如 `JSON_EXTRACT` 与 `JSON_LENGTH` 并列时解析两次）。`JSON_SET` 每次写入完整重建文档并深拷贝，超大文档的更新成本随文档体积线性增长，`UPDATE` 逐行调用时按影响行数放大。`JSON_EXTRACT` 结果为文本，字符串值带引号（如 `"alice"`），与普通字符串列比较需先 `JSON_UNQUOTE`——`JSON_EXTRACT(doc, '$.name') = 'alice'` 为假，`JSON_UNQUOTE(JSON_EXTRACT(doc, '$.name')) = 'alice'` 为真；多路径并列时输出 JSON 数组（缺失路径以 `null` 占位），而非按首路径短路。文档合法性仅在实际求值时校验，`WHERE` 中未加 `JSON_VALID` 守卫时，遇到非 JSON 文本的行会直接报错中断整条查询（与 MySQL 行为一致），扫描顺序靠前的坏数据优先暴露。
 - **建议**：写入时用 `JSON_VALID` 做约束性校验（或应用层前置校验）；查询时对可能含脏数据的列显式加 `JSON_VALID(doc) = 1` 谓词限定后再取值，避免单行坏数据中断整条查询。需要按 JSON 字段做等值 / 范围过滤时，先 `JSON_UNQUOTE(JSON_EXTRACT(...))` 归一为文本再比较，或将该字段在写入时冗余为独立列并建索引（当前无 JSON 函数索引，无法索引下推过滤 JSON 路径）。大文档（数百 KB 以上）避免在逐行 `UPDATE` 中反复 `JSON_SET`，改为整篇替换一次写入，或把高频访问的键拆为独立列；单行内多路径取值优先用 `JSON_EXTRACT(doc, '$.a', '$.b')` 一次调用替代多次单路径调用，减少重复解析。
 
@@ -88,6 +88,12 @@
 - **影响**：自增计数器按表名而非「库 + 表」隔离，跨库同名表的自增列会共用一条计数器——只会跳号，不会分配出重复值（唯一性由主键/索引校验兜底）；进程重启后首次分配重新扫表取 `max+1`，不依赖持久化计数器，因此重启不会回落到历史值。同一行在 `INSERT` 路径中的缺省填充只执行一次（补齐为全列后再进入行处理），不因 `INSERT ... SELECT`、触发器快照等二次 `buildRow` 造成跳号。`SHOW CREATE TABLE` 回显 `AUTO_INCREMENT` 与 `DEFAULT <字面量>`；`information_schema.columns` 新增 `COLUMN_DEFAULT` 与 `EXTRA` 两列，`COLUMN_KEY` 在本列被唯一索引覆盖时报 `UNI`。
 - **建议**：需要严格连续无跳号请勿依赖 `AUTO_INCREMENT`（显式写入更大值、跨库同名表共享计数器都会造成空洞）；多列组合唯一约束请用表级 `UNIQUE KEY (a, b)`；需要动态表达式默认值（如 `DEFAULT (uuid())`）时在应用层显式写入；给存量表补列属性请走 `ALTER TABLE` 的已支持子集，`DEFAULT` / `UNIQUE` 待 `TC-DDL-110` 落地后再用。
 
+### 1.12 列类型白名单（MySQL 常用类型声明）边界
+
+- **限制描述**：v2.1.4 W1 把列类型声明从六种字面量（`INT` / `TEXT` / `STRING` / `DATE` / `DECIMAL` / `BLOB`）扩展为一套集中归一的别名白名单，`CREATE TABLE`、`ALTER TABLE ... ADD COLUMN`、`ALTER TABLE ... MODIFY` 三条解析路径共用同一份归一逻辑与同一套精度参数解析：`BIGINT` / `SMALLINT` / `TINYINT` / `MEDIUMINT` / `BOOLEAN` / `BOOL` → `INT`；`VARCHAR` / `CHAR` / `STRING` / `JSON` / `CLOB` → `TEXT`；`DATETIME` / `TIMESTAMP` → `DATE`；`FLOAT` / `DOUBLE` / `REAL` / `NUMERIC` → `DECIMAL`；`BINARY` / `VARBINARY` → `BLOB`，类型名大小写不敏感。精度参数 `(n)`、`(p,s)` 三路一致接受，`DECIMAL` 小数位仍受 `[0,12]` 校验。声明兼容**不等于**新增内核存储类型：归一后仍只有上述五种存储类型，`information_schema.columns.DATA_TYPE`、`SHOW CREATE TABLE` 回显与 CSV / JSON 导出均呈现**归一后的内核类型**，不保留原始 MySQL 类型名与显示宽度；`BIGINT` 不校验 64 位取值范围，`FLOAT` / `DOUBLE` 不按浮点存储而由 `DECIMAL` 定点承载（精度受 `maxDecScale` 约束），`DATETIME` 的时分秒在 `DATE` 存储中被截断为日期部分，`JSON` 列不在写入期校验文档合法性（仅在 JSON 函数求值时校验）。
+- **影响**：声明兼容降低 MySQL 语法迁移成本，但类型语义按内核能力降级——需要毫秒级时刻、浮点科学计数范围或超过 12 位小数的场景，写入后取值与 MySQL 不一致（时刻截断、浮点转定点舍入）；依赖 `COLUMN_TYPE` / `DATA_TYPE` 做类型反射的工具会看到归一后的类型而非原始声明。
+- **建议**：需精确保留时刻时用 `TEXT` 存 ISO 字符串（或冗余 `DATE` 列供范围过滤）；浮点列如需保证精度，直接声明 `DECIMAL(p,s)` 并显式指定小数位；`JSON` 列在应用层完成合法性校验，写入前用 `JSON_VALID` 断言；迁移上游 MySQL 表结构时按上述映射核对降级影响，不要假定类型名兼容即语义等价。
+- **修复记录**：本轮关闭 `TC-DDL-101`（`BIGINT`）、`TC-DDL-102`（`BOOLEAN`）、`TC-DDL-103`（`FLOAT`）、`TC-DDL-104`（`DOUBLE`）、`TC-DDL-105`（`DATETIME`）、`TC-DDL-106`（`JSON`）与 `TC-DDL-110`（`ALTER ... ADD COLUMN` 带长度路径未复用类型归一）；回归用例见 `pkg/sql/ddl_w1_type_test.go`（`TestTypeWhitelistCreate` / `TestTypeWhitelistRoundTrip` / `TestTypeWhitelistAlter` / `TestTypeWhitelistReject` / `TestTypeWhitelistCaseInsensitive`）。
 ## 2. 性能边界
 
 ### 2.1 协议/解析性能边界（v1.13.0 已落地 P1 并发处理；v1.14.0 落地 P0 只读并行 + P1 组提交定时窗口）
@@ -263,19 +269,20 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
-| TC-DDL-101 | `BIGINT` 类型白名单缺项 | 1.1 | v2.1.4 | W1 |
-| TC-DDL-102 | `BOOLEAN` 类型白名单缺项 | 1.1 | v2.1.4 | W1 |
-| TC-DDL-103 | `FLOAT` 类型白名单缺项 | 1.1 | v2.1.4 | W1 |
-| TC-DDL-104 | `DOUBLE` 类型白名单缺项 | 1.1 | v2.1.4 | W1 |
-| TC-DDL-105 | `DATETIME` 类型白名单缺项（现被归一到 `DATE`） | 1.1 / 1.4 | v2.1.4 | W1 |
-| TC-DDL-106 | `JSON` 类型白名单缺项 | 1.1 / 1.7 | v2.1.4 | W1 |
+| TC-DDL-101 | `BIGINT` 类型白名单缺项 | 1.12 | v2.1.4 | W1 |
+| TC-DDL-102 | `BOOLEAN` 类型白名单缺项 | 1.12 | v2.1.4 | W1 |
+| TC-DDL-103 | `FLOAT` 类型白名单缺项 | 1.12 | v2.1.4 | W1 |
+| TC-DDL-104 | `DOUBLE` 类型白名单缺项 | 1.12 | v2.1.4 | W1 |
+| TC-DDL-105 | `DATETIME` 类型白名单缺项（现被归一到 `DATE`） | 1.12 / 1.4 | v2.1.4 | W1 |
+| TC-DDL-106 | `JSON` 类型白名单缺项 | 1.12 / 1.7 | v2.1.4 | W1 |
 | TC-DDL-107 | `AUTO_INCREMENT` 列属性未接 | 1.1 | v2.1.3 | W2 |
 | TC-DDL-108 | 列级 `UNIQUE` 约束未接 / 唯一性校验未生效 | 1.1 / 6.2 | v2.1.3 | W2 |
 | TC-DDL-109 | 列级 `DEFAULT` 列属性未接 | 1.1 | v2.1.3 | W2 |
-| TC-DDL-110 | `ALTER TABLE ... ADD COLUMN` 带长度路径未复用类型归一 | 1.1 | v2.1.4 | W1 |
+| TC-DDL-110 | `ALTER TABLE ... ADD COLUMN` 带长度路径未复用类型归一 | 1.12 | v2.1.4 | W1 |
 | TC-DDL-111 | `DESCRIBE` 整条语句未实现 | 1.1 | v2.1.4 | W5 |
 
 > v2.1.3 W2 落地状态（2026-12-02）：`TC-DDL-107` / `108` / `109` 已实现（列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT`），并通过 `pkg/sql` 用例 `constraint_w2_test.go`，口径见 §1.11，可从 KNOWN 清单移出。
+> v2.1.4 W1 落地状态（2026-12-02）：`TC-DDL-101` ~ `106` 与 `TC-DDL-110` 已实现（类型声明集中归一 `canonicalColumnType`，`CREATE TABLE` / `ALTER ... ADD COLUMN` / `ALTER ... MODIFY` 三路复用，含 `(n)` / `(p,s)` 精度参数），并通过 `pkg/sql` 用例 `ddl_w1_type_test.go`，口径见 §1.12，可从 KNOWN 清单移出。
 
 ### 7.2 M3 查询能力（7 条）
 

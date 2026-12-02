@@ -365,8 +365,15 @@ func (p *parser) parseAlter() (Stmt, error) {
 			if err != nil {
 				return nil, err
 			}
+			ctyp, ok := canonicalColumnType(typ.text)
+			if !ok {
+				return nil, errf("unsupported column type %q at %d", typ.text, typ.pos)
+			}
 			s.Action = "ADD_COLUMN"
-			s.Column = ColumnDef{Name: col.text, Type: strings.ToUpper(typ.text)}
+			s.Column = ColumnDef{Name: col.text, Type: ctyp}
+			if err := p.parseColumnTypeParams(&s.Column); err != nil {
+				return nil, err
+			}
 			return s, nil
 		}
 		if p.cur().kind == tokKeyword && p.cur().text == "INDEX" {
@@ -464,55 +471,78 @@ func (p *parser) parseAlterModify(s *AlterTableStmt) (Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	typ := strings.ToUpper(typTok.text)
-	switch typ {
-	case "INTEGER":
-		typ = "INT"
-	case "VARCHAR", "CHAR":
-		typ = "TEXT"
-	case "TIMESTAMP":
-		typ = "DATE"
-	}
-	if typ != "INT" && typ != "TEXT" && typ != "STRING" &&
-		typ != "DATE" && typ != "DECIMAL" && typ != "BLOB" {
+	typ, ok := canonicalColumnType(typTok.text)
+	if !ok {
 		return nil, errf("unsupported column type %q at %d", typTok.text, typTok.pos)
 	}
-	if typ == "STRING" {
-		typ = "TEXT"
-	}
-	// 类型精度参数：varchar(10)/char(2)/decimal(12,2)/int(11)——解析接受，暂不强制长度约束
-	// v1.12.0 DECIMAL 高精度：decimal(p,s) 的 s 生效为列小数位。
-	if p.cur().kind == tokLParen {
-		p.next()
-		nTok, err := p.expect(tokNumber, "type precision")
-		if err != nil {
-			return nil, err
-		}
-		n, _ := parseInt10(nTok.text)
-		s.Column.Params = append(s.Column.Params, int(n))
-		if p.cur().kind == tokComma {
-			p.next()
-			mTok, err := p.expect(tokNumber, "type scale")
-			if err != nil {
-				return nil, err
-			}
-			m, _ := parseInt10(mTok.text)
-			s.Column.Params = append(s.Column.Params, int(m))
-			if typ == "DECIMAL" {
-				if m < 0 || m > maxDecScale {
-					return nil, errf("DECIMAL scale %d out of range [0,%d] at %d", m, maxDecScale, mTok.pos)
-				}
-				s.Column.Scale = int(m)
-			}
-		}
-		if _, err := p.expect(tokRParen, ")"); err != nil {
-			return nil, err
-		}
+	// 精度解析按 def.Type 判定 DECIMAL 小数位，故先落列类型再解析参数。
+	s.Column.Type = typ
+	if err := p.parseColumnTypeParams(&s.Column); err != nil {
+		return nil, err
 	}
 	s.Action = "MODIFY_COLUMN"
 	s.Col = col.text
 	s.NewType = typ
 	return s, nil
+}
+
+// canonicalColumnType 把 DDL 声明类型归一为内核存储类型（v2.1.4 W1 类型白名单）。
+// 归一目标仍为 INT/TEXT/DATE/DECIMAL/BLOB 五种存储类型，新纳入的类型按语义映射：
+//   BIGINT/SMALLINT/TINYINT/MEDIUMINT/BOOLEAN/BOOL -> INT
+//   VARCHAR/CHAR/STRING/JSON -> TEXT
+//   TIMESTAMP/DATETIME -> DATE（时分秒按 DATE 语义截断）
+//   FLOAT/DOUBLE/REAL/NUMERIC -> DECIMAL（小数位由 decimal(p,s) 或默认 4 位决定）
+//   BINARY/VARBINARY -> BLOB
+// 返回 false 表示该类型名不在白名单。
+func canonicalColumnType(raw string) (string, bool) {
+	switch strings.ToUpper(raw) {
+	case "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT", "BOOLEAN", "BOOL":
+		return "INT", true
+	case "TEXT", "STRING", "VARCHAR", "CHAR", "JSON", "CLOB":
+		return "TEXT", true
+	case "DATE", "TIMESTAMP", "DATETIME":
+		return "DATE", true
+	case "DECIMAL", "NUMERIC", "FLOAT", "DOUBLE", "REAL":
+		return "DECIMAL", true
+	case "BLOB", "BINARY", "VARBINARY":
+		return "BLOB", true
+	}
+	return "", false
+}
+
+// parseColumnTypeParams 解析列类型精度参数：varchar(10)/char(2)/decimal(12,2)/int(11)
+// ——解析接受、暂不强制长度约束；decimal(p,s) 的 s 写入 ColumnDef.Scale 并校验 [0,maxDecScale]。
+// v2.1.4 W1：CREATE TABLE / ALTER TABLE ADD COLUMN / ALTER TABLE MODIFY 三路共用同一套
+// 类型归一（canonicalColumnType）与精度解析，避免 ALTER 路径漏归一（TC-DDL-110）。
+func (p *parser) parseColumnTypeParams(def *ColumnDef) error {
+	if p.cur().kind != tokLParen {
+		return nil
+	}
+	p.next()
+	nTok, err := p.expect(tokNumber, "type precision")
+	if err != nil {
+		return err
+	}
+	n, _ := parseInt10(nTok.text)
+	def.Params = append(def.Params, int(n))
+	if p.cur().kind == tokComma {
+		p.next()
+		mTok, err := p.expect(tokNumber, "type scale")
+		if err != nil {
+			return err
+		}
+		m, _ := parseInt10(mTok.text)
+		def.Params = append(def.Params, int(m))
+		// v1.12.0 DECIMAL 高精度：decimal(p,s) 的 s 生效为列小数位。
+		if def.Type == "DECIMAL" {
+			if m < 0 || m > maxDecScale {
+				return errf("DECIMAL scale %d out of range [0,%d] at %d", m, maxDecScale, mTok.pos)
+			}
+			def.Scale = int(m)
+		}
+	}
+	_, err = p.expect(tokRParen, ")")
+	return err
 }
 
 // parseAlterUser ALTER USER '<name>' IDENTIFIED BY '<pwd>'（重置密码）。
@@ -1069,52 +1099,13 @@ func (p *parser) parseCreate() (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		typ := strings.ToUpper(typTok.text)
-		// TPC-C/MySQL DDL 兼容：INTEGER→INT、VARCHAR(n)/CHAR(n)→TEXT、TIMESTAMP→DATE
-		switch typ {
-		case "INTEGER":
-			typ = "INT"
-		case "VARCHAR", "CHAR":
-			typ = "TEXT"
-		case "TIMESTAMP":
-			typ = "DATE"
-		}
-		if typ != "INT" && typ != "TEXT" && typ != "STRING" &&
-			typ != "DATE" && typ != "DECIMAL" && typ != "BLOB" {
+		typ, ok := canonicalColumnType(typTok.text)
+		if !ok {
 			return nil, errf("unsupported column type %q at %d", typTok.text, typTok.pos)
 		}
-		if typ == "STRING" {
-			typ = "TEXT"
-		}
 		def := ColumnDef{Name: col.text, Type: typ}
-		// 类型精度参数：varchar(10)/char(2)/decimal(12,2)/int(11)——解析接受，暂不强制长度约束
-		if p.cur().kind == tokLParen {
-			p.next()
-			nTok, err := p.expect(tokNumber, "type precision")
-			if err != nil {
-				return nil, err
-			}
-			n, _ := parseInt10(nTok.text)
-			def.Params = append(def.Params, int(n))
-			if p.cur().kind == tokComma {
-				p.next()
-				mTok, err := p.expect(tokNumber, "type scale")
-				if err != nil {
-					return nil, err
-				}
-				m, _ := parseInt10(mTok.text)
-				def.Params = append(def.Params, int(m))
-				// v1.12.0 DECIMAL 高精度：decimal(p,s) 的 s 生效为列小数位。
-				if typ == "DECIMAL" {
-					if m < 0 || m > maxDecScale {
-						return nil, errf("DECIMAL scale %d out of range [0,%d] at %d", m, maxDecScale, mTok.pos)
-					}
-					def.Scale = int(m)
-				}
-			}
-			if _, err := p.expect(tokRParen, ")"); err != nil {
-				return nil, err
-			}
+		if err := p.parseColumnTypeParams(&def); err != nil {
+			return nil, err
 		}
 		stmt.Columns = append(stmt.Columns, def)
 		switch p.cur().kind {
