@@ -26,7 +26,14 @@ type ColumnDef struct {
 	Type          string // INT | TEXT | DATE | DECIMAL | BLOB
 	Params        []int  // 类型精度参数：varchar(10)→[10]、decimal(12,2)→[12,2]（仅解析接受，不强制长度）
 	Scale         int    // DECIMAL 小数位（v1.12.0 高精度；decimal(p,s)→s，<=0 默认 4；非 DECIMAL 恒 0）
-	AutoIncrement bool   // AUTO_INCREMENT 列属性（MySQL DDL 兼容，仅登记）
+	AutoIncrement bool   // AUTO_INCREMENT 列属性（v2.1.3 W2：缺省插入时由执行层分配自增值）
+	// Unique 列级 UNIQUE 约束（v2.1.3 W2）。建表时物化为唯一索引（Name=uniq_<col>），
+	// 唯一性校验与表级 UNIQUE KEY 复用同一套索引检查。
+	Unique bool `json:"unique,omitempty"`
+	// Default 列级 DEFAULT 字面量（v2.1.3 W2）。nil 表示未声明 DEFAULT，缺省插入
+	// 回退到列类型零值；非 nil 时 INSERT 省略该列直接取该默认值。
+	// DEFAULT NULL 因内核无 NULL 语义按未声明处理，保持零值兼容。
+	Default *Value `json:"default,omitempty"`
 }
 
 // Cond 过滤条件：col op value（AND 组合，M1 不支持 OR）。

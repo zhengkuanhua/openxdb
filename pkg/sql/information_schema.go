@@ -2,6 +2,7 @@ package sql
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -21,7 +22,7 @@ const infoSchemaPrefix = "information_schema."
 var infoSchemaTables = map[string][]string{
 	"schemata":   {"SCHEMA_NAME", "DEFAULT_CHARACTER_SET_NAME", "DEFAULT_COLLATION_NAME"},
 	"tables":     {"TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "TABLE_TYPE", "ENGINE", "ROW_COUNT"},
-	"columns":    {"TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION", "COLUMN_TYPE", "DATA_TYPE", "IS_NULLABLE", "COLUMN_KEY"},
+	"columns":    {"TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION", "COLUMN_TYPE", "DATA_TYPE", "IS_NULLABLE", "COLUMN_KEY", "COLUMN_DEFAULT", "EXTRA"},
 	"statistics": {"TABLE_NAME", "INDEX_NAME", "SEQ_IN_INDEX", "COLUMN_NAME", "NON_UNIQUE"},
 	"views":      {"TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION", "SECURITY_TYPE"},
 }
@@ -146,13 +147,34 @@ func buildInfoSchemaRows(t string, tabs []*TableMeta) [][]Value {
 				if colType == "" {
 					colType = "TEXT"
 				}
+				// COLUMN_KEY：主键 PRI 优先；被唯一索引覆盖的列记 UNI（v2.1.3 W2，
+				// 列级 UNIQUE 建表时已物化为唯一索引，此处与表级 UNIQUE 表现一致）。
 				key := ""
-				if c.Name == tab.PK {
+				if c.Name == tab.PK || (len(tab.PKCols) == 1 && tab.PKCols[0] == c.Name) {
 					key = "PRI"
+				} else {
+					for _, ix := range tab.Indexes {
+						if !ix.Unique {
+							continue
+						}
+						if ix.Col == c.Name || (len(ix.Cols) == 1 && ix.Cols[0] == c.Name) {
+							key = "UNI"
+							break
+						}
+					}
 				}
 				nullable := "YES"
 				if key == "PRI" {
 					nullable = "NO"
+				}
+				// COLUMN_DEFAULT / EXTRA：v2.1.3 W2 新增，暴露列级 DEFAULT 与自增属性。
+				colDefault := "NULL"
+				if c.Default != nil {
+					colDefault = infoSchemaDefaultText(*c.Default)
+				}
+				extra := ""
+				if c.AutoIncrement {
+					extra = "auto_increment"
 				}
 				rows = append(rows, []Value{
 					StrVal("default"),
@@ -163,6 +185,8 @@ func buildInfoSchemaRows(t string, tabs []*TableMeta) [][]Value {
 					StrVal(colType),
 					StrVal(nullable),
 					StrVal(key),
+					StrVal(colDefault),
+					StrVal(extra),
 				})
 			}
 		}
@@ -293,4 +317,23 @@ func compareInfoValues(a, b Value) int {
 		return 1
 	}
 	return 0
+}
+
+// infoSchemaDefaultText 把列级 DEFAULT 元数据渲染为 information_schema.columns
+// 的 COLUMN_DEFAULT 取值：字符串默认值不带引号（MySQL 口径），数值保持字面量，
+// CURRENT_TIMESTAMP 原样输出关键字（v2.1.3 W2）。
+func infoSchemaDefaultText(d Value) string {
+	switch d.Kind {
+	case "CURRENT_TIMESTAMP":
+		return "CURRENT_TIMESTAMP"
+	case "INT":
+		return strconv.FormatInt(d.I, 10)
+	case "DECIMAL":
+		if d.S != "" {
+			return d.S
+		}
+		return strconv.FormatInt(d.I, 10)
+	default:
+		return d.S
+	}
 }

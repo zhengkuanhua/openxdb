@@ -1138,147 +1138,178 @@ func (p *parser) parseCreate() (Stmt, error) {
 			}
 			return p.finishCreateTable(stmt)
 		default:
-			// M18-C：列级 NOT NULL（仅语法接受；可空性由主键决定）。NOT/NULL 未注册
-			// 关键字，按 tokIdent 或 tokKeyword 均接受。
-			if (p.cur().kind == tokIdent || p.cur().kind == tokKeyword) && strings.EqualFold(p.cur().text, "NOT") {
-				p.next()
-				if (p.cur().kind != tokIdent && p.cur().kind != tokKeyword) || !strings.EqualFold(p.cur().text, "NULL") {
-					return nil, errf("expected NULL after NOT at %d, got %q", p.cur().pos, p.cur().text)
-				}
-				p.next()
-				// 列尾属性：AUTO_INCREMENT / PRIMARY KEY（如 hist_id INTEGER NOT NULL AUTO_INCREMENT PRIMARY KEY）
-				for {
-					if p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "AUTO_INCREMENT") {
-						def.AutoIncrement = true
-						p.next()
-						continue
-					}
-					if p.cur().kind == tokKeyword && p.cur().text == "PRIMARY" {
-						if err := p.expectKeyword("PRIMARY"); err != nil {
-							return nil, err
-						}
-						if err := p.expectKeyword("KEY"); err != nil {
-							return nil, err
-						}
-						stmt.PK = col.text
-						continue
-					}
-					break
-				}
-				// 回写：列尾属性（AUTO_INCREMENT 等）修改的是局部 def 副本，
-				// 必须同步回 stmt.Columns 中的列定义，否则属性丢失。
-				stmt.Columns[len(stmt.Columns)-1] = def
-				switch p.cur().kind {
-				case tokComma:
-					p.next()
-					if p.isTableLevelStart() {
-						done, err := p.parseTableLevelTail(stmt)
-						if err != nil {
-							return nil, err
-						}
-						if done {
-							return p.finishCreateTable(stmt)
-						}
-						return nil, errf("expected ) at %d", p.cur().pos)
-					}
-					continue
-				case tokRParen:
-					p.next()
-					if stmt.PK == "" && len(stmt.Columns) > 0 {
-						stmt.PK = stmt.Columns[0].Name
-					}
-					return p.finishCreateTable(stmt)
-				default:
-					return nil, errf("expected , or ) at %d, got %q", p.cur().pos, p.cur().text)
-				}
+			// 列尾属性统一解析（v2.1.3 W2）：NOT NULL / NULL / AUTO_INCREMENT /
+			// PRIMARY KEY / UNIQUE [KEY] / DEFAULT <字面量> / REFERENCES ...，
+			// 以及仅语法接受的 COMMENT / COLLATE / CHARSET / ON UPDATE。
+			done, err := p.parseColumnTail(stmt, &def, col.text)
+			if err != nil {
+				return nil, err
 			}
-			// 列尾可选属性：AUTO_INCREMENT（不带 NOT NULL 时也可出现，可再接 PRIMARY KEY）
-			for p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "AUTO_INCREMENT") {
-				def.AutoIncrement = true
-				p.next()
-			}
-			if def.AutoIncrement {
-				// 回写：同上，AUTO_INCREMENT 修改的是局部副本，需同步回列定义。
-				stmt.Columns[len(stmt.Columns)-1] = def
-			}
-			// 列尾收尾：AUTO_INCREMENT 后直接是逗号或右括号（如 TPC-C bmsql_history 的
-			// hist_id INTEGER AUTO_INCREMENT, 下一列；不带 NOT NULL 也无行内主键）。
-			switch p.cur().kind {
-			case tokComma:
-				p.next()
-				if p.isTableLevelStart() {
-					done, err := p.parseTableLevelTail(stmt)
-					if err != nil {
-						return nil, err
-					}
-					if done {
-						return p.finishCreateTable(stmt)
-					}
-					return nil, errf("expected ) at %d", p.cur().pos)
-				}
-				continue
-			case tokRParen:
-				p.next()
-				if stmt.PK == "" && len(stmt.Columns) > 0 {
-					stmt.PK = stmt.Columns[0].Name
-				}
+			if done {
 				return p.finishCreateTable(stmt)
 			}
-			// 行内主键：id INT PRIMARY KEY（等价于将该列设为主键）
-			if p.cur().kind == tokKeyword && p.cur().text == "PRIMARY" {
-				if err := p.expectKeyword("PRIMARY"); err != nil {
-					return nil, err
-				}
-				if err := p.expectKeyword("KEY"); err != nil {
-					return nil, err
-				}
-				stmt.PK = col.text
-				switch p.cur().kind {
-				case tokComma:
-					p.next()
-					// 行内主键后仍可跟表级 PRIMARY KEY (col) / FOREIGN KEY 约束
-					if p.isTableLevelStart() {
-						done, err := p.parseTableLevelTail(stmt)
-						if err != nil {
-							return nil, err
-						}
-						if done {
-							return p.finishCreateTable(stmt)
-						}
-						return nil, errf("expected ) at %d", p.cur().pos)
-					}
-					continue
-				case tokRParen:
-					p.next()
-					return p.finishCreateTable(stmt)
-				default:
-					return nil, errf("expected , or ) at %d, got %q", p.cur().pos, p.cur().text)
-				}
-			}
-			// 列级外键：col TYPE REFERENCES parent (col) [ON DELETE CASCADE|RESTRICT]
-			if p.cur().kind == tokKeyword && p.cur().text == "REFERENCES" {
-				fk, err := p.parseRefClause(ForeignKey{Columns: []string{col.text}})
-				if err != nil {
-					return nil, err
-				}
-				stmt.ForeignKeys = append(stmt.ForeignKeys, fk)
-				switch p.cur().kind {
-				case tokComma:
-					p.next()
-					continue
-				case tokRParen:
-					p.next()
-					if stmt.PK == "" && len(stmt.Columns) > 0 {
-						stmt.PK = stmt.Columns[0].Name
-					}
-					return p.finishCreateTable(stmt)
-				default:
-					return nil, errf("expected , or ) at %d, got %q", p.cur().pos, p.cur().text)
-				}
-			}
-			return nil, errf("expected , or ) at %d, got %q", p.cur().pos, p.cur().text)
+			continue
 		}
 	}
+}
+
+// wordIs 判断当前 token 是否为指定单词（标识符与关键字均大小写不敏感匹配）。
+func (p *parser) wordIs(w string) bool {
+	k := p.cur().kind
+	if k != tokIdent && k != tokKeyword {
+		return false
+	}
+	return strings.EqualFold(p.cur().text, w)
+}
+
+// parseColumnTail 解析列定义尾部属性，直到列分隔符（逗号或右括号）。
+// 返回 done=true 表示整条 CREATE TABLE 已收尾（右括号已消费），调用方直接
+// finishCreateTable；done=false 表示当前列结束，外层继续解析下一列。
+//
+// v2.1.3 W2：把原先散落的三段"列尾属性 + 收尾"逻辑收敛到一处，并新增列级
+// UNIQUE 与 DEFAULT，避免每加一个属性都要复制一段逗号/右括号/表级约束处理。
+func (p *parser) parseColumnTail(stmt *CreateTableStmt, def *ColumnDef, colName string) (bool, error) {
+	for p.cur().kind != tokComma && p.cur().kind != tokRParen {
+		switch {
+		case p.wordIs("NOT"):
+			p.next()
+			if !p.wordIs("NULL") {
+				return false, errf("expected NULL after NOT at %d, got %q", p.cur().pos, p.cur().text)
+			}
+			p.next()
+		case p.wordIs("NULL"):
+			// 显式可空：内核无 NULL 语义，仅语法接受（可空性由主键决定）。
+			p.next()
+		case p.wordIs("AUTO_INCREMENT"):
+			def.AutoIncrement = true
+			p.next()
+		case p.wordIs("PRIMARY"):
+			if err := p.expectKeyword("PRIMARY"); err != nil {
+				return false, err
+			}
+			if err := p.expectKeyword("KEY"); err != nil {
+				return false, err
+			}
+			stmt.PK = colName
+		case p.wordIs("UNIQUE"):
+			// 列级 UNIQUE [KEY]：建表时物化为唯一索引（v2.1.3 W2）。
+			def.Unique = true
+			p.next()
+			if p.wordIs("KEY") {
+				p.next()
+			}
+		case p.wordIs("DEFAULT"):
+			p.next()
+			v, err := p.parseColumnDefault()
+			if err != nil {
+				return false, err
+			}
+			def.Default = v
+		case p.wordIs("REFERENCES"):
+			fk, err := p.parseRefClause(ForeignKey{Columns: []string{colName}})
+			if err != nil {
+				return false, err
+			}
+			stmt.ForeignKeys = append(stmt.ForeignKeys, fk)
+		case p.wordIs("COMMENT"):
+			p.next()
+			if _, err := p.expect(tokString, "column comment"); err != nil {
+				return false, err
+			}
+		case p.wordIs("COLLATE") || p.wordIs("CHARSET"):
+			p.next()
+			if _, err := p.expectName("charset or collation name"); err != nil {
+				return false, err
+			}
+		case p.wordIs("ON"):
+			// ON UPDATE CURRENT_TIMESTAMP：仅语法接受（自动更新时间戳未实现）。
+			p.next()
+			if _, err := p.expectName("ON UPDATE clause"); err != nil {
+				return false, err
+			}
+			for !p.wordIs("CURRENT_TIMESTAMP") && p.cur().kind != tokComma && p.cur().kind != tokRParen {
+				p.next()
+			}
+			if p.wordIs("CURRENT_TIMESTAMP") {
+				p.next()
+				if p.cur().kind == tokLParen {
+					p.next()
+					if _, err := p.expect(tokRParen, ")"); err != nil {
+						return false, err
+					}
+				}
+			}
+		default:
+			return false, errf("expected , or ) at %d, got %q", p.cur().pos, p.cur().text)
+		}
+	}
+	// 回写：属性修改的是局部 def 副本，必须同步回 stmt.Columns 末尾列定义。
+	stmt.Columns[len(stmt.Columns)-1] = *def
+	switch p.cur().kind {
+	case tokComma:
+		p.next()
+		if p.isTableLevelStart() {
+			done, err := p.parseTableLevelTail(stmt)
+			if err != nil {
+				return false, err
+			}
+			if done {
+				return true, nil
+			}
+			return false, errf("expected ) at %d", p.cur().pos)
+		}
+		return false, nil
+	case tokRParen:
+		p.next()
+		if stmt.PK == "" && len(stmt.Columns) > 0 {
+			stmt.PK = stmt.Columns[0].Name
+		}
+		return true, nil
+	}
+	return false, errf("expected , or ) at %d, got %q", p.cur().pos, p.cur().text)
+}
+
+// parseColumnDefault 解析 DEFAULT 后的默认值：字面量（整数/小数/字符串）、
+// CURRENT_TIMESTAMP[(n)] 与 DEFAULT NULL。表达式默认值 DEFAULT (expr) 暂不
+// 支持，跳过括号内容按"未声明"处理；返回 nil 表示该列无显式默认值。
+func (p *parser) parseColumnDefault() (*Value, error) {
+	if p.cur().kind == tokLParen {
+		depth := 0
+		for {
+			switch p.cur().kind {
+			case tokLParen:
+				depth++
+			case tokRParen:
+				depth--
+			case tokEOF:
+				return nil, errf("unterminated DEFAULT expression at %d", p.cur().pos)
+			}
+			p.next()
+			if depth == 0 {
+				return nil, nil
+			}
+		}
+	}
+	if p.wordIs("CURRENT_TIMESTAMP") || p.wordIs("NOW") {
+		p.next()
+		if p.cur().kind == tokLParen {
+			p.next()
+			if _, err := p.expect(tokRParen, ")"); err != nil {
+				return nil, err
+			}
+		}
+		// 求值时机在插入缺省填充（buildRow），避免建表时刻固化时间。
+		return &Value{Kind: "CURRENT_TIMESTAMP"}, nil
+	}
+	v, err := p.parseValue()
+	if err != nil {
+		return nil, err
+	}
+	if v.Kind == "NULL" {
+		// 内核无 NULL 语义：DEFAULT NULL 等价于未声明，缺省插入回退类型零值。
+		return nil, nil
+	}
+	return &v, nil
 }
 
 // parseCreateUser CREATE USER '<name>' IDENTIFIED BY '<pwd>'。

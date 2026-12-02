@@ -82,6 +82,12 @@
 - **影响**：非平面条件下的优化一律放弃——点查（`pkCondPlan`）、二级索引范围（`indexLookup`）、物化视图增量刷新、`EXPLAIN` 访问路径估算均退化为全表扫描 + 树求值，大表上 `OR` 的代价可能明显高于等价的 `AND` 组合；`EXPLAIN` 对非平面条件统一报全表扫描口径。视图 `WITH CHECK OPTION` 在定义含 `OR` / `NOT` 时按完整条件树校验（拷贝时叶子重新绑定到规范化后的条件副本），不会因条件树与叶子快照分离而放过越界写入；物化视图定义含 `OR` / `NOT` 时增量刷新把主键等值条件以 `AND` 节点并入条件树，不写入叶子快照。`information_schema` 与关联子查询的拒绝均为显式报错，不会静默返回错误行集。`HAVING` 与 `CASE WHEN` 的条件树不引入新的优化降级：二者本就不具备索引下推能力（`HAVING` 是聚合/组级过滤，`CASE WHEN` 是投影期逐行求值），非平面条件下每行多出的是节点遍历开销，量级与条件数同阶；无聚合 `HAVING`（等价行过滤）在非平面下同样逐行树求值，聚合调用检查提前到过滤前一次性扫描叶子快照，报错口径不变。
 - **建议**：能用 `AND` 表达的谓词保持 `AND`（继续走点查 / 索引下推）；大表上需要 `OR` 时优先改成两次查询在应用层合并，或确认全表扫描代价可接受；`OR` 各分支即使都能命中同一索引列，当前版本仍退化为全表扫描。需要 `HAVING` / `CASE WHEN` 内的 `OR` 时可直接书写，但若该列可为 `NULL` 且要求与 `WHERE` 一致的三值取反语义，请显式补 `IS NULL` 分支（如 `NOT (x > 1) OR x IS NULL`），不要依赖 `NOT` 自动吞掉 `NULL` 行。关联子查询改写为 `JOIN` 或两次查询（子查询内不要引用外层表列）。
 
+### 1.11 列级约束与列属性（`AUTO_INCREMENT` / `UNIQUE` / `DEFAULT`）边界
+
+- **限制描述**：v2.1.3 W2 补齐 `CREATE TABLE` 列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT` 三项列属性。列尾属性统一由 `parseColumnTail` 解析，支持 `NOT NULL` / `NULL` / `AUTO_INCREMENT` / `PRIMARY KEY` / `UNIQUE [KEY]` / `DEFAULT <字面量>` / `REFERENCES` / `COMMENT` / `COLLATE|CHARSET` / `ON UPDATE`，可任意串联、顺序不限。`DEFAULT` 接受数字、字符串、`NULL`（等同未声明，缺省仍按类型零值）、`CURRENT_TIMESTAMP[(n)]` / `NOW()`（插入期求值为当前时间）；`DEFAULT (expr)` 形式跳过括号内容并按「未声明」处理。列级 `UNIQUE` 在建表时物化为唯一索引 `uniq_<col>`（重名自动加数字后缀，已有覆盖同列的唯一索引则跳过），唯一性校验与索引维护完全复用既有 `IndexMeta.Unique` 路径。缺省列填充优先级为 `AUTO_INCREMENT` → `DEFAULT` → 类型零值，`DEFAULT` 只在插入语句未提供该列时生效。`AUTO_INCREMENT` 首次分配时扫表取该列 `max+1` 作为初值，此后进程内内存计数器单调递增，显式写入更大值时推进计数器，避免后续回落到已占用值。仍未覆盖：自增仅支持单列且只在缺省插入时分配（显式写 0 / 负值按显式值落盘）；`DEFAULT` 不支持任意表达式与函数（`CURRENT_TIMESTAMP` / `NOW()` 除外）；`ALTER TABLE ... ADD COLUMN` 暂不接 `DEFAULT` / `UNIQUE` 列属性（见 `TC-DDL-110`）；自增计数器键为「表名 + 列名」不含库名，跨库同名表共享同一计数器。
+- **影响**：自增计数器按表名而非「库 + 表」隔离，跨库同名表的自增列会共用一条计数器——只会跳号，不会分配出重复值（唯一性由主键/索引校验兜底）；进程重启后首次分配重新扫表取 `max+1`，不依赖持久化计数器，因此重启不会回落到历史值。同一行在 `INSERT` 路径中的缺省填充只执行一次（补齐为全列后再进入行处理），不因 `INSERT ... SELECT`、触发器快照等二次 `buildRow` 造成跳号。`SHOW CREATE TABLE` 回显 `AUTO_INCREMENT` 与 `DEFAULT <字面量>`；`information_schema.columns` 新增 `COLUMN_DEFAULT` 与 `EXTRA` 两列，`COLUMN_KEY` 在本列被唯一索引覆盖时报 `UNI`。
+- **建议**：需要严格连续无跳号请勿依赖 `AUTO_INCREMENT`（显式写入更大值、跨库同名表共享计数器都会造成空洞）；多列组合唯一约束请用表级 `UNIQUE KEY (a, b)`；需要动态表达式默认值（如 `DEFAULT (uuid())`）时在应用层显式写入；给存量表补列属性请走 `ALTER TABLE` 的已支持子集，`DEFAULT` / `UNIQUE` 待 `TC-DDL-110` 落地后再用。
+
 ## 2. 性能边界
 
 ### 2.1 协议/解析性能边界（v1.13.0 已落地 P1 并发处理；v1.14.0 落地 P0 只读并行 + P1 组提交定时窗口）
@@ -269,6 +275,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-DDL-110 | `ALTER TABLE ... ADD COLUMN` 带长度路径未复用类型归一 | 1.1 | v2.1.4 | W1 |
 | TC-DDL-111 | `DESCRIBE` 整条语句未实现 | 1.1 | v2.1.4 | W5 |
 
+> v2.1.3 W2 落地状态（2026-12-02）：`TC-DDL-107` / `108` / `109` 已实现（列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT`），并通过 `pkg/sql` 用例 `constraint_w2_test.go`，口径见 §1.11，可从 KNOWN 清单移出。
+
 ### 7.2 M3 查询能力（7 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
@@ -328,7 +336,7 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 | 用例 ID | 现象 | 对应条目 | 处置 |
 | --- | --- | --- | --- |
-| TC-ERR-002 | 唯一索引未拦截重复值 | 6.2 | v2.1.3 随 W2 一并复核关闭；源码与探针实测已生效，剩余动作是旧套件复跑确认 |
+| TC-ERR-002 | 唯一索引未拦截重复值 | 6.2 | v2.1.3 W2 已复核关闭：唯一性校验生效，表级 `UNIQUE (col)` 与列级 `UNIQUE` 均拦截重复值（`constraint_w2_test.go` 覆盖），`pkg/sql` 全量用例通过 |
 | TC-MDB-003 | 不同库可建同名表被判 FAIL | 6.1 | v2.1.2 已修复，属套件断言滞后；随 W0 修正套件后转 PASS |
 | TC-MDB-004 | 新库内 `SHOW TABLES` 为空被判 FAIL | 6.1 | 同上 |
 

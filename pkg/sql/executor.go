@@ -1865,7 +1865,8 @@ func (e *Executor) execCreateTable(sess *Session, s *CreateTableStmt) (*Result, 
 	if s.PK == "" && len(s.Columns) > 0 {
 		s.PK = s.Columns[0].Name
 	}
-	meta := &TableMeta{ID: nextTableID(tabs), Name: s.Name, DB: db, Columns: s.Columns, PK: s.PK, PKCols: s.PKCols, ForeignKeys: s.ForeignKeys, Indexes: s.Indexes}
+	// v2.1.3 W2：列级 UNIQUE 约束在建表时物化为唯一索引（与表级 UNIQUE KEY 同路径校验）。
+	meta := &TableMeta{ID: nextTableID(tabs), Name: s.Name, DB: db, Columns: s.Columns, PK: s.PK, PKCols: s.PKCols, ForeignKeys: s.ForeignKeys, Indexes: appendColumnUniqueIndexes(s.Indexes, s.Columns)}
 	// M9 外键：建表时校验引用关系（父表存在/列存在/引用主键/类型兼容）
 	if err := validateForeignKeys(tabs, meta); err != nil {
 		return nil, err
@@ -2895,7 +2896,17 @@ func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 			return nil, err
 		}
 		for _, row := range res.Rows {
-			rops, aff, err := e.insertRowUpsertOpsHook(sess, tx, tabs, meta, s.Columns, row, s.OnDup, s.Replace, &pending, beforeHook, s.viewCheck)
+			// v2.1.3 W2：含列级 DEFAULT / AUTO_INCREMENT 的表先补齐缺省列，再以全列形式进入
+			// 行处理，避免同一行两次 buildRow 造成自增值跳号。
+			inCols, inRow := s.Columns, row
+			if tableHasImplicitFill(meta) {
+				filled, ferr := e.buildRow(meta, s.Columns, row, tx)
+				if ferr != nil {
+					return nil, ferr
+				}
+				inCols, inRow = allColumnNames(meta), filled
+			}
+			rops, aff, err := e.insertRowUpsertOpsHook(sess, tx, tabs, meta, inCols, inRow, s.OnDup, s.Replace, &pending, beforeHook, s.viewCheck)
 			if err != nil {
 				return nil, err
 			}
@@ -2909,7 +2920,7 @@ func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 					finalVals = beforeHook.last
 					beforeHook.applied = false
 				} else {
-					vals, verr := e.buildRow(meta, s.Columns, row, tx)
+					vals, verr := e.buildRow(meta, inCols, inRow, tx)
 					if verr != nil {
 						return nil, verr
 					}
@@ -2929,7 +2940,16 @@ func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 		}
 	} else {
 		for _, row := range s.Rows {
-			rops, aff, err := e.insertRowUpsertOpsHook(sess, tx, tabs, meta, s.Columns, row, s.OnDup, s.Replace, &pending, beforeHook, s.viewCheck)
+			// 同上：缺省列一次性补齐后再进入行处理。
+			inCols, inRow := s.Columns, row
+			if tableHasImplicitFill(meta) {
+				filled, ferr := e.buildRow(meta, s.Columns, row, tx)
+				if ferr != nil {
+					return nil, ferr
+				}
+				inCols, inRow = allColumnNames(meta), filled
+			}
+			rops, aff, err := e.insertRowUpsertOpsHook(sess, tx, tabs, meta, inCols, inRow, s.OnDup, s.Replace, &pending, beforeHook, s.viewCheck)
 			if err != nil {
 				return nil, err
 			}
@@ -2943,7 +2963,7 @@ func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 					finalVals = beforeHook.last
 					beforeHook.applied = false
 				} else {
-					vals, verr := e.buildRow(meta, s.Columns, row, tx)
+					vals, verr := e.buildRow(meta, inCols, inRow, tx)
 					if verr != nil {
 						return nil, verr
 					}
@@ -6923,7 +6943,12 @@ func (e *Executor) buildRow(meta *TableMeta, cols []string, vals []Value, tx txn
 		}
 		out := make([]Value, len(vals))
 		copy(out, vals)
-		return e.coerceRow(meta, out)
+		row, err := e.coerceRow(meta, out)
+		if err != nil {
+			return nil, err
+		}
+		e.bumpAutoInc(meta, row)
+		return row, nil
 	}
 	if len(cols) != len(vals) {
 		return nil, &SQLError{Msg: "column count mismatch"}
@@ -6940,21 +6965,149 @@ func (e *Executor) buildRow(meta *TableMeta, cols []string, vals []Value, tx txn
 	}
 	for i, f := range filled {
 		if !f {
-			// AUTO_INCREMENT 列缺省时分配自增值（MySQL 语义，TPC-C history.hist_id
-			// 依赖此行为）；普通列用类型默认值（INT→0、DECIMAL→0、TEXT→''、
-			// DATE→当前时间、BLOB→空字节）。
+			// 缺省列填充优先级（v2.1.3 W2）：AUTO_INCREMENT 分配自增值（MySQL 语义，
+			// TPC-C history.hist_id 依赖此行为）→ 列级 DEFAULT 字面量 → 列类型零值
+			// （INT→0、DECIMAL→0、TEXT→''、DATE→当前时间、BLOB→空字节）。
 			if meta.Columns[i].AutoIncrement {
 				id, err := e.autoIncValue(meta, meta.Columns[i].Name, tx)
 				if err != nil {
 					return nil, err
 				}
 				out[i] = IntVal(id)
+			} else if d := meta.Columns[i].Default; d != nil {
+				out[i] = resolveDefaultValue(*d)
 			} else {
 				out[i] = defaultColumnValue(meta.Columns[i])
 			}
 		}
 	}
-	return e.coerceRow(meta, out)
+	row, err := e.coerceRow(meta, out)
+	if err != nil {
+		return nil, err
+	}
+	e.bumpAutoInc(meta, row)
+	return row, nil
+}
+
+// tableHasImplicitFill 判断表是否存在需要在插入期自动补齐的列
+// （列级 DEFAULT 或 AUTO_INCREMENT），无此类列时 INSERT 走原路径零额外开销。
+func tableHasImplicitFill(meta *TableMeta) bool {
+	for i := range meta.Columns {
+		if meta.Columns[i].AutoIncrement || meta.Columns[i].Default != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// allColumnNames 按表定义顺序返回全部列名，用于把已补齐的完整行按全列形式
+// 交给行处理逻辑（此时不会再触发缺省列填充）。
+func allColumnNames(meta *TableMeta) []string {
+	out := make([]string, len(meta.Columns))
+	for i := range meta.Columns {
+		out[i] = meta.Columns[i].Name
+	}
+	return out
+}
+
+// resolveDefaultValue 把列级 DEFAULT 元数据转成实际行值（v2.1.3 W2）。
+// CURRENT_TIMESTAMP 在插入时刻求值，避免建表时刻固化时间；其余字面量按原样回填，
+// 类型强制交由后续 coerceRow 统一处理。
+func resolveDefaultValue(d Value) Value {
+	if d.Kind == "CURRENT_TIMESTAMP" {
+		return Value{Kind: "DATE", S: time.Now().Format("2006-01-02 15:04:05")}
+	}
+	return d
+}
+
+// formatDefaultLiteral 把列级 DEFAULT 元数据回放为 SHOW CREATE TABLE 文本。
+func formatDefaultLiteral(d Value) string {
+	switch d.Kind {
+	case "CURRENT_TIMESTAMP":
+		return "CURRENT_TIMESTAMP"
+	case "INT":
+		return strconv.FormatInt(d.I, 10)
+	case "DECIMAL":
+		if d.S != "" {
+			return d.S
+		}
+		return strconv.FormatInt(d.I, 10)
+	default:
+		return "'" + strings.ReplaceAll(d.S, "'", "''") + "'"
+	}
+}
+
+// uniqueYesNo 把索引唯一性渲染为 MySQL SHOW INDEX 的 Unique 列取值（大写 YES/NO）。
+func uniqueYesNo(b bool) string {
+	if b {
+		return "YES"
+	}
+	return "NO"
+}
+
+// appendColumnUniqueIndexes 把列级 UNIQUE 约束物化为唯一索引（v2.1.3 W2）。
+// 列级 UNIQUE 与表级 UNIQUE KEY 语义一致，共用插入期唯一性校验与索引维护；
+// 索引名取 uniq_<col>，与已有索引重名时追加数字后缀保证全局唯一。
+// 若已有覆盖同一列的唯一索引（如同时写了列级 UNIQUE 与表级 UNIQUE(col)）则跳过。
+func appendColumnUniqueIndexes(idx []IndexMeta, cols []ColumnDef) []IndexMeta {
+	if len(cols) == 0 {
+		return idx
+	}
+	used := make(map[string]bool, len(idx))
+	nextID := uint64(1)
+	for _, in := range idx {
+		used[in.Name] = true
+		if in.ID >= nextID {
+			nextID = in.ID + 1
+		}
+	}
+	out := idx
+	for _, c := range cols {
+		if !c.Unique {
+			continue
+		}
+		dup := false
+		for _, in := range out {
+			if !in.Unique {
+				continue
+			}
+			if in.Col == c.Name || (len(in.Cols) == 1 && in.Cols[0] == c.Name) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		name := "uniq_" + c.Name
+		for used[name] {
+			name = "uniq_" + c.Name + "_" + strconv.FormatUint(nextID, 10)
+			nextID++
+		}
+		used[name] = true
+		out = append(out, IndexMeta{ID: nextID, Name: name, Col: c.Name, Cols: []string{c.Name}, Unique: true})
+		nextID++
+	}
+	return out
+}
+
+// bumpAutoInc 在显式写入 AUTO_INCREMENT 列更高值时推进内存计数器（v2.1.3 W2），
+// 避免后续缺省插入回落到已被占用的值导致主键/唯一键冲突。
+func (e *Executor) bumpAutoInc(meta *TableMeta, row []Value) {
+	for i, c := range meta.Columns {
+		if !c.AutoIncrement || i >= len(row) || row[i].Kind != "INT" {
+			continue
+		}
+		key := meta.Name + "\x00" + c.Name
+		e.autoIncMu.Lock()
+		if e.autoIncNext == nil {
+			e.autoIncNext = make(map[string]int64)
+		}
+		if v := row[i].I + 1; v > e.autoIncNext[key] {
+			e.autoIncNext[key] = v
+		}
+		e.autoIncMu.Unlock()
+	}
 }
 
 // autoIncValue 分配 AUTO_INCREMENT 列的下一个值。首次遇到该表列时扫现有数据
@@ -8349,7 +8502,7 @@ func (e *Executor) execShowIndex(sess *Session, s *ShowIndexStmt) (*Result, erro
 			StrVal(in.Name),
 			StrVal(in.Col),
 			IntVal(int64(in.ID)),
-			StrVal("NO"),
+			StrVal(uniqueYesNo(in.Unique)),
 		})
 	}
 	return res, nil
@@ -8397,6 +8550,10 @@ func buildCreateTableSQL(meta *TableMeta) string {
 		}
 		if c.AutoIncrement {
 			line += " AUTO_INCREMENT"
+		}
+		// v2.1.3 W2：列级 DEFAULT 原样回放（CURRENT_TIMESTAMP 走关键字形式）。
+		if c.Default != nil {
+			line += " DEFAULT " + formatDefaultLiteral(*c.Default)
 		}
 		lines = append(lines, line)
 	}
