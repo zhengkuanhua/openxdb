@@ -8,14 +8,14 @@ package version
 
 // Version OpenXDB 当前发布版本号（发版唯一改动点）。
 // v2.1.0 已发布（韧性/一致性收敛线：H1~H8 与 D1~D5，库目录跨节点同步、SHOW 兼容补齐、
-// HA 隔离与自愈）；当前 v2.1.1 为 v2.1.0 遗留项收敛线（首条 D1-R 周期性 catalog 全局对齐，
-// 解决节点短重启不补齐历史库目录），发版前须与 tag 一致；握手串与 select version()
-// 随常量派生，无需另改。
-const Version = "v2.1.1"
+// HA 隔离与自愈）；v2.1.1 未单独发版，其内容（D1-R 周期性 catalog 全局对齐）与本版
+// D1-R-1 删除墓碑与权威裁决、D1-R-2 入向目录拉取合并为 v2.1.2 一次交付，
+// 发版前须与 tag 一致；握手串与 select version() 随常量派生，无需另改。
+const Version = "v2.1.2"
 
 // MySQLServerPrefix MySQL 兼容版本串前缀（mysql CLI 依赖该前缀识别服务端版本）。
 const MySQLServerPrefix = "8.0.36-OpenXDB "
 
-// ServerVersion 服务器版本串：8.0.36-OpenXDB v2.1.1。
+// ServerVersion 服务器版本串：8.0.36-OpenXDB v2.1.2。
 // 握手包与 select version() 共用该串，保证两处口径恒定一致。
 const ServerVersion = MySQLServerPrefix + Version

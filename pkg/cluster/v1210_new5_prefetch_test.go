@@ -286,11 +286,6 @@ func TestNew5ConcurrentGetNoDup(t *testing.T) {
 		wg    sync.WaitGroup
 		fatal error
 	)
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -311,6 +306,13 @@ func TestNew5ConcurrentGetNoDup(t *testing.T) {
 			}
 		}()
 	}
+	// wg.Add 全部登记之后再启动等待者：先 Wait 后 Add 属于 WaitGroup 误用，
+	// race 检测器会报 WaitGroup 内部字段竞争，且可能在 worker 起来前就 close(done)。
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):

@@ -94,7 +94,9 @@ func TestBinlogSubscriberBuild(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "examples", "binlog_subscriber.go")); err != nil {
 		t.Fatalf("examples/binlog_subscriber.go missing: %v", err)
 	}
-	cmd := exec.Command("go", "-C", root, "build", "./examples/...")
+	// go1.22+ 对单个 main 包的 ./examples/... 会尝试把二进制落盘为 ./examples，
+	// 与同名目录冲突；输出到 os.DevNull 只验证可编译性。
+	cmd := exec.Command("go", "-C", root, "build", "-o", os.DevNull, "./examples/...")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build ./examples/...: %v\n%s", err, string(out))
 	}

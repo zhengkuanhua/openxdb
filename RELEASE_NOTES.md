@@ -1,3 +1,56 @@
+# OpenXDB v2.1.2 Release Notes
+
+发布日期：2026-12-02（`v2.1.1` 未单独打标发版，其内容并入本版；tag 与双远端推送核验在发版收尾流程中执行）
+
+## 版本口径
+
+承接 v2.0.9。**`v2.1.1` 未单独发版**——其唯一内容项（D1-R 周期性 catalog 全局对齐）与本版两项 catalog 一致性修复同批交付，因此本版是 `v2.0.9..v2.1.2` 区间的汇总发布，只保留一条发布说明，不拆号、不另立 v2.1.1 条目。
+
+本版范围严格限定在 catalog 一致性：**不加新功能**，不改 D1 / D2 / D3 / D5 已发布的语句语法与行为，不改 `ha_quorum` 默认值，不引入 raft / 一致性日志复制。
+
+## 版本亮点
+
+- **D1-R（P0，原 v2.1.1 内容）周期 catalog 全局对齐**：v2.1.0 的离线追赶只挂在心跳 `DOWN -> UP`（`HandleNodeUp`）上，节点**短重启**（停机时长小于心跳超时、不产生 `DOWN` 事件）回来时无人为它追赶，会长期缺历史库目录，只能等下一次真实 `DOWN -> UP` 或人工 `SyncDatabaseCatalogToNode`。新增 `pkg/sql/catalog_align.go`（`DefaultCatalogAlignInterval` 默认 60s，环境变量 `OPENXDB_CATALOG_ALIGN_INTERVAL` 可调、`0` 关闭）：每轮先 `ReplayPendingDDL` 收敛积压广播，再向各在线远端节点单向补齐库目录。语义仍是"只补 create、不删"，单节点失败不中断其余节点，单机零触发零 pending。真机实测缺库在 19s / 16s 内被补齐；`OPENXDB_CATALOG_ALIGN_INTERVAL=0` 对照 120s 内缺口永久残留，反证补齐确由本项提供。
+- **D1-R-1（P0）删除墓碑与权威裁决**：修复 v2.1.1 真机复现的"落后节点把已删库按 create 推回、三端复活"。新增 `pkg/sql/db_tombstone.go`：`m:db_tombstones`（库名 → `{Name, DroppedAt, Node}`）记录删除事实、`m:db_created_at` 记录建库时刻，`DefaultDBTombstoneTTL`=24h。删库与写墓碑在**同一事务**提交（消除"删了库没写墓碑"的半状态）；远端 create 命中墓碑（建库时刻 ≤ 删除时刻，或建库时刻未知）一律回滚拒绝，并经 `rejectDatabaseRevival` 回推 `drop_database` 让落后节点自我收敛；本地对齐推送前同样按墓碑过滤，命中改推 drop 而非 create。墓碑按 TTL 由周期对齐顺带回收，不进 `SHOW DATABASES` 口径，稳定态不产生额外 RPC。`catalogAligner.loop` 改为进入 ticker 前先跑一轮 `tick()`，把"重启后到首个对齐周期之间残留库仍对客户端可见"的窗口压到服务可连接之前（真机复验：改动前 201 重启后 15s / 30s / 45s 采样仍可见、60s 后消失；改动后服务可连接的第 2 秒起即"三端均无该库"）。
+- **D1-R-2（P1）入向目录拉取**：补齐"只有出向、没有入向"的缺口——此前缺库节点把 `OPENXDB_CATALOG_ALIGN_INTERVAL` 调小（真机实测 15s）并不修自身缺口，补齐延迟仍取决于**健康节点**的下一轮 tick。新增 `pkg/sql/db_catalog_pull.go`：每轮在出向补齐之后向在线对端发 `CATALOG_PULL` 索取库目录快照，只补本地缺失库。请求载荷增加库名集合摘要 `Digest`（排序去重后 sha256，不含 `DBCreatedAt`），回执增加 `Digest` / `DigestMatch`；两端摘要一致时只回命中、不回全量条目，**稳定态零条目传输**，摘要不一致时回差集条目。`AlignCatalogOnce` 的轮内顺序固定为**先出向后入向**，入向失败不阻断出向；新增字段向后兼容，旧节点不识别时退化为此前的全量语义。
+- **真机回归缺陷修复（P0/P1）**：`openxdb_test_suite.sh` 于 192.168.100.201 实测 `PASS=114 FAIL=0 KNOWN=42 DEFECT=4`，其中三条经源码定位修复——显式 `LIMIT 0` 被当成"无 LIMIT"返回全量行、全局聚合的 `OFFSET/LIMIT` 作用在明细行而非结果集、表元数据按 `Name` 全局唯一导致跨库不能建同名表且新库 `SHOW TABLES` 为空。第四条（`TC-ERR-002` 唯一索引重复拒绝）经源码复核与探针实测已生效，判定为旧脚本或输出截断误判，不改代码、待真机复跑旧脚本确认。
+
+## 变更明细
+
+| 项目 | 内容 |
+| --- | --- |
+| 新增（D1-R） | `pkg/sql/catalog_align.go`；接线 `pkg/sql/sql.go`、`pkg/db/db.go`、`pkg/sql/executor.go`；用例 `pkg/sql/catalog_align_test.go` |
+| 新增（D1-R-1） | `pkg/sql/db_tombstone.go`；`pkg/sql/executor.go`、`pkg/sql/ddl_broadcast.go`、`pkg/cluster/ddl.go`（`DDLPushReq.Source` / `DBCreatedAt`）；用例 `pkg/sql/d1_r_tombstone_v212_test.go` |
+| 新增（D1-R-2） | `pkg/sql/db_catalog_pull.go`；`pkg/cluster/ddl.go`（`CatalogPullReq.Digest`、`CatalogPullResp.Digest` / `DigestMatch`）、`pkg/sql/catalog_align.go`、`pkg/sql/executor.go`；用例 `pkg/sql/d1_catalog_pull_test.go` |
+| 修复（真机回归） | `pkg/sql/ast.go`、`pkg/sql/parser.go`、`pkg/sql/orderlimit.go`、`pkg/sql/executor.go`、`distributed_subquery.go`、`matview_incremental.go`、`updatable_view.go`；用例 `pkg/sql/reg_limit0_test.go`、`pkg/sql/reg_mdb_test.go` |
+| 版本 | `pkg/version/version.go` 版本常量口径为 `v2.1.2`（与 `CHANGELOG.md` 本条一致；常量 bump 与握手串 `8.0.36-OpenXDB v2.1.2` 在发版收尾流程同步执行） |
+
+## 验证
+
+| 项目 | 结果 |
+| --- | --- |
+| `go build ./...` | exit 0 |
+| `go vet ./pkg/...` | exit 0 |
+| `go test ./pkg/sql -run "TestD1R2" -count=1` | 6/6 PASS |
+| `go test ./pkg/sql -run "TestD1R" -count=1` | 5/5 PASS（D1-R 周期对齐基线） |
+| 真机 D1-R-1 场景（node-a/b/c = 192.168.100.201/202/203，三机二进制 md5 `09a0493d421b012129db9e403342e7ef` 一致） | 三轮节点轮换（依次 node-a 停机 + node-b 删库、node-b 停机 + node-c 删库、node-c 停机 + node-a 删库）在 0/15/30/60s 采样点三端均不可见、无复活节点，三端目录摘要一致；日志取到 `tombstone rejects stale create` 裁决证据 |
+| 真机 D1-R 补齐延迟 | 缺库在默认 60s 周期内由健康节点补齐（实测 19s / 16s）；`OPENXDB_CATALOG_ALIGN_INTERVAL=0` 对照 120s 内缺口永久残留 |
+
+## 全量回归
+
+| 项目 | 结果 |
+| --- | --- |
+| 全仓 `go test ./... -count=1` × 3 轮 + `-race` | 在 v2.1.2 发版收尾流程中执行，结果回填本节；已完成项见上文「验证」 |
+
+## 已知事项
+
+- `v2.1.1` 未单独发版：原定 v2.1.1 的唯一内容项（D1-R 周期 catalog 全局对齐）在本版一并交付，`CHANGELOG.md` 中该条的历史标注保留不变，仅补充"随 v2.1.2 交付"说明。
+- D1-R-1 修复后仍有 TTL 窗口（24h）、混部旧版本、时钟依赖等残余边界；D1-R-2 修复后仍有"对端全部不可达时本轮补不齐"的理论窗口。两类边界统一登记于 `KNOWN_LIMITATIONS.md` §3.13。
+- 自动化套件 `TC-ERR-002`（唯一索引重复拒绝）判定为旧脚本或输出截断误判，待真机复跑旧脚本确认后关闭。
+- 存量 flaky 用例（`TestBackupScheduleRetainRotation` 等）在批量并发下偶发，单跑均 PASS，与本版改动代码路径无交集。
+
+---
+
 # OpenXDB v2.1.0 Release Notes
 
 发布日期：2026-12-01（tag `v2.1.0`，tag 对象 `5479b05`，指向发布提交 `cb39311`；已推送 `gitee` / `origin` 双远端并经 `git ls-remote refs/tags/v2.1.0` 核验三端一致）
