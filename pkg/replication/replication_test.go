@@ -262,8 +262,7 @@ func TestMasterResumeAfterReconnect(t *testing.T) {
 // 裸客户端只握手、不回任何帧，验证 master 心跳超时判离线。
 func TestMasterHeartbeatOffline(t *testing.T) {
 	m := newMaster(t)
-	m.HeartbeatInterval = 50 * time.Millisecond
-	m.HeartbeatTimeout = 200 * time.Millisecond
+	m.SetHeartbeat(50*time.Millisecond, 200*time.Millisecond)
 
 	conn, err := net.Dial("tcp", m.Addr())
 	if err != nil {
@@ -284,8 +283,8 @@ func TestMasterHeartbeatOffline(t *testing.T) {
 // 主端不发任何帧时，follower 读超时标记 offline。
 func TestFollowerHeartbeatTimeout(t *testing.T) {
 	m := newMaster(t)
-	m.HeartbeatInterval = time.Hour // 空闲不主动发 PING，避免干扰
-	m.HeartbeatTimeout = time.Hour
+	// 空闲不主动发 PING，避免干扰：间隔与超时都放到 1 小时
+	m.SetHeartbeat(time.Hour, time.Hour)
 
 	f := NewFollower(newBtree())
 	f.ReadTimeout = 200 * time.Millisecond

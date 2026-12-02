@@ -49,7 +49,7 @@ func TestM6PromoteFollowerWriteContinues(t *testing.T) {
 	if err := slave.PromoteToMaster(); err != nil {
 		t.Fatalf("PromoteToMaster: %v", err)
 	}
-	if slave.Replicator == nil {
+	if slave.GetReplicator() == nil {
 		t.Fatalf("promoted slave has no replicator")
 	}
 	for i := 11; i <= 13; i++ {
@@ -96,7 +96,7 @@ func TestM6AutoPromoteFollowerOnMasterDown(t *testing.T) {
 	case <-time.After(8 * time.Second):
 		t.Fatalf("auto failover not triggered")
 	}
-	if slave.Replicator == nil {
+	if slave.GetReplicator() == nil {
 		t.Fatalf("slave not promoted to master")
 	}
 	commitKV(t, slave, "k6", "v")
@@ -195,7 +195,7 @@ func TestM6FailoverCatchupRpoZero(t *testing.T) {
 			t.Fatalf("k%d after catchup promote: %q err=%v", i, v, err)
 		}
 	}
-	if slave.Replicator == nil {
+	if slave.GetReplicator() == nil {
 		t.Fatal("slave not promoted to master (replicator nil)")
 	}
 }
@@ -236,7 +236,7 @@ func TestM6FailoverCatchupDisabledRegression(t *testing.T) {
 		t.Fatal("auto failover did not promote in time")
 	}
 	// 旧行为回归：跳过追平，照常 promote；窗口内新键缺失。
-	if slave.Replicator == nil {
+	if slave.GetReplicator() == nil {
 		t.Fatal("slave not promoted to master (replicator nil)")
 	}
 	if v, err := slave.Storage.Get([]byte("k9")); err == nil {

@@ -78,8 +78,13 @@ type DB struct {
 	SQL     *sql.Engine
 
 	// M2 复制组件（未启用时为 nil）。
+	// Replicator 可在运行期变更：StartReplication 装配、脑裂降级/rejoin 摘除、
+	// Close 回收；而写路径（补偿帧 / 状态查询 / region binlog 目标）会并发读，
+	// 裸访问该字段构成数据竞争（v2.1.2 全仓 race 已捕获）。包内与测试统一经
+	// GetReplicator / SetReplicator / takeReplicator 访问，字段保留以兼容装配。
 	Replicator *replication.MasterReplicator // 主节点复制器（StartReplication 后非 nil）
 	Follower   *replication.Follower         // 从节点复制器（StartFollower 后非 nil）
+	replMu     sync.RWMutex                  // 保护 Replicator 字段
 
 	// 阶段一（v1.6.0 P2 HA）：promote 前追平旧主窗口。
 	// >0 时 failover 检测到 offline 后先尝试从旧主续传追平（窗口内尽力），
@@ -663,6 +668,29 @@ func clusterNodeID(dir string) string {
 	return fmt.Sprintf("node-%08x", h)
 }
 
+// GetReplicator 返回当前主节点复制器（未启用时为 nil）。线程安全。
+func (d *DB) GetReplicator() *replication.MasterReplicator {
+	d.replMu.RLock()
+	defer d.replMu.RUnlock()
+	return d.Replicator
+}
+
+// SetReplicator 设置主节点复制器（nil 表示未启用）。线程安全。
+func (d *DB) SetReplicator(r *replication.MasterReplicator) {
+	d.replMu.Lock()
+	d.Replicator = r
+	d.replMu.Unlock()
+}
+
+// takeReplicator 摘除并返回当前复制器（降级 / 关闭路径使用）：调用方负责 Close。
+func (d *DB) takeReplicator() *replication.MasterReplicator {
+	d.replMu.Lock()
+	r := d.Replicator
+	d.Replicator = nil
+	d.replMu.Unlock()
+	return r
+}
+
 // StartReplication 启动主节点复制（M2）：创建 binlog 并监听复制端口 addr，
 // 事务提交成功后同步落 binlog、按位点异步推送从节点。addr 支持 ":0" 随机端口。
 // 复制端口为明文（旧行为）。
@@ -673,7 +701,7 @@ func (d *DB) StartReplication(addr string) error {
 // StartReplicationTLS 与 StartReplication 等价，但复制端口以 TLS 加密监听
 // （P0 TLS，可选）：tlsCfg 非 nil 时从节点须以 TLS 连接；nil 保持明文。
 func (d *DB) StartReplicationTLS(addr string, tlsCfg *tls.Config) error {
-	if d.Replicator != nil {
+	if d.GetReplicator() != nil {
 		return ErrReplicationStarted
 	}
 	r, err := replication.NewMasterTLS(filepath.Join(d.Dir, BinlogFile), addr, tlsCfg)
@@ -704,7 +732,7 @@ func (d *DB) StartReplicationTLS(addr string, tlsCfg *tls.Config) error {
 		d.setMasterEpoch(e)
 		d.broadcastEpoch(e)
 	}
-	d.Replicator = r
+	d.SetReplicator(r)
 	return nil
 }
 
@@ -760,7 +788,8 @@ func (d *DB) ApplyParticipantBatch(txID string, commitTS uint64, batch *storage.
 // 顺序 apply+append），补偿写入不经过 Txn/commit hook，无竞争窗口。
 // 非主节点（Replicator 为 nil）返回 replication.ErrClosed。
 func (d *DB) ReceiveCompensation(entries []*replication.BinlogEntry) error {
-	if d.Replicator == nil {
+	r := d.GetReplicator()
+	if r == nil {
 		return replication.ErrClosed
 	}
 	d.compMu.Lock()
@@ -775,7 +804,7 @@ func (d *DB) ReceiveCompensation(entries []*replication.BinlogEntry) error {
 		}
 		// 2) 追加进自身 binlog（LSN 由 Append 分配续增，CommitLSN 保留源值，
 		//    SchemaVer 原样透传），其他从端经正常复制流同步到补偿数据。
-		if err := d.Replicator.Append(&replication.BinlogEntry{
+		if err := r.Append(&replication.BinlogEntry{
 			CommitLSN: e.CommitLSN,
 			SchemaVer: e.SchemaVer,
 			Batch:     e.Batch,
@@ -790,18 +819,20 @@ func (d *DB) ReceiveCompensation(entries []*replication.BinlogEntry) error {
 // mode 取值 replication.ModeAsync / ModeSemiSync / ModeSync；ackN 为半同步
 // 最少确认副本数（async 忽略）；timeout 为 ACK 等待超时（<=0 用默认 10s）。
 func (d *DB) SetReplicationMode(mode replication.ReplMode, ackN int, timeout time.Duration) error {
-	if d.Replicator == nil {
+	r := d.GetReplicator()
+	if r == nil {
 		return replication.ErrReplicationNotStarted
 	}
-	return d.Replicator.SetReplicationMode(mode, ackN, timeout)
+	return r.SetReplicationMode(mode, ackN, timeout)
 }
 
 // ReplicationSyncStatus 返回主端复制同步状态（T33）。
 func (d *DB) ReplicationSyncStatus() replication.SyncStatus {
-	if d.Replicator == nil {
+	r := d.GetReplicator()
+	if r == nil {
 		return replication.SyncStatus{Mode: replication.ModeAsync}
 	}
-	return d.Replicator.SyncStatus()
+	return r.SyncStatus()
 }
 
 // SetMode 实现 sql.ReplicationModeSetter（T33）：字符串模式 + 毫秒超时转内部调用。
@@ -854,10 +885,11 @@ func (d *DB) StartFollowerTLS(masterAddr string, tlsCfg *tls.Config) error {
 
 // ReplicationStatus 返回主节点复制监听地址与从节点列表（未启用复制时 address 为空）。
 func (d *DB) ReplicationStatus() (address string, slaves []replication.SlaveStatus) {
-	if d.Replicator == nil {
+	r := d.GetReplicator()
+	if r == nil {
 		return "", nil
 	}
-	return d.Replicator.Addr(), d.Replicator.SlaveStatus()
+	return r.Addr(), r.SlaveStatus()
 }
 
 // BinlogLSN 返回当前 binlog 最大位点（T20 运维监控，只读不创建）。
@@ -937,11 +969,10 @@ func (d *DB) Close() error {
 		}
 		d.Follower = nil
 	}
-	if d.Replicator != nil {
-		if err := d.Replicator.Close(); err != nil {
+	if r := d.takeReplicator(); r != nil {
+		if err := r.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("db: close replicator: %w", err))
 		}
-		d.Replicator = nil
 	}
 	if d.Txn != nil {
 		if err := d.Txn.Close(); err != nil {

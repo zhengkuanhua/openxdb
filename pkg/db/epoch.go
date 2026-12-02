@@ -242,9 +242,8 @@ func (d *DB) NoteEpoch(e uint64) {
 	d.epochMu.Unlock()
 	if demote {
 		log.Printf("db: partition reconcile: demote stale master (masterEpoch=%d < notify %d) -> read-only", oldMaster, e)
-		if d.Replicator != nil {
-			_ = d.Replicator.Close()
-			d.Replicator = nil
+		if r := d.takeReplicator(); r != nil {
+			_ = r.Close()
 		}
 		if d.demoteHook != nil {
 			d.demoteHook()

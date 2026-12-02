@@ -136,8 +136,8 @@ func (d *DB) appendBinlogEntry(lsn storage.LSN, batch *storage.WriteBatch) error
 
 // binlogTarget 返回当前提交写入应落的 binlog 目标。
 func (d *DB) binlogTarget() *replication.MasterReplicator {
-	if d.Replicator != nil {
-		return d.Replicator
+	if r := d.GetReplicator(); r != nil {
+		return r
 	}
 	d.regionSyncMu.Lock()
 	r := d.regionSyncLog
@@ -154,7 +154,7 @@ func (d *DB) commitHookAppend() func(lsn storage.LSN, seq uint64, batch *storage
 
 // ensureRegionLog 保证本机存在 region 增量日志（仅在开关开启时调用）。
 func (d *DB) ensureRegionLog() error {
-	if d.Replicator != nil {
+	if d.GetReplicator() != nil {
 		return nil // 已有 M2 主端，直接复用其 binlog
 	}
 	d.regionSyncMu.Lock()

@@ -20,6 +20,13 @@ type SlaveStatus struct {
 	LastSeen time.Time
 }
 
+// 心跳默认参数：DefaultHeartbeatInterval 为心跳发送间隔，DefaultHeartbeatTimeout
+// 为未收到任何上行帧的离线判定超时。运行期调整见 SetHeartbeat。
+const (
+	DefaultHeartbeatInterval = 2 * time.Second
+	DefaultHeartbeatTimeout  = 10 * time.Second
+)
+
 // MasterReplicator 主端复制器：落盘 binlog + 监听复制端口 + 按位点推送 + 心跳。
 type MasterReplicator struct {
 	store BinlogStore
@@ -36,8 +43,19 @@ type MasterReplicator struct {
 	wake     chan struct{} // Append 后唤醒空闲推送循环
 
 	// HeartbeatInterval 心跳发送间隔；HeartbeatTimeout 未收到任何帧即判离线。
+	// 这两个字段允许在 Serve() 之后被运行期调整（HA 装配 / 演练用例），因此
+	// 心跳与推送循环一律经 heartbeatInterval()/heartbeatTimeout() 读取（持
+	// cfgMu 读锁），写入统一走 SetHeartbeat：既避免配置读写与循环裸读写竞争，
+	// 也让改间隔能立即生效而不是等旧 ticker 走完一轮。
 	HeartbeatInterval time.Duration
 	HeartbeatTimeout  time.Duration
+
+	// cfgMu 保护 HeartbeatInterval / HeartbeatTimeout；cfgCh 是配置变更唤醒
+	// （容量 1，非阻塞发送，允许丢信号由下一轮 tick 兜底）；killCh 由 Close
+	// 关闭，使心跳循环不必等到下一个 tick 即可退出。
+	cfgMu  sync.RWMutex
+	cfgCh  chan struct{}
+	killCh chan struct{}
 
 	// T33 同步/半同步复制（M20）状态：模式、半同步参数、ACK 等待与降级记录。
 	mode       ReplMode        // 当前复制模式（默认 ModeAsync，M2 兼容）
@@ -100,8 +118,10 @@ func NewMasterTLS(binlogPath, addr string, tlsCfg *tls.Config) (*MasterReplicato
 		clients:           make(map[string]*slaveConn),
 		known:             make(map[string]*slaveInfo),
 		wake:              make(chan struct{}, 1),
-		HeartbeatInterval: 2 * time.Second,
-		HeartbeatTimeout:  10 * time.Second,
+		cfgCh:             make(chan struct{}, 1),
+		killCh:            make(chan struct{}),
+		HeartbeatInterval: DefaultHeartbeatInterval,
+		HeartbeatTimeout:  DefaultHeartbeatTimeout,
 		mode:              ModeAsync,
 		semiAckN:          DefaultSemiAckN,
 		ackTimeout:        DefaultAckTimeout,
@@ -293,7 +313,7 @@ func (m *MasterReplicator) pushLoop(sc *slaveConn, from storage.LSN) {
 		}
 		select {
 		case <-m.wake:
-		case <-time.After(m.HeartbeatInterval):
+		case <-time.After(m.heartbeatInterval()):
 			if werr := writeFrame(conn, msgPing, encodePing(time.Now().UnixMilli())); werr != nil {
 				_ = conn.Close()
 				return
@@ -305,28 +325,89 @@ func (m *MasterReplicator) pushLoop(sc *slaveConn, from storage.LSN) {
 	}
 }
 
+// SetHeartbeat 运行期调整心跳发送间隔与离线判定超时（线程安全）。
+//
+// Serve() 之后调用是允许的：心跳/推送循环始终经 heartbeatInterval() 与
+// heartbeatTimeout() 取值，且 cfgCh 会唤醒心跳循环按新间隔重建 ticker，
+// 因此改小间隔不必等旧 ticker 走完一轮即可生效。传 0 或负值表示回落默认值。
+func (m *MasterReplicator) SetHeartbeat(interval, timeout time.Duration) {
+	if interval <= 0 {
+		interval = DefaultHeartbeatInterval
+	}
+	if timeout <= 0 {
+		timeout = DefaultHeartbeatTimeout
+	}
+	m.cfgMu.Lock()
+	m.HeartbeatInterval = interval
+	m.HeartbeatTimeout = timeout
+	m.cfgMu.Unlock()
+	select {
+	case m.cfgCh <- struct{}{}:
+	default: // 已有待处理唤醒信号，丢新信号无损
+	}
+}
+
+// heartbeatInterval 读当前心跳间隔（<=0 时回落默认值）。
+func (m *MasterReplicator) heartbeatInterval() time.Duration {
+	m.cfgMu.RLock()
+	d := m.HeartbeatInterval
+	m.cfgMu.RUnlock()
+	if d <= 0 {
+		return DefaultHeartbeatInterval
+	}
+	return d
+}
+
+// heartbeatTimeout 读当前离线判定超时（<=0 时回落默认值）。
+func (m *MasterReplicator) heartbeatTimeout() time.Duration {
+	m.cfgMu.RLock()
+	d := m.HeartbeatTimeout
+	m.cfgMu.RUnlock()
+	if d <= 0 {
+		return DefaultHeartbeatTimeout
+	}
+	return d
+}
+
 // heartbeatLoop 定期检查从节点最后收到帧的时间，超时判离线并断开。
 func (m *MasterReplicator) heartbeatLoop() {
-	t := time.NewTicker(m.HeartbeatInterval)
+	t := time.NewTicker(m.heartbeatInterval())
 	defer t.Stop()
-	for range t.C {
-		m.mu.Lock()
-		now := time.Now()
-		var victims []net.Conn
-		for _, sc := range m.clients {
-			if now.Sub(sc.lastRecv) > m.HeartbeatTimeout {
-				sc.info.online = false
-				victims = append(victims, sc.conn)
+	for {
+		select {
+		case <-t.C:
+			if !m.heartbeatScan() {
+				return
 			}
-		}
-		m.mu.Unlock()
-		for _, c := range victims {
-			_ = c.Close()
-		}
-		if m.isClosed() {
+		case <-m.cfgCh:
+			// 配置变更：立即按新间隔重建 ticker（旧 ticker 停掉）。
+			t.Stop()
+			t = time.NewTicker(m.heartbeatInterval())
+		case <-m.killCh:
 			return
 		}
 	}
+}
+
+// heartbeatScan 检查一轮从节点存活：超时未收到任何上行帧的判离线并断开。
+// 返回值 false 表示复制器已关闭，调用方应退出循环。
+func (m *MasterReplicator) heartbeatScan() bool {
+	timeout := m.heartbeatTimeout()
+	m.mu.Lock()
+	now := time.Now()
+	var victims []net.Conn
+	for _, sc := range m.clients {
+		if now.Sub(sc.lastRecv) > timeout {
+			sc.info.online = false
+			victims = append(victims, sc.conn)
+		}
+	}
+	closed := m.closed
+	m.mu.Unlock()
+	for _, c := range victims {
+		_ = c.Close()
+	}
+	return !closed
 }
 
 // Append 落盘 binlog 并唤醒推送（异步）。
@@ -398,6 +479,9 @@ func (m *MasterReplicator) Close() error {
 		return nil
 	}
 	m.closed = true
+	if m.killCh != nil {
+		close(m.killCh) // 唤醒心跳循环立即退出，不必等下一个 tick
+	} // 唤醒心跳循环立即退出，不必等下一个 tick
 	conns := make([]net.Conn, 0, len(m.clients))
 	for _, sc := range m.clients {
 		conns = append(conns, sc.conn)

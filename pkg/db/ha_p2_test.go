@@ -119,7 +119,7 @@ func TestP2T2ConcurrentDownOnlyOneWins(t *testing.T) {
 	if !loser.ReadOnly() {
 		t.Fatal("stale side should be demoted read-only")
 	}
-	if loser.Replicator != nil {
+	if loser.GetReplicator() != nil {
 		t.Fatal("stale side replicator should be stopped")
 	}
 	if loser.ConflictCount() < 1 {
@@ -136,7 +136,7 @@ func TestP2T2ConcurrentDownOnlyOneWins(t *testing.T) {
 	if err := winner.AllowWrite(); err != nil {
 		t.Fatalf("winner AllowWrite = %v, want nil", err)
 	}
-	if winner.Replicator == nil {
+	if winner.GetReplicator() == nil {
 		t.Fatal("winner should keep replicator (still master)")
 	}
 }
@@ -163,7 +163,7 @@ func TestP2T3ReconcileDemoteStaleMaster(t *testing.T) {
 	if !d.ReadOnly() {
 		t.Fatal("stale master should be read-only")
 	}
-	if d.Replicator != nil {
+	if d.GetReplicator() != nil {
 		t.Fatal("stale master replicator should be stopped")
 	}
 	if d.ConflictCount() < 1 {
@@ -225,7 +225,7 @@ func TestP2T8DisabledZeroRegression(t *testing.T) {
 	if d.ReadOnly() || d.ConflictCount() != 0 {
 		t.Fatalf("master with switches off readOnly=%v conflicts=%d, want false/0", d.ReadOnly(), d.ConflictCount())
 	}
-	if d.Replicator == nil {
+	if d.GetReplicator() == nil {
 		t.Fatal("master should have replicator")
 	}
 	if _, err := d.SQL.Execute("CREATE TABLE t (id INT PRIMARY KEY)"); err != nil {

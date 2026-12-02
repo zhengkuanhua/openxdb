@@ -129,8 +129,13 @@ func TestD1RAlignLoopWithoutNodeUpEvent(t *testing.T) {
 		t.Fatalf("StartCatalogAlign (2nd): want existing %v, got %v", iv, got)
 	}
 
-	if !d1rWaitFor(5*time.Second, func() bool { return d1HasDatabase(t, b.e, "d1r_loop") }) {
-		t.Fatalf("B 未在周期对齐内补齐 d1r_loop：%v", d1Databases(t, b.e))
+	// B 补齐与 runs 递增不在同一时刻：补齐可能由入向拉取先完成，而首帧 tick 尚未
+	// 把 runs 计上去。两者合并成一个等待条件，避免"补齐已可见但 runs 还是 0"的窗口。
+	if !d1rWaitFor(5*time.Second, func() bool {
+		return d1HasDatabase(t, b.e, "d1r_loop") && a.e.CatalogAlignRuns() >= 1
+	}) {
+		t.Fatalf("B 未在周期对齐内补齐 d1r_loop 或 runs 未增长：db=%v runs=%d",
+			d1Databases(t, b.e), a.e.CatalogAlignRuns())
 	}
 	if runs := a.e.CatalogAlignRuns(); runs < 1 {
 		t.Fatalf("CatalogAlignRuns: want >=1, got %d", runs)

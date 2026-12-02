@@ -223,9 +223,8 @@ func (d *DB) TryRejoinAsFollower(newMasterAddr string) error {
 		return ErrNotStaleMaster
 	}
 	// 停止旧复制器（若此前仍挂着监听/复制），重置主端身份。
-	if d.Replicator != nil {
-		_ = d.Replicator.Close()
-		d.Replicator = nil
+	if r := d.takeReplicator(); r != nil {
+		_ = r.Close()
 	}
 	// 读 binlog 全段（[1,lastLSN]）作为补偿批次。
 	entries, err := d.readLocalBinlogRange(1, lastLSN)
@@ -369,9 +368,8 @@ func (d *DB) FullAlignViaRegionPush(newMasterNodeID, newMasterAddr string) error
 		_ = d.Follower.Stop()
 		d.Follower = nil
 	}
-	if d.Replicator != nil {
-		_ = d.Replicator.Close()
-		d.Replicator = nil
+	if r := d.takeReplicator(); r != nil {
+		_ = r.Close()
 	}
 	// 以全新 follower 身份从 LSN=1 追平新主完整 binlog（新写覆盖对齐段，幂等）。
 	if err := d.StartFollower(newMasterAddr); err != nil {

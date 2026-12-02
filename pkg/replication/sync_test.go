@@ -106,7 +106,7 @@ func TestWaitAckAsyncNoBlock(t *testing.T) {
 
 func TestWaitAckSyncAllOnlineConfirmed(t *testing.T) {
 	m := newMaster(t)
-	m.HeartbeatInterval = 10 * time.Second
+	m.SetHeartbeat(10*time.Second, DefaultHeartbeatTimeout)
 	f := NewFollower(newBtree())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -140,7 +140,7 @@ func TestWaitAckSyncNoSlaveRejected(t *testing.T) {
 
 func TestWaitAckSyncTimeout(t *testing.T) {
 	m := newMaster(t)
-	m.HeartbeatInterval = 10 * time.Second
+	m.SetHeartbeat(10*time.Second, DefaultHeartbeatTimeout)
 	dialSilentSlave(t, m.Addr())
 	// 等 master 将裸客户端标记在线
 	deadline := time.Now().Add(3 * time.Second)
@@ -165,7 +165,7 @@ func TestWaitAckSyncTimeout(t *testing.T) {
 
 func TestWaitAckSemiSyncConfirmed(t *testing.T) {
 	m := newMaster(t)
-	m.HeartbeatInterval = 10 * time.Second
+	m.SetHeartbeat(10*time.Second, DefaultHeartbeatTimeout)
 	f := NewFollower(newBtree())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -203,7 +203,7 @@ func TestWaitAckSemiSyncNoSlaveDegrades(t *testing.T) {
 
 func TestWaitAckSemiSyncTimeoutDegrades(t *testing.T) {
 	m := newMaster(t)
-	m.HeartbeatInterval = 10 * time.Second
+	m.SetHeartbeat(10*time.Second, DefaultHeartbeatTimeout)
 	dialSilentSlave(t, m.Addr())
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -227,7 +227,7 @@ func TestWaitAckSemiSyncTimeoutDegrades(t *testing.T) {
 
 func TestWaitAckSemiSyncAckN(t *testing.T) {
 	m := newMaster(t)
-	m.HeartbeatInterval = 10 * time.Second
+	m.SetHeartbeat(10*time.Second, DefaultHeartbeatTimeout)
 	f1 := NewFollower(newBtree())
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	defer cancel1()

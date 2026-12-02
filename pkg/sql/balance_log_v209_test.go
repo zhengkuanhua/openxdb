@@ -10,17 +10,58 @@ package sql
 
 import (
 	"bytes"
+	"io"
 	"log"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
-// v209BalLogCapture 把标准 log 输出临时重定向到缓冲区，返回该缓冲区。
-func v209BalLogCapture(t *testing.T) *bytes.Buffer {
+// v209BalLogBuf 线程安全的日志捕获缓冲。
+//
+// 捕获期间生产侧可能仍有多个 goroutine 在 log.Printf（均衡循环、后台维护等），
+// 而测试侧会同时 buf.String() 取快照；裸 bytes.Buffer 读写并发构成数据竞争
+// （v2.1.2 全仓 race 已捕获）。Write / String 均持本锁，读写安全，String 返回
+// 一致性快照。
+type v209BalLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// v209BalLogSink 是日志捕获目标的最小接口：既能接收生产侧写入（io.Writer），
+// 又能取当前快照（String）。*bytes.Buffer 与 *v209BalLogBuf 均满足。
+type v209BalLogSink interface {
+	io.Writer
+	String() string
+}
+
+// Write 实现 io.Writer（log.SetOutput 的目标）。
+func (b *v209BalLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// Reset 清空已捕获内容（跨轮复用同一捕获缓冲时使用）。
+func (b *v209BalLogBuf) Reset() {
+	b.mu.Lock()
+	b.buf.Reset()
+	b.mu.Unlock()
+}
+
+// String 返回当前累积日志的快照。
+func (b *v209BalLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// v209BalLogCapture 把标准 log 输出临时重定向到线程安全缓冲区，返回该缓冲区。
+func v209BalLogCapture(t *testing.T) *v209BalLogBuf {
 	t.Helper()
-	buf := &bytes.Buffer{}
+	buf := &v209BalLogBuf{}
 	oldWriter, oldFlags := log.Writer(), log.Flags()
 	log.SetOutput(buf)
 	log.SetFlags(0)
@@ -97,7 +138,7 @@ func v209BalLogBool(t *testing.T, fields map[string]string, key, line string) bo
 }
 
 // v209BalLogLines 按前缀筛出打点行。
-func v209BalLogLines(buf *bytes.Buffer, prefix string) []string {
+func v209BalLogLines(buf v209BalLogSink, prefix string) []string {
 	out := []string{}
 	for _, ln := range strings.Split(buf.String(), "\n") {
 		if strings.Contains(ln, prefix) {

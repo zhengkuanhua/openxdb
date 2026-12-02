@@ -68,7 +68,7 @@ func TestDBReplicationBinlogOnCommit(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		commitKV(t, d, "k"+string(rune('0'+i)), "v")
 	}
-	if got := d.Replicator.LastLSN(); got != 3 {
+	if got := d.GetReplicator().LastLSN(); got != 3 {
 		t.Fatalf("master LastLSN = %d, want 3", got)
 	}
 	if got := d.Txn.HookErr(); got != nil {

@@ -198,7 +198,7 @@ func TestP0QuorumPromoteSucceeds(t *testing.T) {
 	if err := dB.PromoteToMaster(); err != nil {
 		t.Fatalf("promote with full quorum: %v", err)
 	}
-	if dB.Replicator == nil {
+	if dB.GetReplicator() == nil {
 		t.Fatalf("promoted B has no replicator")
 	}
 }

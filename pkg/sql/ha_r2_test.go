@@ -4,7 +4,6 @@ package sql
 // ha_r2_f2_test.go、ha_r2_f2b_test.go、ha_r2_f3_test.go 四个文件，本文件按缺陷编号
 // 顺序归并为单一回归入口，用例名与断言保持不变，便于 `go test ./pkg/sql -run TestR2F` 一把跑全。
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"github.com/zhengkuanhua/openxdb/pkg/cluster"
@@ -626,7 +625,7 @@ type r2f2bObsWant struct {
 }
 
 // r2f2bCheckObs 校验本轮 balance round / balance summary 两条打点的活节点口径。
-func r2f2bCheckObs(t *testing.T, buf *bytes.Buffer, want r2f2bObsWant) {
+func r2f2bCheckObs(t *testing.T, buf v209BalLogSink, want r2f2bObsWant) {
 	t.Helper()
 	rounds := v209BalLogLines(buf, "sql: balance round:")
 	if len(rounds) != 1 {

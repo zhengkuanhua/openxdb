@@ -94,7 +94,7 @@ func TestP1BrainSplitDrill(t *testing.T) {
 	if dB.MasterEpoch() == 0 {
 		t.Fatal("B should hold new cluster epoch after promote")
 	}
-	if dB.Replicator == nil {
+	if dB.GetReplicator() == nil {
 		t.Fatal("promoted B should have replicator")
 	}
 
@@ -117,10 +117,10 @@ func TestP1BrainSplitDrill(t *testing.T) {
 	}
 	// NoteEpoch 在锁内置 readOnly、锁外停 Replicator：轮询等待停复制完成，避免竞态。
 	deadline := time.Now().Add(2 * time.Second)
-	for dA.Replicator != nil && time.Now().Before(deadline) {
+	for dA.GetReplicator() != nil && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if dA.Replicator != nil {
+	if dA.GetReplicator() != nil {
 		t.Fatal("stale master A replicator should be stopped")
 	}
 	if dA.ConflictCount() < 1 {
@@ -133,7 +133,7 @@ func TestP1BrainSplitDrill(t *testing.T) {
 	if err := dB.AllowWrite(); err != nil {
 		t.Fatalf("fresh master B AllowWrite = %v, want nil", err)
 	}
-	if dB.Replicator == nil {
+	if dB.GetReplicator() == nil {
 		t.Fatal("fresh master B should keep replicator")
 	}
 	// 回迁就绪判定：A 为陈旧主（binlog 非空 + 已降级）→ 可走回迁闭环

@@ -4,6 +4,7 @@ package cluster
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -105,16 +106,18 @@ func TestCheckPartitionRecoveryRefreshesSnapshot(t *testing.T) {
 
 	// 恢复：watcher 触发恢复回调并刷新快照。
 	down = false
-	recovered := false
-	m.SetOnPartitionRecovered(func(uint64) { recovered = true })
+	// recovered 由 watcher 回调（另一 goroutine）置位、本测试轮询读取，
+	// 裸 bool 构成数据竞争（v2.1.2 全仓 race 已捕获），故用原子变量。
+	var recovered atomic.Bool
+	m.SetOnPartitionRecovered(func(uint64) { recovered.Store(true) })
 	if !m.CheckPartitionRecovery() {
 		t.Fatalf("majority recovery must be detected")
 	}
 	deadline := time.Now().Add(time.Second)
-	for !recovered && time.Now().Before(deadline) {
+	for !recovered.Load() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !recovered {
+	if !recovered.Load() {
 		t.Fatalf("recovery callback must fire")
 	}
 	ps, _ = m.PartitionSnapshot()

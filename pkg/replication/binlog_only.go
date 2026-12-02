@@ -14,7 +14,6 @@ package replication
 
 import (
 	"fmt"
-	"time"
 )
 
 // NewBinlogOnly 打开仅落盘的 binlog（不监听复制端口）。
@@ -28,8 +27,12 @@ func NewBinlogOnly(binlogPath string) (*MasterReplicator, error) {
 		clients:           make(map[string]*slaveConn),
 		known:             make(map[string]*slaveInfo),
 		wake:              make(chan struct{}, 1),
-		HeartbeatInterval: 2 * time.Second,
-		HeartbeatTimeout:  10 * time.Second,
+		// 本形态不 Serve，但 Close 与 SetHeartbeat 仍可能被调用：
+		// 通道必须初始化，否则 close(nil) 会 panic、SetHeartbeat 也无法唤醒配置。
+		cfgCh:             make(chan struct{}, 1),
+		killCh:            make(chan struct{}),
+		HeartbeatInterval: DefaultHeartbeatInterval,
+		HeartbeatTimeout:  DefaultHeartbeatTimeout,
 		mode:              ModeAsync,
 		semiAckN:          DefaultSemiAckN,
 		ackTimeout:        DefaultAckTimeout,

@@ -295,7 +295,7 @@ func TestV1200C4SingleNodeZeroRegression(t *testing.T) {
 	if d.ClusterSrv != nil {
 		t.Fatal("单机实例不应启动集群链路（未 StartCluster 时 ClusterSrv 必须为 nil）")
 	}
-	if d.Replicator != nil {
+	if d.GetReplicator() != nil {
 		t.Fatalf("未开启复制时 Replicator 必须为 nil")
 	}
 	if d.RegionSyncEnabled() {

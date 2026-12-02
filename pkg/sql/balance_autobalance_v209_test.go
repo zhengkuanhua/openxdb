@@ -292,8 +292,8 @@ func TestV209BalanceLoopFailureBackoff(t *testing.T) {
 		t.Fatalf("backoff(20) = %s, want capped %s", got, balanceLoopMaxBackoff)
 	}
 	// 循环存活：失败后仍继续执行轮次（balanceOnceN 递增）。
-	n1 := ex.balanceOnceN
-	ok = v209WaitCond(t, 10*time.Second, func() bool { return ex.balanceOnceN > n1 })
+	n1 := atomic.LoadInt64(&ex.balanceOnceN)
+	ok = v209WaitCond(t, 10*time.Second, func() bool { return atomic.LoadInt64(&ex.balanceOnceN) > n1 })
 	if !ok {
 		t.Fatalf("balance loop stopped after failures (balanceOnceN stuck at %d)", n1)
 	}
@@ -422,10 +422,10 @@ func TestV209AutoBalanceDisabledMatchesLegacy(t *testing.T) {
 	t.Cleanup(func() { eng.StopAutoBalance() })
 
 	v209CreateSplit(t, eng, "users", 30, []int64{6, 12, 18, 24})
-	n0 := ex.balanceOnceN
+	n0 := atomic.LoadInt64(&ex.balanceOnceN)
 	time.Sleep(300 * time.Millisecond)
-	if ex.balanceOnceN != n0 {
-		t.Fatalf("auto balance ran %d rounds while disabled (want 0)", ex.balanceOnceN-n0)
+	if n := atomic.LoadInt64(&ex.balanceOnceN); n != n0 {
+		t.Fatalf("auto balance ran %d rounds while disabled (want 0)", n-n0)
 	}
 	if counts := ex.balanceRegionCounts(); counts["node-a"] != 5 {
 		t.Fatalf("layout changed while auto balance disabled: %v", counts)

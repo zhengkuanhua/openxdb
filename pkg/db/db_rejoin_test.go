@@ -56,7 +56,7 @@ func TestRejoinCompensationBackfill(t *testing.T) {
 		}
 	}
 	// 新主 binlog 追加补偿段（LSN 续增 1..8）
-	if got := nm.Replicator.LastLSN(); got != 8 {
+	if got := nm.GetReplicator().LastLSN(); got != 8 {
 		t.Fatalf("new master LastLSN = %d, want 8", got)
 	}
 
@@ -108,7 +108,7 @@ func TestRejoinStaleMasterResetsAndTracksNewMaster(t *testing.T) {
 	if err := old.TryRejoinAsFollower(nmAddr); err != nil {
 		t.Fatalf("TryRejoinAsFollower: %v", err)
 	}
-	if old.Replicator != nil {
+	if old.GetReplicator() != nil {
 		t.Fatalf("old replicator should be closed after rejoin")
 	}
 	if old.Follower == nil {
@@ -152,8 +152,8 @@ func TestRejoinFallbackPathDecision(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		commitKV(t, corrupt, "k"+strconv.Itoa(i), "v")
 	}
-	_ = corrupt.Replicator.Close()
-	corrupt.Replicator = nil
+	_ = corrupt.GetReplicator().Close()
+	corrupt.SetReplicator(nil)
 	binlog := filepath.Join(corrupt.Dir, BinlogFile)
 	if err := os.WriteFile(binlog, []byte{0xde, 0xad, 0xbe, 0xef, 0x00}, 0o644); err != nil {
 		t.Fatalf("corrupt binlog: %v", err)
@@ -192,8 +192,8 @@ func TestRejoinFullAlignFallbackAlignsAndTracks(t *testing.T) {
 		mustExec(t, old, fmt.Sprintf("INSERT INTO t (id, v) VALUES (%d, 'v%d')", i, i))
 	}
 	// 关闭复制器并损坏 binlog：StaleMasterReady 报错 → 补偿失败 → 自动降级
-	_ = old.Replicator.Close()
-	old.Replicator = nil
+	_ = old.GetReplicator().Close()
+	old.SetReplicator(nil)
 	binlog := filepath.Join(old.Dir, BinlogFile)
 	if err := os.WriteFile(binlog, []byte{0xde, 0xad, 0xbe, 0xef, 0x00}, 0o644); err != nil {
 		t.Fatalf("corrupt old binlog: %v", err)
