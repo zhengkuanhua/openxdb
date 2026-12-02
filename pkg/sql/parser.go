@@ -3622,21 +3622,136 @@ func (p *parser) tryParseTupleIn(c *Cond) error {
 	return nil
 }
 
+// parseWhere 解析 WHERE 条件组。
+//
+// v2.1.3 W3：由"AND 平面循环"改为递归下降，优先级（低→高）：
+// OR < AND < NOT < 括号条件组 < 单条件。
+// 纯 AND 场景仍产出历史平面表示（Root 为空），确保索引选择、下推与各优化
+// 路径零回归；一旦出现 OR/NOT/嵌套，则由 Root 承载完整语义，Conds 退化为
+// 叶子快照（仅供下推取必要条件）。
 func (p *parser) parseWhere() (Where, error) {
 	var w Where
-	for {
-		c, err := p.parseCond()
-		if err != nil {
-			return w, err
-		}
-		w.Conds = append(w.Conds, c)
-		if p.cur().kind == tokKeyword && p.cur().text == "AND" {
-			p.next()
-			continue
-		}
-		break
+	node, err := p.parseWhereOr()
+	if err != nil {
+		return w, err
+	}
+	if node == nil {
+		return w, nil
+	}
+	w.setRoot(node)
+	if w.IsFlat() {
+		// 纯 AND：退化为历史表示（Root=nil，Conds=全部条件）。
+		w.Root = nil
 	}
 	return w, nil
+}
+
+// parseWhereOr 解析 OR 层（优先级最低）。
+func (p *parser) parseWhereOr() (*CondNode, error) {
+	left, err := p.parseWhereAnd()
+	if err != nil {
+		return nil, err
+	}
+	if left == nil {
+		return nil, nil
+	}
+	parts := []*CondNode{left}
+	for p.isCondWord("OR") {
+		p.next()
+		right, err := p.parseWhereAnd()
+		if err != nil {
+			return nil, err
+		}
+		if right == nil {
+			return nil, errf("expected condition after OR at %d", p.cur().pos)
+		}
+		parts = append(parts, right)
+	}
+	return OrNode(parts...), nil
+}
+
+// parseWhereAnd 解析 AND 层。BETWEEN 的 AND 由 parseCond 内部消费，不会走到这里。
+func (p *parser) parseWhereAnd() (*CondNode, error) {
+	left, err := p.parseWhereNot()
+	if err != nil {
+		return nil, err
+	}
+	if left == nil {
+		return nil, nil
+	}
+	parts := []*CondNode{left}
+	for p.isCondWord("AND") {
+		p.next()
+		right, err := p.parseWhereNot()
+		if err != nil {
+			return nil, err
+		}
+		if right == nil {
+			return nil, errf("expected condition after AND at %d", p.cur().pos)
+		}
+		parts = append(parts, right)
+	}
+	return AndNode(parts...), nil
+}
+
+// parseWhereNot 解析 NOT 层与括号条件组（优先级最高）。
+//
+// NOT IN / NOT LIKE / NOT BETWEEN / NOT EXISTS 属否定谓词形态，交给 parseCond
+// 以 Negated 标记处理——保持 Op 为肯定形态，索引下推与范围扫描可原样复用。
+func (p *parser) parseWhereNot() (*CondNode, error) {
+	if p.isCondWord("NOT") && !p.notStartsPredicate() {
+		p.next()
+		child, err := p.parseWhereNot()
+		if err != nil {
+			return nil, err
+		}
+		if child == nil {
+			return nil, errf("expected condition after NOT at %d", p.cur().pos)
+		}
+		return NotNode(child), nil
+	}
+	// 括号条件组：(cond OR cond)。解析失败或未闭合时回退，交给 parseCond
+	// 处理 (col1, col2) IN (...) 等以左括号开头的历史形态。
+	if p.cur().kind == tokLParen {
+		save := p.pos
+		p.next()
+		inner, err := p.parseWhereOr()
+		if err == nil && inner != nil && p.cur().kind == tokRParen {
+			p.next()
+			return inner, nil
+		}
+		p.pos = save
+	}
+	c, err := p.parseCond()
+	if err != nil {
+		return nil, err
+	}
+	return LeafNode(&c), nil
+}
+
+// isCondWord 判断当前 token 是否为指定条件关键字（大小写不敏感）。
+func (p *parser) isCondWord(word string) bool {
+	t := p.cur()
+	if t.kind != tokKeyword && t.kind != tokIdent {
+		return false
+	}
+	return strings.EqualFold(t.text, word)
+}
+
+// notStartsPredicate NOT 后是否紧跟 IN/LIKE/BETWEEN/EXISTS（否定谓词形态）。
+func (p *parser) notStartsPredicate() bool {
+	if p.pos+1 >= len(p.toks) {
+		return false
+	}
+	t := p.toks[p.pos+1]
+	if t.kind != tokKeyword && t.kind != tokIdent {
+		return false
+	}
+	switch strings.ToUpper(t.text) {
+	case "IN", "LIKE", "BETWEEN", "EXISTS":
+		return true
+	}
+	return false
 }
 
 // parseHaving 解析 HAVING 条件组（AND 组合，至少一个条件）。
@@ -3791,6 +3906,12 @@ func (p *parser) parseHavingRight(c *Cond) error {
 // parseCond 解析单个条件：左列（或 CASE 表达式）op 右值（支持 BETWEEN/IN/LIKE 与列引用右值）。
 func (p *parser) parseCond() (Cond, error) {
 	var c Cond
+	// v2.1.3 W3：否定谓词前缀 NOT IN / NOT LIKE / NOT BETWEEN / NOT EXISTS。
+	// 以 Negated 标记而非取反 Op，保持索引下推可复用肯定形态。
+	if p.cur().kind == tokKeyword && strings.EqualFold(p.cur().text, "NOT") {
+		c.Negated = true
+		p.next()
+	}
 	// TPC-C 兼容：行值 IN——(col1, col2) IN ((v1,v2),(v3,v4))。
 	// 仅当左括号内是"标识符,标识符,..."列列表且后随 IN 时进入本分支。
 	if p.cur().kind == tokLParen {
@@ -3842,6 +3963,11 @@ func (p *parser) parseCond() (Cond, error) {
 		} else {
 			c.LeftExpr = lexpr
 		}
+	}
+	// v2.1.3 W3：a NOT IN / a NOT LIKE / a NOT BETWEEN 形态。
+	if p.cur().kind == tokKeyword && strings.EqualFold(p.cur().text, "NOT") {
+		c.Negated = !c.Negated
+		p.next()
 	}
 	switch p.cur().kind {
 	case tokEq:
@@ -3914,6 +4040,19 @@ func (p *parser) parseCond() (Cond, error) {
 			if _, err := p.expect(tokRParen, ")"); err != nil {
 				return c, err
 			}
+			return c, nil
+		case "IS":
+			// v2.1.3 W3：IS NULL / IS NOT NULL 谓词（三值语义下区别于 = NULL）。
+			p.next()
+			c.Op = "IS NULL"
+			if p.cur().kind == tokKeyword && strings.EqualFold(p.cur().text, "NOT") {
+				p.next()
+				c.Op = "IS NOT NULL"
+			}
+			if p.cur().kind != tokKeyword || !strings.EqualFold(p.cur().text, "NULL") {
+				return c, errf("expected NULL after IS at %d, got %q", p.cur().pos, p.cur().text)
+			}
+			p.next()
 			return c, nil
 		case "LIKE":
 			c.Op = "LIKE"

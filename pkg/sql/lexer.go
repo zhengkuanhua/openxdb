@@ -48,6 +48,8 @@ var keywords = map[string]bool{
 	"WHERE": true, "ORDER": true, "BY": true, "ASC": true, "DESC": true,
 	"LIMIT": true, "OFFSET": true, "PRIMARY": true, "KEY": true, "UPDATE": true,
 	"SET": true, "DELETE": true, "AND": true, "INDEX": true, "ON": true,
+	// v2.1.3 W3：条件表达式树（OR 优先级最低，NOT 次之，IS NULL 判定）
+	"OR": true, "NOT": true, "IS": true,
 	"JOIN": true, "INNER": true, "LEFT": true, "OUTER": true,
 	"GROUP": true, "BETWEEN": true, "IN": true, "AS": true,
 	// P0-4：HAVING 子句（GROUP BY 后过滤）

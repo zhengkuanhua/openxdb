@@ -500,7 +500,7 @@ func (e *Executor) viewCheckRow(sess *Session, tx txn.Txn, meta *TableMeta, row 
 // 深拷贝（不污染视图定义 AST）、剥离限定名（须为基表名或其别名）、校验所有
 // 列均存在于基表。定义无 WHERE 时返回 nil（恒真，校验恒通过）。
 func buildViewCheckCond(meta *TableMeta, sel *SelectStmt, viewName string) (*Where, error) {
-	if sel == nil || sel.Where == nil || len(sel.Where.Conds) == 0 {
+	if sel == nil || sel.Where == nil || sel.Where.IsEmpty() {
 		return nil, nil
 	}
 	raw, err := json.Marshal(sel.Where)
@@ -510,6 +510,13 @@ func buildViewCheckCond(meta *TableMeta, sel *SelectStmt, viewName string) (*Whe
 	var out Where
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, &SQLError{Msg: "view " + viewName + " check option condition: " + err.Error()}
+	}
+	// v2.1.3 W3：JSON 深拷贝会把条件树叶子与 Conds 复制成互不相干的两份，
+	// 规范化只改 Conds 时树分支仍是原限定列名（含 OR 的视图可能绕过 CHECK 校验），
+	// 故拷贝后按中序把树叶子重新绑回 Conds 元素。
+	if out.Root != nil {
+		i := 0
+		rebindLeaves(out.Root, out.Conds, &i)
 	}
 	if err := normalizeCheckWhere(&out, meta, sel.From, sel.FromAlias, viewName); err != nil {
 		return nil, err

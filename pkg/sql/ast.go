@@ -49,11 +49,28 @@ type Cond struct {
 	TupleLeft []string  // 左操作数列名列表
 	TupleVals [][]Value // 右值元组列表
 	RightExpr *Expr     // 右操作数为算术表达式（T40；与 RightRef/Val/InList/Sub 互斥）
+	// Negated 否定谓词前缀（v2.1.3 W3）：NOT IN / NOT LIKE / NOT BETWEEN /
+	// NOT EXISTS 以及前置"NOT a = 1"。求值出口对单条件结果取反，
+	// 因此 Op 本身保持肯定形态（"IN" 而非 "NOT IN"），便于索引与下推复用。
+	Negated bool
 }
 
-// Where 条件组（全部 AND 语义）。
+// Where 条件组。
+//
+// v2.1.3 W3 起 Where 不再是"整体 AND"的平面列表，而是可选的条件表达式树：
+//   - Root == nil：旧式 AND 平面，语义完全由 Conds 决定（历史行为，零回归）；
+//   - Root != nil：Root 为完整语义（支持 AND/OR/NOT 与括号嵌套），Conds 仅是树内
+//     全部叶子的扁平快照（中序顺序），用于索引选择、下推与列依赖分析。
+//
+// 不变式：
+//  1. Root != nil 时，Conds 包含树中每个叶子各一份（顺序=中序），因此
+//     len(Conds) == 0 当且仅当条件为空（无 WHERE）仍然成立；
+//  2. 判定"行是否命中条件"只允许走 Root（matchWhere/matchWhereRelCached 会自动分派），
+//     禁止在非 IsFlat() 场景直接用 Conds 判真——Conds 是叶子集合而非合取式；
+//  3. 可以安全下推的合取子集必须通过 FlatConds() 获取（非 IsFlat 时自动降级为空）。
 type Where struct {
 	Conds []Cond
+	Root  *CondNode
 }
 
 func (Where) stmt() {}

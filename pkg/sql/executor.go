@@ -3836,7 +3836,9 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 // indexLookup 用二级索引满足 WHERE（等值/范围）与 ORDER BY。
 // 返回 rows=nil 表示无可用索引条件，应回退全表扫描。
 func (e *Executor) indexLookup(sess *Session, tx txn.Txn, meta *TableMeta, s *SelectStmt) ([][]Value, bool, error) {
-	if s.Where == nil || len(meta.Indexes) == 0 {
+	// v2.1.3 W3：非纯 AND 条件组不能用首个叶子构造索引范围——Conds 是叶子快照，
+	// 取任一叶子做范围都会丢掉 OR 的其它分支。此时放弃索引，走全表 + 树求值。
+	if s.Where == nil || s.Where.IsEmpty() || !s.Where.IsFlat() || len(meta.Indexes) == 0 {
 		return nil, false, nil
 	}
 	// 取第一个命中索引列的条件（非 !=）
@@ -4311,6 +4313,10 @@ type Rel struct {
 // hasAdvancedSelect 判断 SELECT 是否走增强路径（保留旧单表路径的索引优化与既有行为）。
 func hasAdvancedSelect(s *SelectStmt) bool {
 	if s.Subquery != nil || len(s.Joins) > 0 || len(s.GroupBy) > 0 || s.Distinct || s.Having != nil {
+		return true
+	}
+	// v2.1.3 W3：条件树（OR/NOT/括号组）必须走增强路径，旧单表路径只认 AND 平面。
+	if s.Where != nil && !s.Where.IsFlat() {
 		return true
 	}
 	if s.Where != nil {
@@ -7024,7 +7030,12 @@ func pkColTypeIn(meta *TableMeta, col string, kinds ...string) bool {
 }
 
 func (e *Executor) pkCondPlan(meta *TableMeta, w *Where, subCache map[*Cond]subqueryResult) (*pkPlan, error) {
-	if w == nil || len(w.Conds) == 0 {
+	if w == nil || w.IsEmpty() {
+		return nil, nil
+	}
+	// v2.1.3 W3：Conds 在非纯 AND 条件下只是叶子快照而非合取式，
+	// 用它推导主键前缀会漏掉 OR 的其它分支；此时放弃点查，交回通用扫描 + 树求值。
+	if !w.IsFlat() {
 		return nil, nil
 	}
 	for i := range w.Conds {
@@ -7236,88 +7247,168 @@ func (e *Executor) delIndexKeys(tx txn.Txn, meta *TableMeta, row []Value, pk []b
 	return applyOps(tx, ops)
 }
 
-// matchWhere 行级条件匹配（AND 组合；无 WHERE 恒真）。
-// 支持普通列条件与 CASE 左表达式条件（P2）。
+// matchWhere 行级条件匹配（无 WHERE 恒真）。
+// v2.1.3 W3：AND 平面走历史循环；含 OR/NOT/括号嵌套时走条件树求值。
 func matchWhere(meta *TableMeta, row []Value, w *Where) (bool, error) {
-	if w == nil || len(w.Conds) == 0 {
+	if w.IsEmpty() {
 		return true, nil
 	}
-	for _, c := range w.Conds {
-		if c.LeftCase != nil {
-			lv, err := evalCaseM1(meta, row, c.LeftCase)
-			if err != nil {
-				return false, err
-			}
-			if c.Op == "LIKE" {
-				if !likeMatch(lv.String(), c.Val.String()) {
-					return false, nil
-				}
-				continue
-			}
-			if !matchCond(lv, c.Op, c.Val) {
-				return false, nil
-			}
-			continue
-		}
-		if c.Op == "TUPLE_IN" {
-			// 行值 IN：(col1, col2) IN ((v1,v2),(v3,v4))——逐列取行值后与每个元组逐列比较。
-			hit := false
-			for _, tup := range c.TupleVals {
-				eq := true
-				for k, lc := range c.TupleLeft {
-					lvv, err := rowValue(meta, row, lc)
-					if err != nil {
-						return false, err
-					}
-					if k >= len(tup) || compareVal(lvv, tup[k]) != 0 {
-						eq = false
-						break
-					}
-				}
-				if eq {
-					hit = true
-					break
-				}
-			}
-			if !hit {
-				return false, nil
-			}
-			continue
-		}
-		v, err := rowValue(meta, row, c.Col)
+	if !w.IsFlat() {
+		t, err := evalNodeMeta(meta, row, w.Root)
 		if err != nil {
 			return false, err
 		}
-		switch c.Op {
-		case "LIKE":
-			if !likeMatch(v.String(), c.Val.String()) {
-				return false, nil
-			}
-		case "BETWEEN":
-			if compareVal(v, c.Val) < 0 || compareVal(v, c.Val2) > 0 {
-				return false, nil
-			}
-		case "IN":
-			if c.Sub != nil {
-				return false, nil // 无 tx 上下文，子查询 IN 不在行级过滤中匹配
-			}
-			hit := false
-			for _, iv := range c.InList {
-				if compareVal(v, iv) == 0 {
-					hit = true
-					break
-				}
-			}
-			if !hit {
-				return false, nil
-			}
-		default:
-			if !matchCond(v, c.Op, c.Val) {
-				return false, nil
-			}
+		return t == TruthTrue, nil
+	}
+	for i := range w.Conds {
+		ok, err := matchCondMeta(meta, row, &w.Conds[i])
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
 		}
 	}
 	return true, nil
+}
+
+// matchCondMeta 无 tx 上下文单条件判定入口：在 core 结果之上应用否定谓词。
+func matchCondMeta(meta *TableMeta, row []Value, c *Cond) (bool, error) {
+	ok, err := matchCondMetaCore(meta, row, c)
+	if err != nil {
+		return false, err
+	}
+	if c.Negated {
+		return !ok, nil
+	}
+	return ok, nil
+}
+
+// matchCondMetaCore 无 tx 上下文的行级单条件判定（历史 matchWhere 内循环体）。
+// 支持普通列条件、CASE 左表达式（P2）与行值 IN（TPC-C）。
+func matchCondMetaCore(meta *TableMeta, row []Value, c *Cond) (bool, error) {
+	if c.LeftCase != nil {
+		lv, err := evalCaseM1(meta, row, c.LeftCase)
+		if err != nil {
+			return false, err
+		}
+		if c.Op == "LIKE" {
+			return likeMatch(lv.String(), c.Val.String()), nil
+		}
+		return matchCond(lv, c.Op, c.Val), nil
+	}
+	if c.Op == "TUPLE_IN" {
+		// 行值 IN：(col1, col2) IN ((v1,v2),(v3,v4))——逐列取行值后与每个元组逐列比较。
+		for _, tup := range c.TupleVals {
+			eq := true
+			for k, lc := range c.TupleLeft {
+				lvv, err := rowValue(meta, row, lc)
+				if err != nil {
+					return false, err
+				}
+				if k >= len(tup) || compareVal(lvv, tup[k]) != 0 {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	v, err := rowValue(meta, row, c.Col)
+	if err != nil {
+		return false, err
+	}
+	switch c.Op {
+	case "LIKE":
+		return likeMatch(v.String(), c.Val.String()), nil
+	case "BETWEEN":
+		return compareVal(v, c.Val) >= 0 && compareVal(v, c.Val2) <= 0, nil
+	case "IN":
+		if c.Sub != nil {
+			return false, nil // 无 tx 上下文，子查询 IN 不在行级过滤中匹配
+		}
+		for _, iv := range c.InList {
+			if compareVal(v, iv) == 0 {
+				return true, nil
+			}
+		}
+		return false, nil
+	case "IS NULL":
+		return isNullValue(v), nil
+	case "IS NOT NULL":
+		return !isNullValue(v), nil
+	}
+	return matchCond(v, c.Op, c.Val), nil
+}
+
+// evalNodeMeta 无 tx 上下文的条件树求值（叶子走 matchCondMeta）。
+func evalNodeMeta(meta *TableMeta, row []Value, n *CondNode) (Truth, error) {
+	if n == nil {
+		return TruthTrue, nil
+	}
+	switch n.Kind {
+	case CondNodeLeaf:
+		if n.Leaf == nil {
+			return TruthTrue, nil
+		}
+		ok, err := matchCondMeta(meta, row, n.Leaf)
+		if err != nil {
+			return TruthUnknown, err
+		}
+		if ok {
+			return TruthTrue, nil
+		}
+		return TruthFalse, nil
+	case CondNodeAnd:
+		res := TruthTrue
+		for _, ch := range n.Children {
+			t, err := evalNodeMeta(meta, row, ch)
+			if err != nil {
+				return TruthUnknown, err
+			}
+			if t == TruthFalse {
+				return TruthFalse, nil
+			}
+			if t == TruthUnknown {
+				res = TruthUnknown
+			}
+		}
+		return res, nil
+	case CondNodeOr:
+		res := TruthFalse
+		for _, ch := range n.Children {
+			t, err := evalNodeMeta(meta, row, ch)
+			if err != nil {
+				return TruthUnknown, err
+			}
+			if t == TruthTrue {
+				return TruthTrue, nil
+			}
+			if t == TruthUnknown {
+				res = TruthUnknown
+			}
+		}
+		return res, nil
+	case CondNodeNot:
+		if len(n.Children) != 1 {
+			return TruthUnknown, errf("condition tree: NOT requires exactly one operand")
+		}
+		t, err := evalNodeMeta(meta, row, n.Children[0])
+		if err != nil {
+			return TruthUnknown, err
+		}
+		switch t {
+		case TruthTrue:
+			return TruthFalse, nil
+		case TruthFalse:
+			return TruthTrue, nil
+		}
+		return TruthUnknown, nil
+	}
+	return TruthUnknown, errf("condition tree: unknown node kind %d", n.Kind)
 }
 
 func matchCond(a Value, op string, b Value) bool {
@@ -8796,6 +8887,10 @@ func (e *Executor) planLines(s *SelectStmt, meta *TableMeta, tableRows int64) []
 // 判定与 accessOf 一致——点查/索引等值 rows=1；索引范围按表行数 1/3；
 // 全表扫描为表行数。
 func (e *Executor) estimateAccess(s *SelectStmt, meta *TableMeta, tableRows int64) (rows int64, estMs float64) {
+	// v2.1.3 W3：含 OR/NOT 的条件组不走点查/索引估算口径。
+	if s.Where != nil && !s.Where.IsFlat() {
+		return tableRows, 0.30 + 0.001*float64(tableRows)
+	}
 	if s.Where != nil && len(s.Where.Conds) == 1 {
 		c := s.Where.Conds[0]
 		if c.Col == meta.PK && c.Op == "=" && c.LeftCase == nil {
@@ -8827,6 +8922,10 @@ func (e *Executor) estimateAccess(s *SelectStmt, meta *TableMeta, tableRows int6
 
 // accessOf 判断单表访问路径：点查 / 索引扫描 / 全表扫描。
 func (e *Executor) accessOf(s *SelectStmt, meta *TableMeta) string {
+	// v2.1.3 W3：含 OR/NOT 的条件组只能全表扫描 + 树求值。
+	if s.Where != nil && !s.Where.IsFlat() {
+		return "table scan (full)"
+	}
 	if s.Where != nil && len(s.Where.Conds) == 1 {
 		c := s.Where.Conds[0]
 		if c.Col == meta.PK && c.Op == "=" && c.LeftCase == nil {

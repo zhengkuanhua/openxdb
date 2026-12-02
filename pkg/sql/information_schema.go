@@ -204,6 +204,11 @@ func buildInfoSchemaRows(t string, tabs []*TableMeta) [][]Value {
 
 // matchInfoSchemaWhere 对虚拟表行应用 WHERE（仅支持列名比较；IN/LIKE 等不在信息目录场景展开）。
 func matchInfoSchemaWhere(cols []string, row []Value, w *Where) (bool, error) {
+	// v2.1.3 W3：本函数只按 AND 平面求值，条件含 OR/NOT/嵌套时 Conds 不是合取式，
+	// 静默按 AND 会返回错误行集，故显式拒绝（登记于 KNOWN_LIMITATIONS）。
+	if !w.IsFlat() {
+		return false, &SQLError{Msg: "information_schema: OR/NOT conditions are not supported yet"}
+	}
 	for _, c := range w.Conds {
 		name := strings.ToUpper(c.Col)
 		idx := -1

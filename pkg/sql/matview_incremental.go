@@ -381,8 +381,13 @@ func (e *Executor) applyIncrementalRefresh(sess *Session, tx txn.Txn, mv *MatVie
 		cond := Cond{Col: info.basePK, Op: "=", Val: pkV}
 		if cloned.Where == nil {
 			cloned.Where = &Where{Conds: []Cond{cond}}
-		} else {
+		} else if cloned.Where.IsFlat() {
 			cloned.Where.Conds = append(cloned.Where.Conds, cond)
+		} else {
+			// v2.1.3 W3：定义 WHERE 含 OR/NOT 时，Conds 只是叶子快照，
+			// 直接追加不会进入条件树——必须作为树上的 AND 分支并入，
+			// 否则增量刷新会按缺主键约束的定义条件扫描出错误行集。
+			cloned.Where.setRoot(AndNode(cloned.Where.Root, LeafNode(&cond)))
 		}
 		res, err := e.execSelect(sess, cloned)
 		if err != nil {

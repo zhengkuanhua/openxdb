@@ -296,8 +296,16 @@ func (e *Executor) scalarSubquery(sess *Session, tx txn.Txn, sub *SelectStmt) (V
 // matchWhereRelCached 对 Rel 行执行 WHERE（子查询条件走预计算缓存，其余与
 // matchWhereRel 相同）。cache 为 nil 时子查询条件动态逐值执行（正确性兜底）。
 func (e *Executor) matchWhereRelCached(sess *Session, tx txn.Txn, rel *Rel, row []Value, w *Where, cache map[*Cond]subqueryResult) (bool, error) {
-	if w == nil || len(w.Conds) == 0 {
+	if w.IsEmpty() {
 		return true, nil
+	}
+	// v2.1.3 W3：含 OR/NOT/括号嵌套时走条件树求值，AND 平面仍走历史循环。
+	if !w.IsFlat() {
+		t, err := e.evalNode(sess, tx, rel, row, w.Root, cache)
+		if err != nil {
+			return false, err
+		}
+		return t == TruthTrue, nil
 	}
 	for i := range w.Conds {
 		ok, err := e.matchCondRelCached(sess, tx, rel, row, &w.Conds[i], cache)
@@ -311,9 +319,21 @@ func (e *Executor) matchWhereRelCached(sess *Session, tx txn.Txn, rel *Rel, row 
 	return true, nil
 }
 
-// matchCondRelCached 单条件求值：EXISTS/IN/标量子查询走缓存或动态执行；
-// 非子查询条件逻辑与 matchCondRel 一致。
+// matchCondRelCached 单条件求值入口：在 core 结果之上应用否定谓词（NOT IN 等）。
 func (e *Executor) matchCondRelCached(sess *Session, tx txn.Txn, rel *Rel, row []Value, c *Cond, cache map[*Cond]subqueryResult) (bool, error) {
+	ok, err := e.matchCondRelCore(sess, tx, rel, row, c, cache)
+	if err != nil {
+		return false, err
+	}
+	if c.Negated {
+		return !ok, nil
+	}
+	return ok, nil
+}
+
+// matchCondRelCore 单条件求值核心：EXISTS/IN/标量子查询走缓存或动态执行；
+// 非子查询条件逻辑与 matchCondRel 一致；Op 恒为肯定形态（否定由上层 Negated 处理）。
+func (e *Executor) matchCondRelCore(sess *Session, tx txn.Txn, rel *Rel, row []Value, c *Cond, cache map[*Cond]subqueryResult) (bool, error) {
 	// EXISTS：无左操作数，直接判定。
 	if c.Op == "EXISTS" {
 		if r, ok := cache[c]; ok {
@@ -398,6 +418,10 @@ func (e *Executor) matchCondRelCached(sess *Session, tx txn.Txn, rel *Rel, row [
 			}
 		}
 		return false, nil
+	case "IS NULL":
+		return isNullValue(a), nil
+	case "IS NOT NULL":
+		return !isNullValue(a), nil
 	}
 	return false, errf("unsupported op %q", c.Op)
 }
