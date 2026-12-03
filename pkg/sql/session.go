@@ -38,6 +38,13 @@ type Session struct {
 	userMu  sync.RWMutex
 	curUser string
 
+	// v2.1.4 W4：CONNECTION_ID() 的会话标识。取值由 AssignConnID 惰性分配
+	// （进程内单调递增），0 表示"尚未分配"——未经过执行入口的内部会话
+	// （如测试直接构造、物化视图刷新等）不会凭空拿到别人的 ID。该字段
+	// 只读使用，不加锁：分配发生在语句执行前的单 goroutine 段内，与
+	// curUser 的写入点同源（连接内串行语义）。
+	connID int64
+
 	// 显式事务状态（BEGIN 后置位，COMMIT/ROLLBACK 复位）。
 	inTx  bool
 	curTx txn.Txn

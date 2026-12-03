@@ -100,6 +100,12 @@
 - **影响**：`DESCRIBE` 只读表元数据、不扫行数据、不改元数据；不支持 MySQL 的 `DESCRIBE <t> <col>` 单列形式、`DESCRIBE <SELECT>` 与 `SHOW COLUMNS` 的 `LIKE` / `WHERE` 过滤子句；表不存在返回 `table not exists: <t>`，与 `SHOW CREATE TABLE` / `SHOW INDEX` 同一错误口径；复合唯一索引的成员按 MySQL 口径回落为 `MUL`（只有单列唯一索引为 `UNI`）。
 - **建议**：需按列名过滤时在应用层筛结果集，或直接查 `information_schema.columns`（带 `WHERE` 条件）；需要原始 MySQL 类型名（如 `BIGINT` / `VARCHAR(32)`）请在应用侧维护映射表，内核一律回放归一后的类型。
 
+### 1.14 内置标量函数族边界
+- 限制：v2.1.4 W4起注册字符串/数值/NULL/时间/类型转换五族带参标量函数，与JSON函数族共用Expr.Fn求值入口（scalar_func.go的evalFuncCall）。
+- 已支持：CONCAT、UPPER/UCASE、LOWER/LCASE、LENGTH/OCTET_LENGTH、CHAR_LENGTH/CHARACTER_LENGTH、SUBSTR/SUBSTRING、TRIM/LTRIM/RTRIM、REPLACE、ROUND/CEIL/CEILING/FLOOR、ABS/MOD/POWER、IFNULL/COALESCE/NULLIF、CAST、NOW/CURRENT_TIMESTAMP/CURDATE/CURRENT_DATE、CONNECTION_ID。
+- 影响：TRIM仅按半角空格裁剪，TRIM(BOTH/LEADING/TRAILING ... FROM ...)未支持；CAST目标类型收敛到内核五类型（INT/TEXT/DATE/DECIMAL/BLOB），CHAR(n)长度语义与SIGNED/UNSIGNED完整整数族未支持，非法数值前缀按0处理；ROUND整数位结果落INT、其余落DECIMAL，MOD/POWER按DECIMAL默认4位小数，POWER非有限值或超出int64缩放返回NULL；NOW/CURDATE/CONNECTION_ID按会话或时钟求值，出现在投影列时不进入M9查询缓存；CONNECTION_ID由执行入口惰性分配、进程内单调递增，未经执行入口的会话返回0。
+- 建议：需精确小数位用DECIMAL列或CAST(x AS DECIMAL(p,s))；按字节计长用LENGTH、按字符计长用CHAR_LENGTH；会话标识可用CONNECTION_ID但不可跨进程持久化依赖。
+
 ## 2. 性能边界
 
 ### 2.1 协议/解析性能边界（v1.13.0 已落地 P1 并发处理；v1.14.0 落地 P0 只读并行 + P1 组提交定时窗口）
@@ -323,6 +329,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-FUN-111 | `CAST` 未注册（需类型转换桥） | 1.1 / 1.4 | v2.1.4 | W5 |
 | TC-FUN-112 | `CONNECTION_ID()` 未注册（会话信息函数族缺项） | 1.9 | v2.1.3 | W4 |
 | TC-FUN-113 | `CREATE FUNCTION`（`CREATE` 分支缺 `FUNCTION`） | 1.3 | v2.2.0 | W8 |
+
+> v2.1.4 W4 落地状态（2026-12-03）：`TC-FUN-101` ~ `TC-FUN-110`、`TC-FUN-112` 已实现，`TC-FUN-111`（`CAST`）随 W4 函数族一并落地（原计划列在 W5），以上 12 条可从 KNOWN 清单移出，实现见 `pkg/sql/scalar_func.go`、用例见 `pkg/sql/w4_scalar_func_test.go`，能力边界见 §1.14；`TC-FUN-113`（`CREATE FUNCTION` 语法分支）仍保留，属 v2.2.0 W8。
 
 ### 7.4 M5 / M6 / M7 / M8 存储程序与事务（7 条）
 

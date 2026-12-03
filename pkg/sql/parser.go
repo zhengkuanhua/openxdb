@@ -3022,8 +3022,23 @@ func (p *parser) parseSelectColumn() (SelectColumn, error) {
 	// 保持原有关键字报错语义不变（如 SELECT USER FROM t 仍报 expected
 	// select column），避免把关键字放宽成列标识符。
 	if p.cur().kind == tokKeyword && p.peekKind() == tokLParen {
-		if upper := strings.ToUpper(p.cur().text); isSessionInfoFunc(upper) {
+		upper := strings.ToUpper(p.cur().text)
+		if isSessionInfoFunc(upper) {
 			return p.parseScalarFuncColumn(upper)
+		}
+		// v2.1.4 W4：部分内置函数名同时被既有语法占用为关键字（REPLACE 与
+		// REPLACE INTO 同名；CAST 本身也登记为关键字），"关键字 + 左括号"形态
+		// 按函数调用解析为表达式列，不带括号时仍保持原有关键字语义。
+		if upper == "CAST" || isScalarFuncName(upper) || isJSONFuncName(upper) {
+			expr, err := p.parseExpr()
+			if err != nil {
+				return SelectColumn{}, err
+			}
+			sc := SelectColumn{Raw: expr.Raw, Expr: expr, Name: expr.Raw}
+			if err := p.parseSelectAlias(&sc); err != nil {
+				return SelectColumn{}, err
+			}
+			return sc, nil
 		}
 	}
 	if p.cur().kind == tokIdent {
@@ -3043,10 +3058,17 @@ func (p *parser) parseSelectColumn() (SelectColumn, error) {
 				// 投影路径，见 session_func.go）。含义与无 schema 概念下的
 				// 返回值约定见 KNOWN_LIMITATIONS §1.9。
 				return p.parseScalarFuncColumn(upper)
+			case "NOW", "CURDATE", "CURRENT_DATE", "CURRENT_TIMESTAMP", "CONNECTION_ID":
+				// v2.1.4 W4：时间与会话函数（NOW / CURDATE / CONNECTION_ID 等），
+				// 无参且按会话或时钟求值，与会话信息函数共用同一投影路径
+				// （evalScalarFuncWithSession，见 session_func.go）。返回值随
+				// 会话/时钟变化，故与 USER() 一样不参与 M9 查询缓存。
+				return p.parseScalarFuncColumn(upper)
 			}
 			// v1.19.0 D6：JSON 函数列交给下方通用 parseExpr 解析（Expr 承载 Fn 节点），
-			// 以便与算术表达式、别名等组合；其余未注册函数名保持原有报错。
-			if !isJSONFuncName(upper) {
+			// 以便与算术表达式、别名等组合；v2.1.4 W4 起同一路径覆盖通用标量
+			// 函数族（scalar_func.go）；其余未注册函数名保持原有报错。
+			if !isJSONFuncName(upper) && !isScalarFuncName(upper) {
 				p.next()
 				return SelectColumn{}, errf("function %q not supported", first)
 			}
@@ -3213,6 +3235,55 @@ func (p *parser) parseJSONFuncExpr() (*Expr, error) {
 	return &Expr{Fn: name, Args: args, Raw: name + "(" + strings.Join(raws, ", ") + ")"}, nil
 }
 
+// parseCastExpr 解析 CAST(expr AS type[(p[,s])])（v2.1.4 W4，TC-FUN-111）。
+// 目标类型在解析层归一为规范文本（如 INT / TEXT / DECIMAL(12,2)）并作为
+// 第二实参字面量挂在 Fn 节点上，求值时由 castFunc 拆分后走既有强转逻辑
+// （coerceValueScaled），既复用函数调用路径又保留 DECIMAL(p,s) 精度参数。
+func (p *parser) parseCastExpr() (*Expr, error) {
+	p.next() // CAST
+	if _, err := p.expect(tokLParen, "("); err != nil {
+		return nil, err
+	}
+	arg, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("AS"); err != nil {
+		return nil, err
+	}
+	if p.cur().kind != tokIdent && p.cur().kind != tokKeyword {
+		return nil, errf("expected type in CAST at %d, got %q", p.cur().pos, p.cur().text)
+	}
+	spec := strings.ToUpper(p.cur().text)
+	p.next()
+	if p.cur().kind == tokLParen {
+		p.next()
+		parts := make([]string, 0, 2)
+		for {
+			tok, terr := p.expect(tokNumber, "type parameter")
+			if terr != nil {
+				return nil, terr
+			}
+			parts = append(parts, tok.text)
+			if p.cur().kind == tokComma {
+				p.next()
+				continue
+			}
+			break
+		}
+		if _, err := p.expect(tokRParen, ")"); err != nil {
+			return nil, err
+		}
+		spec += "(" + strings.Join(parts, ",") + ")"
+	}
+	if _, err := p.expect(tokRParen, ")"); err != nil {
+		return nil, err
+	}
+	typeVal := Value{Kind: "TEXT", S: spec}
+	raw := "CAST(" + arg.Raw + " AS " + spec + ")"
+	return &Expr{Fn: "CAST", Args: []*Expr{arg, &Expr{Val: &typeVal, Raw: spec}}, Raw: raw}, nil
+}
+
 // parseExpr 解析算术表达式。表达式结束时不消费后续 token（由调用方决定边界）。
 func (p *parser) parseExpr() (*Expr, error) {
 	return p.parseExprAddSub()
@@ -3357,8 +3428,17 @@ func (p *parser) parseExprPrimary() (*Expr, error) {
 		}
 		// v1.19.0 D6：JSON 函数调用（表达式位置，可在 WHERE / UPDATE SET / CASE /
 		// 其它函数实参中嵌套使用）。先于列引用识别，避免被当成裸列名。
-		if isJSONFuncName(p.cur().text) && p.pos+1 < len(p.toks) && p.toks[p.pos+1].kind == tokLParen {
-			return p.parseJSONFuncExpr()
+		// v2.1.4 W4：同一 Fn 节点承载通用标量函数（CONCAT / UPPER / ROUND /
+		// IFNULL 等，见 scalar_func.go）；CAST(expr AS type) 因含 AS 关键字
+		// 需独立解析，其余函数统一走 parseJSONFuncExpr 的实参解析逻辑。
+		if p.pos+1 < len(p.toks) && p.toks[p.pos+1].kind == tokLParen {
+			name := strings.ToUpper(p.cur().text)
+			if name == "CAST" {
+				return p.parseCastExpr()
+			}
+			if isJSONFuncName(name) || isScalarFuncName(name) {
+				return p.parseJSONFuncExpr()
+			}
 		}
 		ref, col, err := p.parseColumnRef()
 		if err != nil {
@@ -3379,6 +3459,17 @@ func (p *parser) parseExprPrimary() (*Expr, error) {
 			p.next()
 			v := Value{Kind: "NULL"}
 			return &Expr{Val: &v, Raw: "NULL"}, nil
+		}
+		// v2.1.4 W4：REPLACE / CAST 等名字同时是既有语法关键字，"关键字 + 左
+		// 括号"形态在表达式位置按内置函数调用解析（与 ident 分支同一套入口）。
+		if p.pos+1 < len(p.toks) && p.toks[p.pos+1].kind == tokLParen {
+			name := strings.ToUpper(p.cur().text)
+			if name == "CAST" {
+				return p.parseCastExpr()
+			}
+			if isJSONFuncName(name) || isScalarFuncName(name) {
+				return p.parseJSONFuncExpr()
+			}
 		}
 		return nil, errf("expected expression at %d, got %q", p.cur().pos, p.cur().text)
 	}

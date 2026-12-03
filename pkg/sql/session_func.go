@@ -15,7 +15,10 @@
 
 package sql
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 // v2.1.0 H5：MySQL 会话信息函数（DATABASE / SCHEMA / USER /
 // CURRENT_USER / SESSION_USER / SYSTEM_USER）。
@@ -52,12 +55,27 @@ const (
 )
 
 // isSessionInfoFunc 判定函数名是否为已登记的会话信息函数（大小写不敏感）。
+// v2.1.4 W4 起 CONNECTION_ID() 并入本组：同为"随会话变化、与数据无关"的
+// 无参函数，共用投影求值路径与缓存准入判定。
 func isSessionInfoFunc(name string) bool {
 	switch strings.ToUpper(name) {
-	case "DATABASE", "SCHEMA", "USER", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER":
+	case "DATABASE", "SCHEMA", "USER", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER",
+		"CONNECTION_ID":
 		return true
 	}
 	return false
+}
+
+// isVolatileNoArgFunc 判定无参函数是否"随会话或时钟变化"（易变函数）。
+// 这类函数出现在投影列时禁止参与 M9 查询缓存：一旦被缓存复用，会把
+// A 会话的 USER()/CONNECTION_ID() 或旧时间戳返回给其它语句。
+// VERSION() 在同一进程内恒定，属常量函数，不在本组。
+func isVolatileNoArgFunc(name string) bool {
+	switch strings.ToUpper(name) {
+	case "NOW", "CURRENT_TIMESTAMP", "CURDATE", "CURRENT_DATE":
+		return true
+	}
+	return isSessionInfoFunc(name)
 }
 
 // evalSessionInfoFunc 求值会话信息函数；handled=false 表示非本组函数，
@@ -78,8 +96,45 @@ func evalSessionInfoFunc(sess *Session, name string) (Value, bool) {
 		// 仅在 SQL SECURITY DEFINER 视图/存储过程切换身份时出现；OpenXDB
 		// 无 DEFINER 上下文切换，二者恒等（见 KNOWN_LIMITATIONS §1.9）。
 		return Value{Kind: "TEXT", S: sessionAccount(sess)}, true
+	case "CONNECTION_ID":
+		// v2.1.4 W4：连接标识。取值为进程内单调递增的会话序号，只保证
+		// "同一会话内稳定、不同会话不相同"，不保证与 MySQL 的自增步长
+		// 或复连接后复用同一 ID 的行为一致（边界见 KNOWN_LIMITATIONS §4）。
+		return Value{Kind: "INT", I: sessionConnID(sess)}, true
 	}
 	return Value{}, false
+}
+
+// sessionConnID 返回会话连接 ID；nil 会话或尚未分配时返回 0。
+func sessionConnID(sess *Session) int64 {
+	if sess == nil {
+		return 0
+	}
+	return sess.connID
+}
+
+// connIDSeq / connIDMu 连接 ID 分配器。用互斥锁而非 atomic：分配频率为
+// 每连接一次（远低于语句频率），不值得引入 sync/atomic 依赖与 32 位平台
+// 上的对齐约束。
+var (
+	connIDMu  sync.Mutex
+	connIDSeq int64
+)
+
+// AssignConnID 为会话分配并返回连接 ID（v2.1.4 W4，幂等）。
+// 由执行入口在语句执行前调用；重复调用返回首次分配的 ID，保证同一会话
+// 的多条语句看到一致结果。0 为保留值，分配从 1 开始。
+func (s *Session) AssignConnID() int64 {
+	if s == nil {
+		return 0
+	}
+	connIDMu.Lock()
+	defer connIDMu.Unlock()
+	if s.connID == 0 {
+		connIDSeq++
+		s.connID = connIDSeq
+	}
+	return s.connID
 }
 
 // evalScalarFuncWithSession 无参标量函数统一求值入口：先按会话信息函数
@@ -144,7 +199,7 @@ func selectHasSessionInfoFunc(s *SelectStmt) bool {
 		return false
 	}
 	for i := range s.Columns {
-		if s.Columns[i].Func != "" && isSessionInfoFunc(s.Columns[i].Func) {
+		if s.Columns[i].Func != "" && isVolatileNoArgFunc(s.Columns[i].Func) {
 			return true
 		}
 	}

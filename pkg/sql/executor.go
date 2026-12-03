@@ -861,6 +861,10 @@ func (e *Executor) ExecuteTextAsSession(stmt Stmt, sqlText, user string, sess *S
 	// 会话信息函数取同一值。
 	if sess != nil {
 		sess.SetCurrentUser(user)
+		// v2.1.4 W4：连接 ID 惰性分配（幂等），供 CONNECTION_ID() 求值。
+		// 与 SetCurrentUser 同点挂载：两者都在语句执行前的单 goroutine 段
+		// 写入，语义同为"本语句所属会话的身份标识"。
+		sess.AssignConnID()
 	}
 	// D6.2：replica 只读强制——写语句（isWriteStmt 白名单）在 replica
 	// 模式下一律拒绝，只读查询/事务控制/配置语句放行（仅 replica 模式
@@ -3540,11 +3544,21 @@ func (e *Executor) resolveWhereVars(sess *Session, w *Where) error {
 // pkg/version，发版只需改 pkg/version.Version 一处）。
 const serverVersionString = version.ServerVersion
 
-// evalScalarFunc 求值无参标量内置函数（D7.2：VERSION()）。
+// evalScalarFunc 求值无参标量内置函数（D7.2：VERSION()；v2.1.4 W4 起
+// 追加时间函数 NOW / CURDATE / CURRENT_DATE / CURRENT_TIMESTAMP）。
+// 说明：这些函数每次求值都取样当前时间，属易变函数，不能参与 M9 查询缓存；
+// 缓存准入由 selectHasSessionInfoFunc / isVolatileNoArgFunc 统一判定
+// （见 session_func.go）。
 func evalScalarFunc(name string) (Value, error) {
 	switch name {
 	case "VERSION":
 		return Value{Kind: "TEXT", S: serverVersionString}, nil
+	case "NOW", "CURRENT_TIMESTAMP":
+		// 与 CURRENT_TIMESTAMP 列默认值同口径（resolveDefaultValue），
+		// 统一 "YYYY-MM-DD HH:MM:SS" 文本，Kind 为 DATE。
+		return Value{Kind: "DATE", S: time.Now().Format("2006-01-02 15:04:05")}, nil
+	case "CURDATE", "CURRENT_DATE":
+		return Value{Kind: "DATE", S: time.Now().Format("2006-01-02")}, nil
 	}
 	return Value{}, errf("unsupported scalar function %q", name)
 }
@@ -4784,7 +4798,9 @@ func evalExprForRow(rel *Rel, row []Value, e *Expr) (Value, error) {
 			args[i] = v
 			isJSON[i] = a.isFuncCall()
 		}
-		return jsonFuncValue(e.Fn, args, isJSON)
+		// v2.1.4 W4：函数调用统一入口（通用标量函数优先，未命中回退 JSON
+		// 函数族），见 scalar_func.go 的 evalFuncCall。
+		return evalFuncCall(e.Fn, args, isJSON)
 	}
 	switch e.Op {
 	case "":
@@ -4838,7 +4854,9 @@ func evalSetExpr(meta *TableMeta, row []Value, e *Expr) (Value, error) {
 			args[i] = v
 			isJSON[i] = a.isFuncCall()
 		}
-		return jsonFuncValue(e.Fn, args, isJSON)
+		// v2.1.4 W4：函数调用统一入口（通用标量函数优先，未命中回退 JSON
+		// 函数族），见 scalar_func.go 的 evalFuncCall。
+		return evalFuncCall(e.Fn, args, isJSON)
 	}
 	switch e.Op {
 	case "":
