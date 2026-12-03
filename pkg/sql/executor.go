@@ -1086,6 +1086,9 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 		return e.execShowIndex(sess, s)
 	case *ShowCreateStmt:
 		return e.execShowCreate(sess, s)
+	case *DescribeStmt:
+		// v2.1.4 W5（TC-DDL-111）：DESCRIBE / DESC / SHOW COLUMNS 共用列清单执行路径。
+		return e.execDescribe(sess, s)
 	case *ShowSlowQueriesStmt:
 		return e.execShowSlowQueries(sess, s)
 	case *ExplainStmt:
@@ -2687,8 +2690,9 @@ func (e *Executor) execAlterTable(sess *Session, s *AlterTableStmt) (*Result, er
 				return nil, &SQLError{Msg: "cannot modify indexed column: " + s.Col + " (drop index first)"}
 			}
 		}
-		if meta.Columns[idx].Type == s.NewType && meta.Columns[idx].Scale == s.Column.Scale {
-			// 同类型同精度幂等：无行重写
+		if meta.Columns[idx].Type == s.NewType && meta.Columns[idx].Scale == s.Column.Scale &&
+			sameIntParams(meta.Columns[idx].Params, s.Column.Params) {
+			// 同类型同精度同参数幂等：无行重写
 			return &Result{AffectedRows: 0}, nil
 		}
 		// 旧列布局解码（行字节按旧类型编码），转换后按新布局编码重写。
@@ -2696,6 +2700,9 @@ func (e *Executor) execAlterTable(sess *Session, s *AlterTableStmt) (*Result, er
 		old.Columns = append([]ColumnDef(nil), meta.Columns...)
 		old.Indexes = append([]IndexMeta(nil), meta.Indexes...)
 		meta.Columns[idx].Type = s.NewType
+		// v2.1.4 W5：同步列类型精度参数（VARCHAR(40) / DECIMAL(10,2)），否则 MODIFY 之后
+		// DESCRIBE 与 SHOW CREATE TABLE 的列类型会丢失参数（W1 只同步了 DECIMAL 的 Scale）。
+		meta.Columns[idx].Params = append([]int(nil), s.Column.Params...)
 		// v1.12.0 高精度：DECIMAL 声明 scale 同步更新（同类型改精度走行重写）。
 		if s.Column.Scale > 0 {
 			meta.Columns[idx].Scale = s.Column.Scale

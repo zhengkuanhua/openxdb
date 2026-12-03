@@ -140,6 +140,9 @@ func (p *parser) parseStmt() (Stmt, error) {
 		return p.parseShow()
 	case "EXPLAIN":
 		return p.parseExplain()
+	// v2.1.4 W5（TC-DDL-111）：DESCRIBE / DESC <t> 与 SHOW COLUMNS FROM <t> 等价。
+	case "DESCRIBE", "DESC":
+		return p.parseDescribe()
 	case "ADD":
 		return p.parseAddNode()
 	case "ASSIGN":
@@ -4377,6 +4380,12 @@ func (p *parser) parseShow() (Stmt, error) {
 	if err := p.expectKeyword("SHOW"); err != nil {
 		return nil, err
 	}
+	// v2.1.4 W5（TC-DDL-111）：SHOW FULL COLUMNS / SHOW FULL FIELDS 的 FULL 修饰词在此消费，
+	// 其余 SHOW 分支不受影响（FULL 只在 COLUMNS/FIELDS 前被当作修饰词）。
+	if p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "FULL") &&
+		(p.peekIdentIs("COLUMNS") || p.peekIdentIs("FIELDS")) {
+		p.next()
+	}
 	switch strings.ToUpper(p.cur().text) {
 	case "TABLES":
 		p.next()
@@ -4453,6 +4462,18 @@ func (p *parser) parseShow() (Stmt, error) {
 			return nil, err
 		}
 		return &ShowCreateStmt{Table: nameTok.text}, nil
+	case "COLUMNS", "FIELDS":
+		// v2.1.4 W5（TC-DDL-111）：SHOW [FULL] COLUMNS FROM|IN <t> 与 DESCRIBE <t> 等价。
+		p.next()
+		if !strings.EqualFold(p.cur().text, "FROM") && !strings.EqualFold(p.cur().text, "IN") {
+			return nil, errf("expected FROM or IN after SHOW COLUMNS at %d, got %q", p.cur().pos, p.cur().text)
+		}
+		p.next()
+		nameTok, err := p.expect(tokIdent, "table name")
+		if err != nil {
+			return nil, err
+		}
+		return &DescribeStmt{Table: nameTok.text}, nil
 	case "VIEWS":
 		p.next()
 		return &ShowViewsStmt{}, nil
@@ -4611,10 +4632,28 @@ func (p *parser) parseShow() (Stmt, error) {
 	return nil, errf("expected TABLES, INDEX, SLOWQUERIES, NODES, REGION ROUTES, VIEWS or USERS after SHOW at %d, got %q", p.cur().pos, p.cur().text)
 }
 
-// parseExplain EXPLAIN <SELECT>（不实际执行查询）。
+// parseDescribe DESCRIBE <t> / DESC <t>（v2.1.4 W5，TC-DDL-111）：
+// 表名按标识符读取，输出列清单（与 SHOW COLUMNS FROM <t> 共用一个 AST）。
+func (p *parser) parseDescribe() (Stmt, error) {
+	// DESCRIBE / DESC 已在分派层识别，这里统一前进一格。
+	p.next()
+	nameTok, err := p.expect(tokIdent, "table name")
+	if err != nil {
+		return nil, err
+	}
+	return &DescribeStmt{Table: nameTok.text}, nil
+}
+
+// parseExplain EXPLAIN <SELECT>（不实际执行查询）。DESCRIBE 之外的 EXPLAIN <t> 见下方表名兜底。
 func (p *parser) parseExplain() (Stmt, error) {
 	if err := p.expectKeyword("EXPLAIN"); err != nil {
 		return nil, err
+	}
+	// v2.1.4 W5（TC-DDL-111）：MySQL 允许 EXPLAIN <t> 等价 DESCRIBE <t>，表名入口直落列清单。
+	if p.cur().kind == tokIdent {
+		tok := p.cur()
+		p.next()
+		return &DescribeStmt{Table: tok.text}, nil
 	}
 	if p.cur().kind != tokKeyword || p.cur().text != "SELECT" {
 		return nil, errf("expected SELECT after EXPLAIN at %d, got %q", p.cur().pos, p.cur().text)

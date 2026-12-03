@@ -785,6 +785,15 @@ type ShowCreateStmt struct {
 
 func (ShowCreateStmt) stmt() {}
 
+// DescribeStmt DESCRIBE <t> | DESC <t> | SHOW COLUMNS FROM <t>（v2.1.4 W5，TC-DDL-111）：
+// 基于存储元数据输出列清单，列约定与 MySQL 一致（Field | Type | Null | Key | Default | Extra）。
+// 三条语句共用同一 AST，执行期不区分入口。
+type DescribeStmt struct {
+	Table string
+}
+
+func (DescribeStmt) stmt() {}
+
 // ShowSlowQueriesStmt SHOW SLOWQUERIES [SUMMARY [TOP <n>]]：
 // 无 SUMMARY 查看慢查询记录列表；SUMMARY 输出按阈值区间汇总 + TOP N 最慢明细报表
 // （D3.2 slowlog 闭环；n 为 TOP 明细条数，默认 10）。

@@ -45,6 +45,7 @@ type token struct {
 var keywords = map[string]bool{
 	"CREATE": true, "TABLE": true, "DROP": true, "IF": true, "EXISTS": true, "INSERT": true,
 	"INTO": true, "VALUES": true, "SELECT": true, "FROM": true, "DISTINCT": true,
+	"DESCRIBE": true,
 	"WHERE": true, "ORDER": true, "BY": true, "ASC": true, "DESC": true,
 	"LIMIT": true, "OFFSET": true, "PRIMARY": true, "KEY": true, "UPDATE": true,
 	"SET": true, "DELETE": true, "AND": true, "INDEX": true, "ON": true,

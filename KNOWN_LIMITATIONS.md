@@ -12,7 +12,7 @@
 
 ### 1.1 SQL 为子集（非完整标准）
 
-- **限制描述**：OpenXDB 实现的是 SQL 子集，并非完整 SQL 标准。当前 `HAVING` 子句、聚合表达式参数（如 `SUM(a+b)`）、`COUNT(DISTINCT expr)` 及 `GROUP BY` 后 `ORDER BY`/`LIMIT` 已支持（v1.2.0，详见 docs/T41_sql_having_groupby.md）；v1.6.0 起补齐 `ALTER TABLE ... MODIFY COLUMN` 列级类型变更、`CREATE DATABASE [IF NOT EXISTS]` / `DROP DATABASE` / `SHOW DATABASES` / `USE <db>` 多库目录与 `db.tbl` 前缀（详见 docs/T43_sql_database_alter_window）；窗口函数支持多列 `ORDER BY`（RANGE 帧仍限首列键域）；DDL/DML/查询能力以产品手册第 4 章 SQL 参考为准。
+- **限制描述**：OpenXDB 实现的是 SQL 子集，并非完整 SQL 标准。当前 `HAVING` 子句、聚合表达式参数（如 `SUM(a+b)`）、`COUNT(DISTINCT expr)` 及 `GROUP BY` 后 `ORDER BY`/`LIMIT` 已支持（v1.2.0，详见 docs/T41_sql_having_groupby.md）；v1.6.0 起补齐 `ALTER TABLE ... MODIFY COLUMN` 列级类型变更、`CREATE DATABASE [IF NOT EXISTS]` / `DROP DATABASE` / `SHOW DATABASES` / `USE <db>` 多库目录与 `db.tbl` 前缀（详见 docs/T43_sql_database_alter_window）；窗口函数支持多列 `ORDER BY`（RANGE 帧仍限首列键域）；v2.1.4 W5 起补齐 `DESCRIBE` / `DESC` / `SHOW [FULL] COLUMNS|FIELDS FROM|IN` / `EXPLAIN <t>` 列清单入口（口径见 §1.13）；DDL/DML/查询能力以产品手册第 4 章 SQL 参考为准。
 - **影响**：迁移自 MySQL/PostgreSQL 等系统的存量 SQL 可能需要改写；依赖完整窗口（如多列窗口排序列）与子查询等高级分析场景仍受限。
 - **建议**：迁移前对照 SQL 参考做语法兼容性评审；复杂分析需求可先用 `EXPLAIN` 与子查询/视图组合验证等价改写。
 
@@ -94,6 +94,12 @@
 - **影响**：声明兼容降低 MySQL 语法迁移成本，但类型语义按内核能力降级——需要毫秒级时刻、浮点科学计数范围或超过 12 位小数的场景，写入后取值与 MySQL 不一致（时刻截断、浮点转定点舍入）；依赖 `COLUMN_TYPE` / `DATA_TYPE` 做类型反射的工具会看到归一后的类型而非原始声明。
 - **建议**：需精确保留时刻时用 `TEXT` 存 ISO 字符串（或冗余 `DATE` 列供范围过滤）；浮点列如需保证精度，直接声明 `DECIMAL(p,s)` 并显式指定小数位；`JSON` 列在应用层完成合法性校验，写入前用 `JSON_VALID` 断言；迁移上游 MySQL 表结构时按上述映射核对降级影响，不要假定类型名兼容即语义等价。
 - **修复记录**：本轮关闭 `TC-DDL-101`（`BIGINT`）、`TC-DDL-102`（`BOOLEAN`）、`TC-DDL-103`（`FLOAT`）、`TC-DDL-104`（`DOUBLE`）、`TC-DDL-105`（`DATETIME`）、`TC-DDL-106`（`JSON`）与 `TC-DDL-110`（`ALTER ... ADD COLUMN` 带长度路径未复用类型归一）；回归用例见 `pkg/sql/ddl_w1_type_test.go`（`TestTypeWhitelistCreate` / `TestTypeWhitelistRoundTrip` / `TestTypeWhitelistAlter` / `TestTypeWhitelistReject` / `TestTypeWhitelistCaseInsensitive`）。
+### 1.13 列清单展示（`DESCRIBE` / `SHOW COLUMNS`）边界
+
+- **限制描述**：v2.1.4 W5 起支持 `DESCRIBE <t>` / `DESC <t>` / `SHOW [FULL] COLUMNS|FIELDS FROM|IN <t>` / `EXPLAIN <t>`，四个入口共用同一 AST 与同一执行路径，输出列固定为 `Field | Type | Null | Key | Default | Extra`（MySQL 顺序）。取值口径：`Type` 为内核归一类型原文大写并回放精度参数（`VARCHAR(32)` → `TEXT(32)`、`DECIMAL(12,2)` → `DECIMAL(12,2)`），与 §1.12 及 `SHOW CREATE TABLE` 同一事实源，不保留原始 MySQL 类型名与显示宽度；`Null` 主键列为 `NO`、其余列为 `YES`，与 `information_schema.columns.IS_NULLABLE` 同口径（内核尚无 NULL 语义，该列仅作展示兼容，不代表非主键列可写入 NULL）；`Key` 取 `PRI`（含复合主键成员）/ `UNI`（单列唯一索引，含列级 `UNIQUE`）/ `MUL`（其余索引成员）；`Default` 回放列级 `DEFAULT` 字面量（数值不带引号、其余带引号；`CURRENT_TIMESTAMP` 回放为关键字），未声明时返回 SQL NULL（不是字符串 `NULL`）；`Extra` 仅 `AUTO_INCREMENT` 列返回 `auto_increment`。
+- **影响**：`DESCRIBE` 只读表元数据、不扫行数据、不改元数据；不支持 MySQL 的 `DESCRIBE <t> <col>` 单列形式、`DESCRIBE <SELECT>` 与 `SHOW COLUMNS` 的 `LIKE` / `WHERE` 过滤子句；表不存在返回 `table not exists: <t>`，与 `SHOW CREATE TABLE` / `SHOW INDEX` 同一错误口径；复合唯一索引的成员按 MySQL 口径回落为 `MUL`（只有单列唯一索引为 `UNI`）。
+- **建议**：需按列名过滤时在应用层筛结果集，或直接查 `information_schema.columns`（带 `WHERE` 条件）；需要原始 MySQL 类型名（如 `BIGINT` / `VARCHAR(32)`）请在应用侧维护映射表，内核一律回放归一后的类型。
+
 ## 2. 性能边界
 
 ### 2.1 协议/解析性能边界（v1.13.0 已落地 P1 并发处理；v1.14.0 落地 P0 只读并行 + P1 组提交定时窗口）
@@ -279,10 +285,10 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-DDL-108 | 列级 `UNIQUE` 约束未接 / 唯一性校验未生效 | 1.1 / 6.2 | v2.1.3 | W2 |
 | TC-DDL-109 | 列级 `DEFAULT` 列属性未接 | 1.1 | v2.1.3 | W2 |
 | TC-DDL-110 | `ALTER TABLE ... ADD COLUMN` 带长度路径未复用类型归一 | 1.12 | v2.1.4 | W1 |
-| TC-DDL-111 | `DESCRIBE` 整条语句未实现 | 1.1 | v2.1.4 | W5 |
 
 > v2.1.3 W2 落地状态（2026-12-02）：`TC-DDL-107` / `108` / `109` 已实现（列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT`），并通过 `pkg/sql` 用例 `constraint_w2_test.go`，口径见 §1.11，可从 KNOWN 清单移出。
 > v2.1.4 W1 落地状态（2026-12-02）：`TC-DDL-101` ~ `106` 与 `TC-DDL-110` 已实现（类型声明集中归一 `canonicalColumnType`，`CREATE TABLE` / `ALTER ... ADD COLUMN` / `ALTER ... MODIFY` 三路复用，含 `(n)` / `(p,s)` 精度参数），并通过 `pkg/sql` 用例 `ddl_w1_type_test.go`，口径见 §1.12，可从 KNOWN 清单移出。
+> v2.1.4 W5 落地状态（2026-12-03）：`TC-DDL-111` 已实现（`DESCRIBE` / `DESC` / `SHOW [FULL] COLUMNS|FIELDS FROM|IN` / `EXPLAIN <t>` 共用 `DescribeStmt` 与同一执行路径，输出 `Field|Type|Null|Key|Default|Extra`），并通过 `pkg/sql` 用例 `ddl_w5_describe_test.go`（5 个用例覆盖列清单、等价入口、ALTER 后同步、复合主键与错误口径），口径见 §1.13，可从此表移出；本轮同时修复 `ALTER ... MODIFY` 未同步类型精度参数导致 `VARCHAR(40)` / `DECIMAL(10,2)` 参数丢失的问题。
 
 ### 7.2 M3 查询能力（7 条）
 
