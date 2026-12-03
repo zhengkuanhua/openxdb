@@ -4466,6 +4466,21 @@ func (p *parser) parseShowVariablesTail(global bool) (Stmt, error) {
 	return stmt, nil
 }
 
+// parseShowLikeTail 解析 SHOW ... [LIKE '<pattern>'] 的尾部（v2.1.4 W6）：
+// SHOW STATUS / SHOW PROCEDURE STATUS 共用，仅支持 LIKE 过滤；
+// WHERE 等 MySQL 扩展语法不在本版范围，出现时由调用方后续兜底报未识别 token。
+func (p *parser) parseShowLikeTail() (string, bool, error) {
+	if !strings.EqualFold(p.cur().text, "LIKE") {
+		return "", false, nil
+	}
+	p.next()
+	pat, err := p.expect(tokString, "like pattern")
+	if err != nil {
+		return "", false, err
+	}
+	return pat.text, true, nil
+}
+
 // parseShow SHOW TABLES | SHOW INDEX FROM t | SHOW SLOWQUERIES | SHOW NODES | SHOW REGION ROUTES | SHOW STATS
 func (p *parser) parseShow() (Stmt, error) {
 	if err := p.expectKeyword("SHOW"); err != nil {
@@ -4494,6 +4509,14 @@ func (p *parser) parseShow() (Stmt, error) {
 	case "STATS":
 		p.next()
 		return &ShowStatsStmt{}, nil
+	case "STATUS":
+		// v2.1.4 W6（TC-SES-102）：SHOW STATUS [LIKE '<pattern>']，缺省作用域为 SESSION。
+		p.next()
+		like, hasLike, err := p.parseShowLikeTail()
+		if err != nil {
+			return nil, err
+		}
+		return &ShowStatusStmt{Like: like, HasLike: hasLike}, nil
 	case "SLOWQUERIES":
 		p.next()
 		// D3.2：SHOW SLOWQUERIES [SUMMARY [TOP <n>]]
@@ -4585,6 +4608,19 @@ func (p *parser) parseShow() (Stmt, error) {
 		// M15-3：SHOW PROCEDURES
 		p.next()
 		return &ShowProceduresStmt{}, nil
+	case "PROCEDURE":
+		// v2.1.4 W6（TC-PROC-105）：SHOW PROCEDURE STATUS [LIKE '<pattern>']。
+		// 单数 PROCEDURE 后必须紧跟 STATUS；复数 SHOW PROCEDURES（M15-3）由上面分支处理。
+		p.next()
+		if !(p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "STATUS")) {
+			return nil, errf("expected keyword STATUS after SHOW PROCEDURE at %d, got %q", p.cur().pos, p.cur().text)
+		}
+		p.next()
+		like, hasLike, err := p.parseShowLikeTail()
+		if err != nil {
+			return nil, err
+		}
+		return &ShowProcedureStatusStmt{Like: like, HasLike: hasLike}, nil
 	case "ROLES":
 		// M17：SHOW ROLES
 		p.next()
@@ -4616,12 +4652,32 @@ func (p *parser) parseShow() (Stmt, error) {
 			p.next()
 			return p.parseShowVariablesTail(false)
 		}
+		// v2.1.4 W6（TC-SES-102）：SHOW SESSION STATUS [LIKE '<pattern>']。
+		if p.peekIdentIs("STATUS") {
+			p.next()
+			p.next()
+			like, hasLike, err := p.parseShowLikeTail()
+			if err != nil {
+				return nil, err
+			}
+			return &ShowStatusStmt{Like: like, HasLike: hasLike}, nil
+		}
 	}
 	if p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "GLOBAL") {
 		if p.peekIdentIs("VARIABLES") {
 			p.next()
 			p.next()
 			return p.parseShowVariablesTail(true)
+		}
+		// v2.1.4 W6（TC-SES-102）：SHOW GLOBAL STATUS [LIKE '<pattern>']。
+		if p.peekIdentIs("STATUS") {
+			p.next()
+			p.next()
+			like, hasLike, err := p.parseShowLikeTail()
+			if err != nil {
+				return nil, err
+			}
+			return &ShowStatusStmt{Global: true, Like: like, HasLike: hasLike}, nil
 		}
 	}
 	// SHOW DATABASES：DATABASES 不在关键字表（DATABASE 为单数保留字），

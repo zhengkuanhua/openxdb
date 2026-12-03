@@ -1064,6 +1064,12 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 		return e.execDropProcedure(sess, s)
 	case *ShowProceduresStmt:
 		return e.execShowProcedures(sess, s)
+	case *ShowStatusStmt:
+		// v2.1.4 W6（TC-SES-102）：SHOW [GLOBAL|SESSION] STATUS。
+		return e.execShowStatus(sess, s)
+	case *ShowProcedureStatusStmt:
+		// v2.1.4 W6（TC-PROC-105）：SHOW PROCEDURE STATUS。
+		return e.execShowProcedureStatus(sess, s)
 	case *CallStmt:
 		return e.execCall(sess, s)
 	case *CreateUserStmt:

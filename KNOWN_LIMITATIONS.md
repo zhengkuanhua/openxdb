@@ -106,6 +106,12 @@
 - 影响：TRIM仅按半角空格裁剪，TRIM(BOTH/LEADING/TRAILING ... FROM ...)未支持；CAST目标类型收敛到内核五类型（INT/TEXT/DATE/DECIMAL/BLOB），CHAR(n)长度语义与SIGNED/UNSIGNED完整整数族未支持，非法数值前缀按0处理；ROUND整数位结果落INT、其余落DECIMAL，MOD/POWER按DECIMAL默认4位小数，POWER非有限值或超出int64缩放返回NULL；NOW/CURDATE/CONNECTION_ID按会话或时钟求值，出现在投影列时不进入M9查询缓存；CONNECTION_ID由执行入口惰性分配、进程内单调递增，未经执行入口的会话返回0。
 - 建议：需精确小数位用DECIMAL列或CAST(x AS DECIMAL(p,s))；按字节计长用LENGTH、按字符计长用CHAR_LENGTH；会话标识可用CONNECTION_ID但不可跨进程持久化依赖。
 
+### 1.15 `SHOW STATUS` 与 `SHOW PROCEDURE STATUS` 边界
+- 限制：v2.1.4 W6起支持`SHOW [GLOBAL|SESSION] STATUS [LIKE '<pattern>']`与`SHOW PROCEDURE STATUS [LIKE '<pattern>']`。
+- 已支持：`SHOW STATUS`输出`Variable_name`/`Value`两列，行按变量名字典序稳定输出，取值与`SHOW STATS`/Prometheus导出同源（连接数、SQL总量、慢查询、表数、提交/回滚、查询缓存命中/未命中、region数、binlog位点、存储字节数、会话连接ID）；`SHOW PROCEDURE STATUS`输出MySQL标准11列`Db`/`Name`/`Type`/`Definer`/`Modified`/`Created`/`Security_type`/`Comment`/`character_set_client`/`collation_connection`/`Database Collation`，与M15-3的`SHOW PROCEDURES`（`procedure`/`params`/`statement`）并存。
+- 影响：内核无会话级独立状态变量表，`GLOBAL`与`SESSION`返回同一结果集，作用域仅作语法兼容；状态变量为OpenXDB自有子集，MySQL的数百个`Innodb_*`/`Ssl_*`/`Performance_schema`等变量未提供，客户端按缺失变量判存需回退；两条`SHOW`的`LIKE`仅支持`%`/`_`通配，`WHERE`扩展条件未支持；过程目录为全库共享键（`m:procedures`），`Db`列取会话当前库（空库回退`default`）、`Definer`取当前会话账户，`Created`/`Modified`自W6起按UTC记录，W6之前写入的存量过程目录该两列为`NULL`（不做回填推断），`Comment`恒为空串。
+- 建议：跨版本一致的监控口径以`SHOW STATS`或Prometheus导出为准，`SHOW STATUS`主要用于MySQL客户端连通性与能力探测；过程清单用`SHOW PROCEDURE STATUS`对接Navicat/mysqldump等客户端，查看过程参数与过程体仍需`SHOW PROCEDURES`。
+
 ## 2. 性能边界
 
 ### 2.1 协议/解析性能边界（v1.13.0 已落地 P1 并发处理；v1.14.0 落地 P0 只读并行 + P1 组提交定时窗口）
@@ -344,6 +350,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-TRIG-101 | `BEGIN ... END` 复合触发器（缺 `END` 收尾） | 1.3 | v2.2.0 | W8 |
 | TC-TXN-101 | `START TRANSACTION` 整条语句未注册 | 1.5 | v2.2.0 | W9 |
 
+> v2.1.4 W6 落地状态（2026-12-03）：`TC-PROC-105`（`SHOW PROCEDURE STATUS`）已实现，可从 KNOWN 清单移出，实现见 `pkg/sql/show_status.go`（`execShowProcedureStatus`）、解析见 `pkg/sql/parser.go`（`SHOW PROCEDURE STATUS` 分支）、用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15；同表其余 6 条（`TC-VIEW-101`、`TC-PROC-101`、`TC-PROC-102`、`TC-PROC-106`、`TC-TRIG-101`、`TC-TXN-101`）仍保留，属 v2.2.0 W8/W9。
+
 ### 7.5 M10 / M12 会话与兼容性（4 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
@@ -352,6 +360,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-SES-102 | `SHOW STATUS`（`SHOW` 白名单缺项） | 1.1 | v2.1.4 | W6 |
 | TC-REG-003 | `BLOB` 普通字符串写入（字面量到 `BLOB` 的隐式转换缺失） | 1.4 | v2.1.4 | W10 |
 | TC-REG-004 | `BLOB` 的 `X''` 十六进制字面量（词法未支持） | 1.4 | v2.1.4 | W10 |
+
+> v2.1.4 W6 落地状态（2026-12-03）：`TC-SES-102`（`SHOW STATUS`）已实现，可从 KNOWN 清单移出，实现见 `pkg/sql/show_status.go`（`execShowStatus`，含 `GLOBAL`/`SESSION` 作用域与 `LIKE` 过滤）、用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15；同表其余 3 条（`TC-SES-101`、`TC-REG-003`、`TC-REG-004`）仍保留，分属 v2.2.0 W9 与 v2.1.4 W10。
 
 ### 7.6 与之并行的缺陷项（不计入 42 条 KNOWN）
 

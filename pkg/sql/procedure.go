@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zhengkuanhua/openxdb/pkg/storage"
 )
@@ -1818,10 +1819,14 @@ func (e *Executor) execCreateProcedure(sess *Session, s *CreateProcedureStmt) (*
 		}
 		return nil, &SQLError{Msg: "procedure already exists: " + s.Name}
 	}
+	// v2.1.4 W6：记录创建时间（UTC），供 SHOW PROCEDURE STATUS 的 Created/Modified 列。
+	createdAt := time.Now().UTC().Format("2006-01-02 15:04:05")
 	procs = append(procs, &ProcedureMeta{
-		Name:   s.Name,
-		Params: s.Params,
-		Body:   s.Body,
+		Name:       s.Name,
+		Params:     s.Params,
+		Body:       s.Body,
+		CreatedAt:  createdAt,
+		ModifiedAt: createdAt,
 	})
 	raw, err := saveProcedures(procs)
 	if err != nil {

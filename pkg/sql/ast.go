@@ -571,6 +571,12 @@ type ProcedureMeta struct {
 	Name   string      `json:"name"`
 	Params []ParamMeta `json:"params,omitempty"`
 	Body   string      `json:"body"`
+	// CreatedAt / ModifiedAt 过程创建与最近改动时间（v2.1.4 W6，UTC，
+	// 格式 2006-01-02 15:04:05，供 SHOW PROCEDURE STATUS 的 Created/Modified 列）。
+	// W6 之前写入的存量目录该两字段为空：SHOW PROCEDURE STATUS 对应列输出 NULL，
+	// 不做时间回填推断。
+	CreatedAt  string `json:"created_at,omitempty"`
+	ModifiedAt string `json:"modified_at,omitempty"`
 }
 
 // CreateProcedureStmt CREATE PROCEDURE <name> [( [IN] <param> <TYPE> [, ...] )]
@@ -608,6 +614,26 @@ func (CallStmt) stmt() {}
 type ShowProceduresStmt struct{}
 
 func (ShowProceduresStmt) stmt() {}
+
+// ShowStatusStmt SHOW [GLOBAL|SESSION] STATUS [LIKE '<pattern>']（v2.1.4 W6 / TC-SES-102）。
+// Global 仅记录作用域字面量：OpenXDB 无会话级独立状态表，两作用域返回同一结果集。
+type ShowStatusStmt struct {
+	Global  bool
+	Like    string
+	HasLike bool
+}
+
+func (ShowStatusStmt) stmt() {}
+
+// ShowProcedureStatusStmt SHOW PROCEDURE STATUS [LIKE '<pattern>']（v2.1.4 W6 / TC-PROC-105）。
+// 与 M15-3 的 SHOW PROCEDURES（procedure/params/statement 三列）并存，
+// 本语句输出 MySQL 标准列序，供 Navicat / mysqldump 等客户端消费。
+type ShowProcedureStatusStmt struct {
+	Like    string
+	HasLike bool
+}
+
+func (ShowProcedureStatusStmt) stmt() {}
 
 // BeginStmt 开启会话级显式事务（BEGIN）。
 type BeginStmt struct{}
