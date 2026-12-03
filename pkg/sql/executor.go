@@ -3570,6 +3570,11 @@ func evalScalarFunc(name string) (Value, error) {
 }
 
 func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err error) {
+	// v2.2.0 W7：顶层 UNION / UNION ALL（TC-QRY-105）在入口前置于普通 SELECT 执行，
+	// 保证 `SELECT 1 UNION SELECT 2` 这类常量段也被覆盖。
+	if len(s.Unions) > 0 {
+		return e.execUnionSelect(sess, s)
+	}
 	// 无 FROM 常量投影：SELECT 1 / SELECT 'x' / SELECT 1+2 / SELECT @var（M18-C / T45）。
 	// 兼容 mysql CLI 的 SELECT 1、Connector/J 连接探测等无表查询。
 	// 注意：FROM 为子查询时 s.From 为空但 s.Subquery 非空，必须走正常执行路径。
@@ -3984,7 +3989,8 @@ func (e *Executor) indexLookup(sess *Session, tx txn.Txn, meta *TableMeta, s *Se
 		}
 	}
 	// 索引序 = 该索引列升序；ORDER BY 同列升序时无需再排序
-	ordered := s.OrderBy != nil && s.OrderBy.Col == idx.Col && !s.OrderBy.Desc
+	// v2.2.0 W7：表达式排序项无索引序可用
+	ordered := s.OrderBy != nil && s.OrderBy.Expr == nil && s.OrderBy.Col == idx.Col && !s.OrderBy.Desc
 	return rows, ordered, nil
 }
 
@@ -3996,27 +4002,36 @@ func (e *Executor) finishSelect(sess *Session, meta *TableMeta, s *SelectStmt, r
 	// 才免排序；ordered=true（既有索引序/分布式归并序）也统一验证兜底——单列主键
 	// INT 负值、复合主键/索引首列长度前缀序等编码序可能偏离比较序，验证失败一律
 	// 回退原排序路径，保证语义严格等价。
-	if s.OrderBy != nil {
-		if ordered {
-			if !rowsSortedByValue(meta, rows, s.OrderBy) {
-				ordered = false
-			}
-		} else if orderByScanCandidate(meta, s) || orderByIndexCandidate(meta, s) != nil {
-			if rowsSortedByValue(meta, rows, s.OrderBy) {
-				ordered = true
-			}
-		}
-		if !ordered {
-			ob := s.OrderBy
-			sort.SliceStable(rows, func(i, j int) bool {
-				a, _ := rowValue(meta, rows[i], ob.Col)
-				b, _ := rowValue(meta, rows[j], ob.Col)
-				cmp := compareVal(a, b)
-				if ob.Desc {
-					return cmp > 0
+	// v2.2.0 W7：表达式键与多列键走通用多键排序（快路径判定函数对表达式项一律
+	// 返回不支持，此处按"是否纯单列"分流，避免表达式被误当作已序而漏排）。
+	if obItems := orderByItems(s); len(obItems) > 0 {
+		pureSingle := len(obItems) == 1 && obItems[0].Expr == nil
+		if pureSingle {
+			it := obItems[0]
+			if ordered {
+				if !rowsSortedByValue(meta, rows, &it) {
+					ordered = false
 				}
-				return cmp < 0
-			})
+			} else if orderByScanCandidate(meta, s) || orderByIndexCandidate(meta, s) != nil {
+				if rowsSortedByValue(meta, rows, &it) {
+					ordered = true
+				}
+			}
+			if !ordered {
+				sort.SliceStable(rows, func(i, j int) bool {
+					a, _ := rowValue(meta, rows[i], it.Col)
+					b, _ := rowValue(meta, rows[j], it.Col)
+					cmp := compareVal(a, b)
+					if it.Desc {
+						return cmp > 0
+					}
+					return cmp < 0
+				})
+			}
+		} else {
+			if err := orderMetaRows(meta, rows, obItems); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// 聚合/窗口判定需先于分页：v2.1.2 REG-001 补充——分页作用于“结果集”，
@@ -4376,6 +4391,10 @@ func hasAdvancedSelect(s *SelectStmt) bool {
 	if s.OrderBy != nil && s.OrderBy.Ref != "" {
 		return true
 	}
+	// v2.2.0 W7：ORDER BY 表达式项统一走增强路径（Rel 路径支持任意表达式排序）
+	if hasOrderByExpr(orderByItems(s)) {
+		return true
+	}
 	for _, c := range s.Columns {
 		if c.Ref != "" || c.Alias != "" || c.Expr != nil || c.Agg == "MAX" || c.Agg == "MIN" {
 			return true
@@ -4531,6 +4550,10 @@ func collectSelectCols(s *SelectStmt) (map[string]bool, bool) {
 	for _, ob := range s.OrderBys {
 		if ob.Col != "" {
 			set[ob.Col] = true
+		}
+		// v2.2.0 W7：表达式排序项需把其引用的列一并下推，否则求值缺列报 unknown column
+		if ob.Expr != nil {
+			collectExprCols(ob.Expr, set)
 		}
 	}
 	return set, true
@@ -6271,40 +6294,69 @@ func sortGroupResult(res *Result, s *SelectStmt, groupKeyVals [][]Value) error {
 		}
 	}
 	type sortKey struct {
-		idx  int
+		idx  int    // >=0 输出列下标；分组键列见 grp
+		grp  int    // >=0 分组键下标（该键不在输出列时使用）
+		expr *Expr  // 非空 = 表达式键（v2.2.0 W7）
 		desc bool
 	}
 	keys := make([]sortKey, 0, len(obs))
 	for _, ob := range obs {
+		// v2.2.0 W7：ORDER BY <表达式>（如 a*2、UPPER(a)）在分组结果行上求值。
+		// 聚合调用不在表达式语法内，此处表达式只引用输出列 / 分组键列。
+		if ob.Expr != nil {
+			keys = append(keys, sortKey{idx: -1, grp: -1, expr: ob.Expr, desc: ob.Desc})
+			continue
+		}
 		q := qualifiedName(ob.Ref, ob.Col)
 		if i, ok := colIdx[q]; ok {
-			keys = append(keys, sortKey{idx: i, desc: ob.Desc})
+			keys = append(keys, sortKey{idx: i, grp: -1, desc: ob.Desc})
 			continue
 		}
 		if i, ok := groupIdx[q]; ok {
-			keys = append(keys, sortKey{idx: -(i + 1), desc: ob.Desc}) // 负数索引 = 分组键列
+			keys = append(keys, sortKey{idx: -1, grp: i, desc: ob.Desc}) // 分组键列
 			continue
 		}
 		// 兼容：ORDER BY 裸名但输出列为限定名（或反之）。
 		base := baseColName(q)
 		if i, ok := colIdx[base]; ok {
-			keys = append(keys, sortKey{idx: i, desc: ob.Desc})
+			keys = append(keys, sortKey{idx: i, grp: -1, desc: ob.Desc})
 			continue
 		}
 		if i, ok := groupIdx[base]; ok {
-			keys = append(keys, sortKey{idx: -(i + 1), desc: ob.Desc})
+			keys = append(keys, sortKey{idx: -1, grp: i, desc: ob.Desc})
 			continue
 		}
 		return &SQLError{Msg: "unknown column in ORDER BY: " + q}
 	}
+	// 表达式键先全部求值：求值错误直接返回，不在比较函数里静默吞错。
+	exprVals := make([][]Value, len(keys))
+	for ki := range keys {
+		if keys[ki].expr == nil {
+			continue
+		}
+		rel := &Rel{Cols: make([]string, len(res.Columns))}
+		copy(rel.Cols, res.Columns)
+		vals := make([]Value, len(res.Rows))
+		expr := stripExprRef(keys[ki].expr)
+		for ri := range res.Rows {
+			v, err := evalExprForRow(rel, res.Rows[ri], expr)
+			if err != nil {
+				return err
+			}
+			vals[ri] = v
+		}
+		exprVals[ki] = vals
+	}
 	less := func(ri, rj int) bool {
-		for _, k := range keys {
+		for ki, k := range keys {
 			var a, b Value
-			if k.idx >= 0 {
+			switch {
+			case k.expr != nil:
+				a, b = exprVals[ki][ri], exprVals[ki][rj]
+			case k.grp >= 0:
+				a, b = groupKeyVals[ri][k.grp], groupKeyVals[rj][k.grp]
+			default:
 				a, b = res.Rows[ri][k.idx], res.Rows[rj][k.idx]
-			} else {
-				gi := -k.idx - 1
-				a, b = groupKeyVals[ri][gi], groupKeyVals[rj][gi]
 			}
 			cmp := compareVal(a, b)
 			if cmp != 0 {
@@ -6363,17 +6415,15 @@ func (e *Executor) finishRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel,
 	}
 	// 排序（v1.15.0 W4：ordered=true 表示 execSelectRel 已验证扫描序=ORDER BY 序，
 	// 跳过全量内存排序；验证失败或未命中候选时保持 false 走原排序路径）。
-	if s.OrderBy != nil && !ordered {
-		ob := s.OrderBy
-		sort.SliceStable(rows, func(i, j int) bool {
-			a, _ := relValue(rel, rows[i], qualifiedName(ob.Ref, ob.Col))
-			b, _ := relValue(rel, rows[j], qualifiedName(ob.Ref, ob.Col))
-			cmp := compareVal(a, b)
-			if ob.Desc {
-				return cmp > 0
+	// v2.2.0 W7：按 OrderBys 逐键排序，支持表达式键（ORDER BY a+b 等）。
+	// ordered 仅在"纯单列列键"时可信（索引序只覆盖单列），其余一律重排。
+	if obItems := orderByItems(s); len(obItems) > 0 {
+		pureSingle := len(obItems) == 1 && obItems[0].Expr == nil
+		if !(pureSingle && ordered) {
+			if err := orderRowsByItems(rel, rows, obItems); err != nil {
+				return nil, err
 			}
-			return cmp < 0
-		})
+		}
 	}
 	res := &Result{}
 	for _, c := range s.Columns {
@@ -6458,7 +6508,7 @@ func (e *Executor) finishRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel,
 	if s.Distinct {
 		keep = keep[:0]
 		adj := false
-		if ordered && s.OrderBy != nil && len(s.Columns) == 1 {
+		if ordered && s.OrderBy != nil && s.OrderBy.Expr == nil && len(s.Columns) == 1 {
 			c := &s.Columns[0]
 			if c.Name == "*" || c.Expr != nil || c.Case != nil || c.Window != nil || c.Agg != "" || c.Alias != "" || c.Var != "" {
 				adj = false
@@ -9099,9 +9149,9 @@ func (e *Executor) planLines(s *SelectStmt, meta *TableMeta, tableRows int64) []
 		lines = append(lines, fmt.Sprintf("aggregate: yes rows=%d est_ms=%.2f",
 			prevRows, 0.02+0.0005*float64(prevRows)))
 	}
-	if s.OrderBy != nil {
-		lines = append(lines, fmt.Sprintf("sort: %s %s rows=%d est_ms=%.2f",
-			s.OrderBy.Col, orderDir(s.OrderBy.Desc), prevRows, 0.05+0.005*float64(prevRows)))
+	if items := orderByItems(s); len(items) > 0 {
+		lines = append(lines, fmt.Sprintf("sort: %s rows=%d est_ms=%.2f",
+			orderByDescText(items), prevRows, 0.05+0.005*float64(prevRows)))
 	}
 	if s.HasLimit { // v2.1.2 REG-001：LIMIT 0 也应输出估计行
 		rows := prevRows

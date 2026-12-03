@@ -36,7 +36,11 @@ func innerLess(a, b []byte) bool {
 // 集群启用 + ORDER BY 裸列 + 无聚合/窗口/别名/限定列 + 无 WHERE
 // + 至少一个远端 region（否则退化为本地执行）。
 func (e *Executor) canDistributedOrder(meta *TableMeta, s *SelectStmt) bool {
-	if !e.clusterEnabled() || s.OrderBy == nil || s.OrderBy.Ref != "" {
+	// v2.2.0 W7：表达式排序项与多列排序项无法用单列 SortSpec 下发，回退全量兜底
+	if !e.clusterEnabled() || s.OrderBy == nil || s.OrderBy.Ref != "" || s.OrderBy.Expr != nil {
+		return false
+	}
+	if len(s.OrderBys) > 1 {
 		return false
 	}
 	if s.Distinct {
@@ -62,7 +66,7 @@ func (e *Executor) canDistributedOrder(meta *TableMeta, s *SelectStmt) bool {
 // canDistributedTop 判定无 ORDER BY 仅 LIMIT/OFFSET 时是否走"取足量再截断"：
 // 集群启用 + 有分页 + 无 WHERE + 至少一个远端 region。
 func (e *Executor) canDistributedTop(meta *TableMeta, s *SelectStmt) bool {
-	if !e.clusterEnabled() || s.OrderBy != nil || !s.hasPaging() || !s.HasLimit {
+	if !e.clusterEnabled() || s.OrderBy != nil || len(s.OrderBys) > 0 || !s.hasPaging() || !s.HasLimit {
 		return false
 	}
 	if s.Distinct {

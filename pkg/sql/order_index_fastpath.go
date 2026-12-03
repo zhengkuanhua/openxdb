@@ -25,7 +25,7 @@ import (
 // 单列主键（ob.Col == meta.PK）或复合主键首列（ob.Col == meta.PKCols[0]）。
 // 仅候选：最终免排序须经 rowsSortedBy* 运行时验证。
 func orderByScanCandidate(meta *TableMeta, s *SelectStmt) bool {
-	if s == nil || s.OrderBy == nil || s.OrderBy.Desc || s.OrderBy.Ref != "" || meta == nil {
+	if s == nil || s.OrderBy == nil || s.OrderBy.Desc || s.OrderBy.Ref != "" || s.OrderBy.Expr != nil || meta == nil {
 		return false
 	}
 	if len(meta.PKCols) == 0 {
@@ -38,7 +38,7 @@ func orderByScanCandidate(meta *TableMeta, s *SelectStmt) bool {
 // 仅支持单列索引（idx.Col 非空）：复合索引键为多列拼接编码（变长列带 2B 长度
 // 前缀），首列序可能偏离比较序且定位 pk 偏移复杂，保守回退原路径。
 func orderByIndexCandidate(meta *TableMeta, s *SelectStmt) *IndexMeta {
-	if s == nil || s.OrderBy == nil || s.OrderBy.Desc || s.OrderBy.Ref != "" || meta == nil {
+	if s == nil || s.OrderBy == nil || s.OrderBy.Desc || s.OrderBy.Ref != "" || s.OrderBy.Expr != nil || meta == nil {
 		return nil
 	}
 	for i := range meta.Indexes {
@@ -55,7 +55,7 @@ func orderByIndexCandidate(meta *TableMeta, s *SelectStmt) *IndexMeta {
 // 字节序恒等于 compareVal 比较序）。INT/DECIMAL/复合主键编码序可能偏离比较序，
 // 截断会丢行，一律保守回退。
 func orderBySinglePKSafe(meta *TableMeta, s *SelectStmt) bool {
-	if s == nil || s.OrderBy == nil || s.OrderBy.Desc || s.OrderBy.Ref != "" || meta == nil {
+	if s == nil || s.OrderBy == nil || s.OrderBy.Desc || s.OrderBy.Ref != "" || s.OrderBy.Expr != nil || meta == nil {
 		return false
 	}
 	if len(meta.PKCols) != 0 || meta.PK == "" || meta.PK != s.OrderBy.Col {
@@ -77,6 +77,9 @@ func orderBySinglePKSafe(meta *TableMeta, s *SelectStmt) bool {
 // rowsSortedByValue O(n) 验证 rows 已按 ob 有序（compareVal 比较；相等元素保持
 // 既有相对序，与 sort.SliceStable 输出一致，验证通过即可免排序且语义等价）。
 func rowsSortedByValue(meta *TableMeta, rows [][]Value, ob *OrderBy) bool {
+	if ob == nil || ob.Expr != nil {
+		return false // 表达式排序项无索引序可依（v2.2.0 W7）
+	}
 	if len(rows) < 2 {
 		return true
 	}
@@ -103,6 +106,9 @@ func rowsSortedByValue(meta *TableMeta, rows [][]Value, ob *OrderBy) bool {
 
 // rowsSortedByRel 同上，按 Rel 限定列名取值（Rel 路径）。
 func rowsSortedByRel(rel *Rel, rows [][]Value, ob *OrderBy) bool {
+	if ob == nil || ob.Expr != nil {
+		return false // 表达式排序项无索引序可依（v2.2.0 W7）
+	}
 	if len(rows) < 2 {
 		return true
 	}

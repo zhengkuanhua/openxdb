@@ -268,6 +268,10 @@ func orderInfoSchemaRows(rows [][]Value, cols []string, s *SelectStmt) error {
 	}
 	ks := make([]sortKey, 0, len(obs))
 	for _, ob := range obs {
+		// v2.2.0 W7：系统虚拟表行是列名/值字面构造，不支持表达式排序键，明确报错。
+		if ob.Expr != nil {
+			return &SQLError{Msg: "ORDER BY expression not supported on information_schema"}
+		}
 		name := strings.ToUpper(strings.TrimSpace(ob.Col))
 		found := -1
 		for j, col := range cols {

@@ -10,6 +10,12 @@ type parser struct {
 	toks []token
 	pos  int
 	src  string
+	// inCTE v2.2.0 W7：正在解析 CTE 定义体。该体内的 UNION 由 parseCTE 接管
+	// （作为递归 anchor/recursive 分隔符），顶层集合运算解析须让位。
+	inCTE int
+	// inUnionArm v2.2.0 W7：正在解析某个 UNION 段。段内的 UNION 由外层循环
+	// 平铺收集，段自身不再递归处理，避免集合链退化成嵌套结构。
+	inUnionArm bool
 }
 
 // Parse 解析单条 SQL 语句（结尾分号可选）。
@@ -2639,7 +2645,11 @@ func (p *parser) parseSelect() (Stmt, error) {
 			if _, err := p.expect(tokLParen, "("); err != nil {
 				return nil, err
 			}
+			// v2.2.0 W7：CTE 定义体内的 UNION 由下方递归 anchor/recursive 拆分
+			// 逻辑接管，此处屏蔽顶层集合运算解析。
+			p.inCTE++
 			sub, err := p.parseSelect()
+			p.inCTE--
 			if err != nil {
 				return nil, err
 			}
@@ -2663,7 +2673,9 @@ func (p *parser) parseSelect() (Stmt, error) {
 					// UNION DISTINCT 与 UNION 同义（显式去重）。
 					p.next()
 				}
+				p.inCTE++
 				recSub, err := p.parseSelect()
+				p.inCTE--
 				if err != nil {
 					return nil, err
 				}
@@ -2771,40 +2783,24 @@ func (p *parser) parseSelect() (Stmt, error) {
 		if err := p.expectKeyword("BY"); err != nil {
 			return nil, err
 		}
-		ref, col, err := p.parseColumnRef()
-		if err != nil {
-			return nil, err
-		}
-		ob := &OrderBy{Ref: ref, Col: col}
-		if p.cur().kind == tokKeyword {
-			switch p.cur().text {
-			case "ASC":
-				p.next()
-			case "DESC":
-				ob.Desc = true
-				p.next()
-			}
-		}
-		stmt.OrderBy = ob
-		stmt.OrderBys = append(stmt.OrderBys, *ob)
-		// M18-C：多列 ORDER BY（逗号分隔），全部写入 OrderBys 供排序消费。
-		for p.cur().kind == tokComma {
-			p.next()
-			ref2, col2, err := p.parseColumnRef()
+		// v2.2.0 W7：每个 ORDER BY 项既可以是裸列名 / 限定列名（走既有索引序免
+		// 排序与单列快路径），也可以是任意表达式（算术 / 内置函数 / CASE / 括号）。
+		first := true
+		for {
+			ob, err := p.parseOrderByItem()
 			if err != nil {
 				return nil, err
 			}
-			ob2 := &OrderBy{Ref: ref2, Col: col2}
-			if p.cur().kind == tokKeyword {
-				switch p.cur().text {
-				case "ASC":
-					p.next()
-				case "DESC":
-					ob2.Desc = true
-					p.next()
-				}
+			if first {
+				stmt.OrderBy = ob
+				first = false
 			}
-			stmt.OrderBys = append(stmt.OrderBys, *ob2)
+			stmt.OrderBys = append(stmt.OrderBys, *ob)
+			if p.cur().kind == tokComma {
+				p.next()
+				continue
+			}
+			break
 		}
 	}
 	// LIMIT [OFFSET n]（M12-2 支持 OFFSET 分页：LIMIT n OFFSET m）
@@ -2842,6 +2838,48 @@ func (p *parser) parseSelect() (Stmt, error) {
 			return nil, err
 		}
 		stmt.ForUpdate = true
+	}
+	// v2.2.0 W7：SELECT ... UNION [ALL|DISTINCT] SELECT ...（独立集合运算）。
+	// 排除两种上下文：CTE 定义体（inCTE>0，UNION 是递归 anchor/recursive 分隔符，
+	// 由 parseCTE 统一接管）、集合段体内（inUnionArm，整条链由本循环平铺收集）。
+	if p.inCTE == 0 && !p.inUnionArm &&
+		p.cur().kind == tokKeyword && p.cur().text == "UNION" {
+		for p.cur().kind == tokKeyword && p.cur().text == "UNION" {
+			p.next()
+			all := false
+			if p.cur().kind == tokKeyword && p.cur().text == "ALL" {
+				all = true
+				p.next()
+			} else if p.cur().kind == tokKeyword && p.cur().text == "DISTINCT" {
+				p.next()
+			}
+			p.inUnionArm = true
+			armStmt, err := p.parseSelect()
+			p.inUnionArm = false
+			if err != nil {
+				return nil, err
+			}
+			arm, ok := armStmt.(*SelectStmt)
+			if !ok {
+				return nil, errf("invalid UNION operand")
+			}
+			stmt.Unions = append(stmt.Unions, UnionArm{Select: arm, All: all})
+		}
+		// 尾段之后的 ORDER BY / LIMIT / OFFSET 作用于整个集合结果（MySQL 语义：
+		// 不加括号时末段排序即整体排序），从尾段搬到本层，尾段只保留其投影。
+		last := stmt.Unions[len(stmt.Unions)-1].Select
+		if last.OrderBy != nil || len(last.OrderBys) > 0 || last.HasLimit || last.Offset > 0 {
+			stmt.OrderBy = last.OrderBy
+			stmt.OrderBys = last.OrderBys
+			stmt.Limit = last.Limit
+			stmt.HasLimit = last.HasLimit
+			stmt.Offset = last.Offset
+			last.OrderBy = nil
+			last.OrderBys = nil
+			last.Limit = 0
+			last.HasLimit = false
+			last.Offset = 0
+		}
 	}
 	return stmt, nil
 }
@@ -2956,6 +2994,56 @@ func (p *parser) parseJoin() (JoinClause, error) {
 		}
 	}
 	return jc, nil
+}
+
+// isOrderByItemEnd v2.2.0 W7：列引用解析完成后紧跟这些 token，说明该项就是
+// 裸列名/限定列名（而不是表达式的第一个原子），可保留 Ref/Col 走索引序免排序。
+func isOrderByItemEnd(t token) bool {
+	switch t.kind {
+	case tokComma, tokEOF, tokSemicolon, tokRParen:
+		return true
+	case tokKeyword:
+		switch t.text {
+		case "ASC", "DESC", "LIMIT", "OFFSET", "FOR", "UNION":
+			return true
+		}
+	}
+	return false
+}
+
+// parseOrderDir 解析可选的 ASC / DESC（ASC 为默认方向，缺省不写即升序）。
+func (p *parser) parseOrderDir(ob *OrderBy) {
+	if p.cur().kind != tokKeyword {
+		return
+	}
+	switch p.cur().text {
+	case "ASC":
+		p.next()
+	case "DESC":
+		ob.Desc = true
+		p.next()
+	}
+}
+
+// parseOrderByItem 解析一个 ORDER BY 项（v2.2.0 W7）。
+// 先按列引用解析（保持裸列名/限定列名既有语义：单列快路径、索引序免排序），
+// 列引用未闭合（后面还有运算符/函数实参等）或直接解析失败时回退到表达式解析，
+// 把结果写入 OrderBy.Expr。位置回退用 parser.pos 快照，避免半途消费 token。
+func (p *parser) parseOrderByItem() (*OrderBy, error) {
+	save := p.pos
+	if ref, col, err := p.parseColumnRef(); err == nil && isOrderByItemEnd(p.cur()) {
+		ob := &OrderBy{Ref: ref, Col: col}
+		p.parseOrderDir(ob)
+		return ob, nil
+	}
+	p.pos = save
+	expr, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	ob := &OrderBy{Expr: expr}
+	p.parseOrderDir(ob)
+	return ob, nil
 }
 
 // parseColumnRef 解析列引用：col | t.col，返回 (限定名, 裸列名)。

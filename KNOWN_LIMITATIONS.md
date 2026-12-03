@@ -117,6 +117,16 @@
 - 影响：W6之前`execDistributedOrder`构造`SortSpec`未传`Scale`，远端`decSortScaled`以`scale=0`解析形如`12000.00`的排序键直接报错`DECIMAL too many fractional digits`，而旧`sortRowLess`在比较函数内吞掉该错误并返回`false`，排序退化为物理键序，远端只按物理序下发窗口行，coordinator 再归并截断 —— 表现为`ORDER BY <DECIMAL列> LIMIT/OFFSET`在跨节点场景静默返回错误行（真机套件`TC-DML-022`即该形状）。W6改为排序键一次性预解析（`sortRowsBySpec`/`sortKeyLess`）：键解析失败立即返回错误，键类型失配（如`TEXT`排序列取到非字符串）同样报错，不再静默错序；`NULL`键按MySQL语义排序（升序最前、降序最后），等键保持物理序稳定。
 - 建议：排序键解析失败此前会静默返回错误结果，升级后同一查询将显式报错，若客户端曾依赖“有结果即可”的行为需按新报错调整；`DECIMAL`排序列建议显式声明精度`(p,s)`，避免落默认4位小数口径；跨节点分页结果一致性以`pkg/db`用例`db_v214w6_decimal_orderlimit_test.go`与`pkg/cluster`用例`v214w6_sort_spec_test.go`为准。
 
+### 1.17 集合运算（`UNION` / `UNION ALL`）边界
+- **限制描述**：v2.2.0 W7 落地顶层集合运算，`SELECT ... UNION [ALL|DISTINCT] SELECT ...` 支持任意多段左结合书写，每段可为常量投影或单表 `SELECT`（含 `WHERE` 条件树、`JOIN`、聚合、`ORDER BY` 段内排序）；`UNION` 与 `UNION DISTINCT` 等价（整行去重），`UNION ALL` 保留重复。实现落点：`pkg/sql/ast.go` 的 `SelectStmt.Unions []UnionArm`（`UnionArm{Select, All}`）、`pkg/sql/parser.go` 的顶层 UNION 链解析（尾段 `ORDER BY` / `LIMIT` / `OFFSET` 提升到根语句，仅对合并后的结果集生效）、`pkg/sql/union.go` 的 `execUnionSelect`（在 `execSelect` 入口按 `len(s.Unions) > 0` 前置分派）。输出列名取第一段，`ColTypes` 各段一致才保留，否则置未知类型。去重键复用递归 CTE 的 `rowDedupKey`（`pkg/sql/cte_recursive.go`）。两侧列数不一致报 `The used SELECT statements have a different number of columns`。递归 CTE 内部的 `UNION` 仍由 CTE 解析独占（`inCTE` 计数包裹），不会被顶层 UNION 抢走。
+- **影响**：集合运算是**先物化后合并**——每段独立执行得到完整行集，再逐段合并去重，不做流式管道、不做跨段谓词下推，因此内存占用与「各段行数之和」同阶（`UNION ALL` 为结果总行数，`UNION` 另加去重集合的开销，宽表 / 大文本列成本更高），无法在段内 `LIMIT` 提前收敛。顶层 `ORDER BY` 在合并后才执行，不能借用任一段的索引有序性（段内 `ORDER BY` 与顶层 `ORDER BY` 是两件事，前者只决定该段输出顺序、合并后不再保留）。段内聚合与 `GROUP BY` 各自独立求值，不是跨段的全局聚合。跨分片场景下每段都走完整 region 路由与分布式读，段数越多网络往返越多。`EXPLAIN` 展示按根段 + 各段分别输出。
+- **建议**：把 `UNION` 两端能用 `WHERE` 区分开的行尽量在段内过滤干净（集合运算不在段间做谓词下推，外层条件不会下推到各段）；确认「无需去重」时一律用 `UNION ALL`，省掉整行去重开销；需要最终顺序时把 `ORDER BY` 写在最后一段之后（顶层位置），不要把期望寄托在段内排序上；列类型不一致的段建议显式 `CAST` 统一；段数多、单段结果大的场景优先改写成单段 `WHERE ... OR ...` 或应用层合并。
+
+### 1.18 `ORDER BY` 表达式与多键排序边界
+- **限制描述**：v2.2.0 W7 起 `ORDER BY` 从「仅接裸列名」升级为「接任意标量表达式」，并支持多键：`OrderBy` 新增 `Expr *Expr`，`SelectStmt` 新增 `OrderBys []OrderBy`。解析侧新增 `parseOrderByItem()`——先按裸列引用尝试，若后继 token 不属于 `, EOF ; ) ASC DESC LIMIT OFFSET FOR UNION` 则回退并按 `parseExpr()` 解析表达式，因此 `sal*2`、`age % 10`、`sal-age`、标量函数调用、`CASE WHEN` 等写法均可用。执行侧新增 `pkg/sql/order_expr.go`：`sortRowsByOrderKeys` 预计算每行排序键后 `sort.SliceStable` 多键稳定排序，`orderRowsByItems`（Rel 路径）/ `orderMetaRows`（旧单表、meta 路径）统一入口，`sortGroupResult` 支持表达式键 / 分组键 / 输出列三类聚合排序键，`finishSelect` / `finishRel` 均已改接多键。索引有序快路径、单列索引快路径、`DISTINCT` 相邻去重、分布式排序 / Top 下推均在 `pkg/sql/order_index_fastpath.go` 加 `Expr != nil` 守卫，表达式项一律不走索引有序假设。仍未覆盖：`ORDER BY` 直接书写聚合函数（如 `ORDER BY SUM(x)`）在解析期被拒，聚合结果的排序请对输出列 / 别名做表达式（如 `SELECT dept, SUM(sal) AS s ... ORDER BY s * 1 DESC`）；`information_schema` 虚拟表上的表达式 `ORDER BY` 显式报错；按序号 / 别名定位输出列的 `ORDER BY 1` 形式未单独适配；表达式排序不能下推到 region（见 §1.16 的 `SortSpec` 仅带列 `Kind` / `Scale`）。
+- **影响**：表达式排序键在**每行求值一次后缓存**，比较阶段不再重复求值（`sort.SliceStable` 比较器只比已算好的键），因此代价是「行数 × 表达式数量」一次求值 + `n log n` 次键比较，与表达式复杂度同阶。排序键求值出错立即返回错误（不再静默退化为物理序）。表达式项使索引有序性、`DISTINCT` 相邻去重、分布式排序下推全部失效——这类查询退化为在 coordinator 侧全量取回并内存排序，大结果集会显著增加内存与网络开销；`LIMIT` 仍能在排序后截断，但无法像索引有序路径那样提前停止扫描。多键排序为稳定排序，等键行的相对顺序保持输入物理序。
+- **建议**：能用裸列表达的排序保持裸列（继续命中索引有序与分布式排序下推）；表达式排序尽量配合强选择性 `WHERE` 把参与排序的行数压下来，或在应用层排序；小结果集上的复杂表达式排序可直接使用，大表上优先考虑把表达式结果冗余为独立列再排序（当前不支持表达式索引）；多键排序请把区分度最高的键放在最前面，减少后续键比较次数。
+
 ## 2. 性能边界
 
 ### 2.1 协议/解析性能边界（v1.13.0 已落地 P1 并发处理；v1.14.0 落地 P0 只读并行 + P1 组提交定时窗口）
@@ -293,13 +303,13 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 `TC-DDL-101` ~ `TC-DDL-110` 已全部落地：`TC-DDL-107` / `108` / `109` 属 v2.1.3 W2（列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT`，§1.11），`TC-DDL-101` ~ `106`、`110` 属 v2.1.4 W1（类型声明集中归一，§1.12），`TC-DDL-111` 属 v2.1.4 W5（`DESCRIBE` / `SHOW COLUMNS`，§1.13）。本节已无用例行，保留标题仅作为索引完整性占位。
 
-### 7.2 M3 查询能力（3 条）
+### 7.2 M3 查询能力（1 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
-| TC-QRY-105 | `UNION` / `UNION ALL`（当前仅在递归 CTE 内部可用） | 1.1 / 1.6 | v2.2.0 | W7 |
-| TC-QRY-106 | `ORDER BY` 接表达式（现仅接列名） | 1.1 | v2.2.0 | W7 |
 | TC-QRY-107 | `EXISTS` 关联子查询（有关联列时解析失败） | 1.1 | v2.1.3 | W3 |
+
+> v2.2.0 W7 落地状态（2026-12-03）：`TC-QRY-105`（`UNION` / `UNION ALL`）与 `TC-QRY-106`（`ORDER BY` 接表达式）已实现并从本节 KNOWN 清单移出，能力边界见 §1.17 / §1.18，实现见 `pkg/sql/union.go`、`pkg/sql/order_expr.go`，本地用例见 `pkg/db/db_v220w7_union_orderby_test.go`；套件 v1.5 起把这两条由 `known_err` 升级为正向强断言（`UNION` 去重 / `UNION ALL` 保留重复 / 多段合并 / 列数不一致报错 + `ORDER BY` 列×常数 / 取模多键 / 列间运算 / 聚合结果表达式，共 8 条）。`TC-QRY-107` 的关联列绑定仍未实现，继续保留 KNOWN。
 
 > v2.1.3 W3 落地状态（2026-12-02）：`TC-QRY-101` ~ `104` 已实现（条件表达式树），口径见 §1.10；`TC-QRY-107` 仅非关联 `EXISTS` 可用，关联列绑定仍未实现，继续保留 KNOWN。
 > v2.1.3 W3 后续（2026-12-02）：`HAVING` 与 `CASE WHEN` 分支条件已升级为条件表达式树，用例见 `cond_tree_w3_having_case_test.go`；`NULL` 相关差异（`HAVING` / `CASE WHEN` 的 `NOT` 为二值取反）已在 §1.10 显式记录。

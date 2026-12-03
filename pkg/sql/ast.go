@@ -406,6 +406,16 @@ type SelectStmt struct {
 	HasLimit  bool      // v2.1.2 REG-001：LIMIT 子句显式出现（区分 LIMIT 0 与不写 LIMIT）
 	Offset    int       // <=0 不偏移（M12-2 分页）
 	ForUpdate bool      // FOR UPDATE（MySQL TPC-C 语句语法；无行锁语义，仅吞掉保证可解析）
+	// Unions 集合运算段（v2.2.0 W7）：`SELECT ... UNION [ALL] SELECT ...`，按书写顺序
+	// 左结合求值。空切片表示不是集合运算语句。书写在最后一段之后的 ORDER BY /
+	// LIMIT / OFFSET 由 parser 提升到本语句（MySQL 语义：作用于整个结果集）。
+	Unions []UnionArm
+}
+
+// UnionArm 集合运算的一段（v2.2.0 W7）。
+type UnionArm struct {
+	Select *SelectStmt // 该段 SELECT
+	All    bool        // true = UNION ALL（保留重复），false = UNION（累计结果去重）
 }
 
 func (SelectStmt) stmt() {}
@@ -433,6 +443,9 @@ type OrderBy struct {
 	Ref  string // 限定表名/别名（t.col 时非空）
 	Col  string
 	Desc bool
+	// Expr 表达式排序键（v2.2.0 W7）：非空时优先于 Ref/Col，按表达式求值结果排序。
+	// 裸列名 / 限定列名仍走 Ref/Col 路径，保证既有排序快路径与索引序免排序不受影响。
+	Expr *Expr
 }
 
 // SetItem UPDATE 赋值项。
