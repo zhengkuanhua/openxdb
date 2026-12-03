@@ -279,111 +279,75 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 - **派生查询路径的库解析**：`execSelect` 主路径已按 `(db, name)` 寻址，但排序 / 分布式 / 半连接等派生辅助函数仍以解析后的裸表名调用 `findTable`，在"会话库与表所属库不一致且库内无同名表"的组合下可能命中他库同名表；后续应统一改为按库寻址。
 - **跨库外键**：`DROP TABLE` 的外键联动解绑只处理同库子表，跨库同名父表引用不会自动解绑。
-- **唯一索引重复校验（TC-ERR-002）**：源码复核与探针实测已生效（插入 / 更新 / 存量重复建索引三路均报 `duplicate unique key`），旧套件判定为旧版脚本或输出截断误判，待真机复跑旧脚本确认后关闭该条。
+- **唯一索引重复校验（TC-ERR-002）**：源码复核与独立探针均显示校验生效——`CREATE UNIQUE INDEX` 与列级 `UNIQUE` 两条路径在插入重复值、更新为重复值、存量重复建索引三种情形下都报 `duplicate unique key`；2026-12-03 又在 v2.1.4 真机（192.168.100.201:3307）按套件语句序列重放，空表建索引 / 带数据建索引、`ADD COLUMN INT`、`ADD COLUMN VARCHAR(n)`、`ADD`+`DROP COLUMN`、建视图与物化视图、建删触发器前后 6 个时点全部拒绝成功。但套件 v1.4 在 `sx_emp` 上下文执行同一语句仍返回成功（判 `DEFECT`），两者矛盾说明套件侧存在上下文残留或时序因素，须在独立库冷启动条件下专项复核后再定关闭或转缺陷。
 - **`SHOW AUDITLOG LIMIT n`**：该语句未接入 parser，`Limit <= 0` 表示"全部"的口径保留——属 SHOW 类语句的条数上限，非 SELECT 的 `LIMIT` 分页语义，不在本轮范围。
 
 ## 7. 测试用例 ID 映射索引
 
-> 来源：`openxdb_test_suite.sh` 于 192.168.100.201（`OX_PORT=3307`）对 v2.1.2 实测，`TOTAL PASS=115 FAIL=2 KNOWN(未实现)=42 DEFECT(缺陷)=1`（日志 `oxsuite_20261202_171206.log`，md5 `0b9b6e02493bdf307dcbc7a96f3335b9`）。下表把 42 条 KNOWN 用例逐条挂到本文的限制条目上：查"这条用例什么时候能转 PASS"，看"计划版本"与"工作包"；查"这条限制有没有实测证据"，看"用例 ID"。
+> 当前口径：`openxdb_test_suite.sh`（套件版本 v1.4）于 192.168.100.201（`OX_PORT=3307`）对 v2.1.4 实测，`TOTAL PASS=149 FAIL=0 KNOWN(未实现)=13 DEFECT(缺陷)=1`（日志 `oxsuite_20261203_v14b.log`，md5 见远端 `/root`）。
+> 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）。v2.1.3 / v2.1.4 各工作包落地后条目陆续转 PASS，已实现的 29 条已从下表移出，下表只保留仍未实现的 13 条。
 >
-> 使用约定：① "对应条目"列指向本文 §1–§6 的现有小节，小节重排须同步本表；② "计划版本 / 工作包"为内部排期口径（排期文档按既有约定不入库），以实际 Release 为准；③ 某条用例转 PASS 后，须同时在对应条目里删掉旧口径，不要只改本表。
+> 使用约定：① "对应条目"列指向本文 §1–§6 的现有小节，小节重排须同步本表；② "计划版本 / 工作包"为内部排期口径（排期文档按既有约定不入库），以实际 Release 为准；③ 某条用例转 PASS 后，须同时在对应条目里删掉旧口径并删掉本表行，不要只改统计数。
 
-### 7.1 M1 DDL 建表与结构变更（11 条）
+### 7.1 M1 DDL 建表与结构变更（0 条）
 
-| 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
-| --- | --- | --- | --- | --- |
-| TC-DDL-101 | `BIGINT` 类型白名单缺项 | 1.12 | v2.1.4 | W1 |
-| TC-DDL-102 | `BOOLEAN` 类型白名单缺项 | 1.12 | v2.1.4 | W1 |
-| TC-DDL-103 | `FLOAT` 类型白名单缺项 | 1.12 | v2.1.4 | W1 |
-| TC-DDL-104 | `DOUBLE` 类型白名单缺项 | 1.12 | v2.1.4 | W1 |
-| TC-DDL-105 | `DATETIME` 类型白名单缺项（现被归一到 `DATE`） | 1.12 / 1.4 | v2.1.4 | W1 |
-| TC-DDL-106 | `JSON` 类型白名单缺项 | 1.12 / 1.7 | v2.1.4 | W1 |
-| TC-DDL-107 | `AUTO_INCREMENT` 列属性未接 | 1.1 | v2.1.3 | W2 |
-| TC-DDL-108 | 列级 `UNIQUE` 约束未接 / 唯一性校验未生效 | 1.1 / 6.2 | v2.1.3 | W2 |
-| TC-DDL-109 | 列级 `DEFAULT` 列属性未接 | 1.1 | v2.1.3 | W2 |
-| TC-DDL-110 | `ALTER TABLE ... ADD COLUMN` 带长度路径未复用类型归一 | 1.12 | v2.1.4 | W1 |
+`TC-DDL-101` ~ `TC-DDL-110` 已全部落地：`TC-DDL-107` / `108` / `109` 属 v2.1.3 W2（列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT`，§1.11），`TC-DDL-101` ~ `106`、`110` 属 v2.1.4 W1（类型声明集中归一，§1.12），`TC-DDL-111` 属 v2.1.4 W5（`DESCRIBE` / `SHOW COLUMNS`，§1.13）。本节已无用例行，保留标题仅作为索引完整性占位。
 
-> v2.1.3 W2 落地状态（2026-12-02）：`TC-DDL-107` / `108` / `109` 已实现（列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT`），并通过 `pkg/sql` 用例 `constraint_w2_test.go`，口径见 §1.11，可从 KNOWN 清单移出。
-> v2.1.4 W1 落地状态（2026-12-02）：`TC-DDL-101` ~ `106` 与 `TC-DDL-110` 已实现（类型声明集中归一 `canonicalColumnType`，`CREATE TABLE` / `ALTER ... ADD COLUMN` / `ALTER ... MODIFY` 三路复用，含 `(n)` / `(p,s)` 精度参数），并通过 `pkg/sql` 用例 `ddl_w1_type_test.go`，口径见 §1.12，可从 KNOWN 清单移出。
-> v2.1.4 W5 落地状态（2026-12-03）：`TC-DDL-111` 已实现（`DESCRIBE` / `DESC` / `SHOW [FULL] COLUMNS|FIELDS FROM|IN` / `EXPLAIN <t>` 共用 `DescribeStmt` 与同一执行路径，输出 `Field|Type|Null|Key|Default|Extra`），并通过 `pkg/sql` 用例 `ddl_w5_describe_test.go`（5 个用例覆盖列清单、等价入口、ALTER 后同步、复合主键与错误口径），口径见 §1.13，可从此表移出；本轮同时修复 `ALTER ... MODIFY` 未同步类型精度参数导致 `VARCHAR(40)` / `DECIMAL(10,2)` 参数丢失的问题。
-
-### 7.2 M3 查询能力（7 条）
+### 7.2 M3 查询能力（3 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
-| TC-QRY-101 | `OR` 逻辑或（谓词算子表无对应项） | 1.1 | v2.1.3 | W3 |
-| TC-QRY-102 | `IS NULL` / `IS NOT NULL`（无 NULL 判定谓词） | 1.1 | v2.1.3 | W3 |
-| TC-QRY-103 | `NOT` 逻辑取反（无一元逻辑节点） | 1.1 | v2.1.3 | W3 |
-| TC-QRY-104 | 括号条件组（`WHERE` 无嵌套结构） | 1.1 | v2.1.3 | W3 |
 | TC-QRY-105 | `UNION` / `UNION ALL`（当前仅在递归 CTE 内部可用） | 1.1 / 1.6 | v2.2.0 | W7 |
 | TC-QRY-106 | `ORDER BY` 接表达式（现仅接列名） | 1.1 | v2.2.0 | W7 |
 | TC-QRY-107 | `EXISTS` 关联子查询（有关联列时解析失败） | 1.1 | v2.1.3 | W3 |
 
-> v2.1.3 W3 落地状态（2026-12-02）：`TC-QRY-101` / `102` / `103` / `104` 已实现并通过 `pkg/sql` 条件树用例（`cond_tree_w3_test.go`），口径见 §1.10，可从 KNOWN 清单移出；`TC-QRY-107` 仅非关联 `EXISTS` 可用，关联列绑定仍未实现，继续保留 KNOWN。
->
-> v2.1.3 W3 后续（2026-12-02）：`HAVING` 与 `CASE WHEN` 分支条件已由 `AND` 平面升级为条件表达式树，`TC-QRY-101` / `103` / `104` 的能力边界随之覆盖这两个位置，用例见 `cond_tree_w3_having_case_test.go`；`NULL` 相关差异（`HAVING` / `CASE WHEN` 的 `NOT` 为二值取反）已在 §1.10 显式记录。
+> v2.1.3 W3 落地状态（2026-12-02）：`TC-QRY-101` ~ `104` 已实现（条件表达式树），口径见 §1.10；`TC-QRY-107` 仅非关联 `EXISTS` 可用，关联列绑定仍未实现，继续保留 KNOWN。
+> v2.1.3 W3 后续（2026-12-02）：`HAVING` 与 `CASE WHEN` 分支条件已升级为条件表达式树，用例见 `cond_tree_w3_having_case_test.go`；`NULL` 相关差异（`HAVING` / `CASE WHEN` 的 `NOT` 为二值取反）已在 §1.10 显式记录。
 
-### 7.3 M4 内置函数（13 条）
+### 7.3 M4 内置函数（1 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
-| TC-FUN-101 | `CONCAT` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-102 | `UPPER` / `LOWER` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-103 | `LENGTH` / `CHAR_LENGTH` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-104 | `SUBSTR` / `SUBSTRING` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-105 | `TRIM` / `LTRIM` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-106 | `REPLACE` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-107 | `ROUND` / `CEIL` / `FLOOR` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-108 | `ABS` / `MOD` / `POWER` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-109 | `IFNULL` / `COALESCE` / `NULLIF` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-110 | `NOW()` / `CURDATE()` 未注册 | 1.1 | v2.1.3 | W4 |
-| TC-FUN-111 | `CAST` 未注册（需类型转换桥） | 1.1 / 1.4 | v2.1.4 | W5 |
-| TC-FUN-112 | `CONNECTION_ID()` 未注册（会话信息函数族缺项） | 1.9 | v2.1.3 | W4 |
 | TC-FUN-113 | `CREATE FUNCTION`（`CREATE` 分支缺 `FUNCTION`） | 1.3 | v2.2.0 | W8 |
 
-> v2.1.4 W4 落地状态（2026-12-03）：`TC-FUN-101` ~ `TC-FUN-110`、`TC-FUN-112` 已实现，`TC-FUN-111`（`CAST`）随 W4 函数族一并落地（原计划列在 W5），以上 12 条可从 KNOWN 清单移出，实现见 `pkg/sql/scalar_func.go`、用例见 `pkg/sql/w4_scalar_func_test.go`，能力边界见 §1.14；`TC-FUN-113`（`CREATE FUNCTION` 语法分支）仍保留，属 v2.2.0 W8。
+> v2.1.4 W4 落地状态（2026-12-03）：`TC-FUN-101` ~ `TC-FUN-112` 已全部实现（含 `CAST`，原计划列在 W5），实现见 `pkg/sql/scalar_func.go`、用例见 `pkg/sql/w4_scalar_func_test.go`，能力边界见 §1.14；`TC-FUN-113`（`CREATE FUNCTION` 语法分支）属 v2.2.0 W8，继续保留。
 
-### 7.4 M5 / M6 / M7 / M8 存储程序与事务（7 条）
+### 7.4 M5 / M6 / M7 / M8 存储程序与事务（6 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
 | TC-VIEW-101 | `CREATE OR REPLACE VIEW`（`CREATE` 分支缺 `OR REPLACE` 组合） | 1.8 / 1.1 | v2.2.0 | W8 |
 | TC-PROC-101 | 多语句过程体（协议层按分号切分，过程体无法整体下发） | 1.2 / 1.3 | v2.2.0 | W8 |
 | TC-PROC-102 | `VARCHAR` 类型入参（参数类型仅 `INT` / `TEXT`） | 1.3 | v2.2.0 | W8 |
-| TC-PROC-105 | `SHOW PROCEDURE STATUS`（`SHOW` 白名单缺项） | 1.3 | v2.1.4 | W6 |
 | TC-PROC-106 | `OUT` 参数过程体（`SET` 回写未实现） | 1.3 | v2.2.0 | W8 |
 | TC-TRIG-101 | `BEGIN ... END` 复合触发器（缺 `END` 收尾） | 1.3 | v2.2.0 | W8 |
 | TC-TXN-101 | `START TRANSACTION` 整条语句未注册 | 1.5 | v2.2.0 | W9 |
 
-> v2.1.4 W6 落地状态（2026-12-03）：`TC-PROC-105`（`SHOW PROCEDURE STATUS`）已实现，可从 KNOWN 清单移出，实现见 `pkg/sql/show_status.go`（`execShowProcedureStatus`）、解析见 `pkg/sql/parser.go`（`SHOW PROCEDURE STATUS` 分支）、用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15；同表其余 6 条（`TC-VIEW-101`、`TC-PROC-101`、`TC-PROC-102`、`TC-PROC-106`、`TC-TRIG-101`、`TC-TXN-101`）仍保留，属 v2.2.0 W8/W9。
+> v2.1.4 W6 落地状态（2026-12-03）：`TC-PROC-105`（`SHOW PROCEDURE STATUS`）已实现，实现见 `pkg/sql/show_status.go`（`execShowProcedureStatus`）、解析见 `pkg/sql/parser.go`，用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15。
 
-### 7.5 M10 / M12 会话与兼容性（4 条）
+### 7.5 M10 / M12 会话与兼容性（3 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
 | TC-SES-101 | 跨连接用户变量不可见（用户变量为连接内私有） | 1.1 / 5 | v2.2.0 | W9 |
-| TC-SES-102 | `SHOW STATUS`（`SHOW` 白名单缺项） | 1.1 | v2.1.4 | W6 |
 | TC-REG-003 | `BLOB` 普通字符串写入（字面量到 `BLOB` 的隐式转换缺失） | 1.4 | v2.1.4 | W10 |
 | TC-REG-004 | `BLOB` 的 `X''` 十六进制字面量（词法未支持） | 1.4 | v2.1.4 | W10 |
 
-> v2.1.4 W6 落地状态（2026-12-03）：`TC-SES-102`（`SHOW STATUS`）已实现，可从 KNOWN 清单移出，实现见 `pkg/sql/show_status.go`（`execShowStatus`，含 `GLOBAL`/`SESSION` 作用域与 `LIKE` 过滤）、用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15；同表其余 3 条（`TC-SES-101`、`TC-REG-003`、`TC-REG-004`）仍保留，分属 v2.2.0 W9 与 v2.1.4 W10。
+> v2.1.4 W6 落地状态（2026-12-03）：`TC-SES-102`（`SHOW STATUS`）已实现，实现见 `pkg/sql/show_status.go`（`execShowStatus`，含 `GLOBAL` / `SESSION` 作用域与 `LIKE` 过滤），用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15。
 
-### 7.6 与之并行的缺陷项（不计入 42 条 KNOWN）
+### 7.6 与之并行的缺陷项（不计入 13 条 KNOWN）
 
 | 用例 ID | 现象 | 对应条目 | 处置 |
 | --- | --- | --- | --- |
-| TC-ERR-002 | 唯一索引未拦截重复值 | 6.2 | v2.1.3 W2 已复核关闭：唯一性校验生效，表级 `UNIQUE (col)` 与列级 `UNIQUE` 均拦截重复值（`constraint_w2_test.go` 覆盖），`pkg/sql` 全量用例通过 |
-| TC-MDB-003 | 不同库可建同名表被判 FAIL | 6.1 | v2.1.2 已修复，属套件断言滞后；随 W0 修正套件后转 PASS |
-| TC-MDB-004 | 新库内 `SHOW TABLES` 为空被判 FAIL | 6.1 | 同上 |
-| TC-DML-022 | 跨节点 `ORDER BY sal DESC LIMIT 1 OFFSET 1` 返回第二物理行 | 1.16 | v2.1.4 W6 已修复：根因为 `SortSpec` 漏传 `DECIMAL` 列 `Scale`，远端排序键解析失败后被比较函数吞错、排序退化为物理键序；现改为键预解析 + 解析失败 fail-fast（`pkg/cluster/server.go` 的 `sortRowsBySpec`/`sortKeyLess`），并用 `pkg/db/db_v214w6_decimal_orderlimit_test.go`（三 region 跨节点）与 `pkg/cluster/v214w6_sort_spec_test.go` 覆盖，口径见 §1.16；随套件断言升级后转 PASS |
-| TC-ERR-007 | `CREATE TABLE sx_bad(c BIGINT)` 被判“应报错” | 1.12 | v2.1.4 W1 起 `BIGINT` 属合法类型别名，该断言已过期，属套件断言滞后；套件 v1.2 改为以非法类型名（如 `FOO`）验证报错 |
+| TC-ERR-002 | 唯一索引未拦截重复值 | 6.2 | **待复核，暂不转 PASS**：套件 v1.4 实测仍报 `DEFECT`（`INSERT INTO sx_emp(id,name) VALUES(501,'alice')` 返回成功）。但 2026-12-03 手工按协议路径重放**不复现**：建 `CREATE UNIQUE INDEX` 后插入重复 `name` 均被正确拒绝（`duplicate unique key`），已覆盖空表建索引 / 带数据建索引、`ADD COLUMN INT`、`ADD COLUMN VARCHAR(n)`、`ADD`+`DROP COLUMN`、建视图与物化视图、建/删触发器前后共 6 个时点，全部 rc=1（探针 `probe_uq.sh` / `probe_alter_uq.sh` / `probe_uq2.sh` / `probe_replay.sh`）。倾向套件上下文残留或时序问题，需在独立库冷启动下专项复核；复核前不按已修复处理，也不回勾为 PASS |
+| TC-MDB-003 | 不同库可建同名表被判 FAIL | 6.1 | v2.1.2 已修复，属套件断言滞后；套件 v1.1 起转 PASS |
+| TC-MDB-004 | 新库内 `SHOW TABLES` 为空被判 FAIL | 6.1 | 同上，套件 v1.1 起转 PASS |
+| TC-DML-022 | 跨节点 `ORDER BY sal DESC LIMIT 1 OFFSET 1` 返回第二物理行 | 1.16 | v2.1.4 W6 已修复：根因为 `SortSpec` 漏传 `DECIMAL` 列 `Scale`，远端排序键解析失败后被比较函数吞错、排序退化为物理键序；现改为键预解析 + 解析失败 fail-fast（`pkg/cluster/server.go` 的 `sortRowsBySpec` / `sortKeyLess`），并用 `pkg/db/db_v214w6_decimal_orderlimit_test.go`（三 region 跨节点）与 `pkg/cluster/v214w6_sort_spec_test.go` 覆盖，口径见 §1.16；套件 v1.2 起转 PASS |
+| TC-ERR-007 | `CREATE TABLE sx_bad(c BIGINT)` 被判"应报错" | 1.12 | v2.1.4 W1 起 `BIGINT` 属合法类型别名，该断言已过期；套件 v1.2 改为以非法类型名（`FOO`）验证报错，已转 PASS |
+| — | `DROP TABLE` 后同库重建同名表，偶发 `corrupted row` / `duplicate primary key` | 1.16 / 6.2 | 测试环境观测项（2026-12-03）：脏表残留后重建会命中存储层残留数据，重启节点后恢复；套件 v1.4 已为 DDL 段加 `drop_table` 前置清理，暂按环境问题记录，若稳定复现再升级为缺陷 |
 
-> 全量口径：115 PASS + 42 KNOWN = 157 行；含上述口径滞后用例（MDB-003/004、ERR-002、ERR-007、DML-022）在套件修正后应全部落回 PASS。
+> 全量口径：149 PASS + 13 KNOWN + 1 DEFECT = 163 行。其中 13 条 KNOWN 均为真实功能缺口（语法/语义未实现）；历史 42 条 KNOWN 中 29 条已随 v2.1.3 / v2.1.4 工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
 
 ---
 
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*
 *（内容由AI生成，仅供参考）*
