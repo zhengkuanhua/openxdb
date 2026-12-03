@@ -16,6 +16,10 @@ type parser struct {
 	// inUnionArm v2.2.0 W7：正在解析某个 UNION 段。段内的 UNION 由外层循环
 	// 平铺收集，段自身不再递归处理，避免集合链退化成嵌套结构。
 	inUnionArm bool
+	// allowAggExpr v2.2.0 W8：ORDER BY 项解析期间允许直接书写聚合函数
+	// （ORDER BY SUM(sal)）。仅在该上下文置位，WHERE/GROUP BY 等位置仍报
+	// "function %s() only allowed in SELECT list"。
+	allowAggExpr bool
 }
 
 // Parse 解析单条 SQL 语句（结尾分号可选）。
@@ -3011,6 +3015,50 @@ func isOrderByItemEnd(t token) bool {
 	return false
 }
 
+// isAggFuncName 判断函数名是否为分组聚合函数（v2.2.0 W8）。
+// 窗口排名函数不在其列：它们依赖 OVER 子句，不能作为普通排序键出现。
+func isAggFuncName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "COUNT", "SUM", "AVG", "MAX", "MIN":
+		return true
+	}
+	return false
+}
+
+// parseAggFuncExpr 解析 ORDER BY 表达式位置上的聚合函数调用（v2.2.0 W8）。
+// 结果用 Expr{Fn, Args, Raw} 承载，与标量函数同一节点形态；COUNT(*) 的 Args 为空
+// （与 SelectColumn{Agg:"COUNT"} 的空参数语义一致）。
+func (p *parser) parseAggFuncExpr(name string) (*Expr, error) {
+	p.next() // 函数名
+	p.next() // (
+	if name == "COUNT" && p.cur().kind == tokStar {
+		p.next()
+		if _, err := p.expect(tokRParen, ")"); err != nil {
+			return nil, err
+		}
+		return &Expr{Fn: "COUNT", Raw: "COUNT(*)"}, nil
+	}
+	args := make([]*Expr, 0, 1)
+	raws := make([]string, 0, 1)
+	for {
+		a, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, a)
+		raws = append(raws, a.Raw)
+		if p.cur().kind == tokComma {
+			p.next()
+			continue
+		}
+		break
+	}
+	if _, err := p.expect(tokRParen, ")"); err != nil {
+		return nil, err
+	}
+	return &Expr{Fn: name, Args: args, Raw: name + "(" + strings.Join(raws, ", ") + ")"}, nil
+}
+
 // parseOrderDir 解析可选的 ASC / DESC（ASC 为默认方向，缺省不写即升序）。
 func (p *parser) parseOrderDir(ob *OrderBy) {
 	if p.cur().kind != tokKeyword {
@@ -3031,6 +3079,11 @@ func (p *parser) parseOrderDir(ob *OrderBy) {
 // 把结果写入 OrderBy.Expr。位置回退用 parser.pos 快照，避免半途消费 token。
 func (p *parser) parseOrderByItem() (*OrderBy, error) {
 	save := p.pos
+	// v2.2.0 W8：ORDER BY 项允许直接书写聚合函数（ORDER BY SUM(sal)）。
+	// 聚合值不来自输出列，执行层由 groupRel 额外计算隐藏聚合列参与排序。
+	prevAgg := p.allowAggExpr
+	p.allowAggExpr = true
+	defer func() { p.allowAggExpr = prevAgg }()
 	if ref, col, err := p.parseColumnRef(); err == nil && isOrderByItemEnd(p.cur()) {
 		ob := &OrderBy{Ref: ref, Col: col}
 		p.parseOrderDir(ob)
@@ -3524,6 +3577,10 @@ func (p *parser) parseExprPrimary() (*Expr, error) {
 			if name == "CAST" {
 				return p.parseCastExpr()
 			}
+			// v2.2.0 W8：ORDER BY 上下文允许聚合函数出现在表达式位置。
+			if p.allowAggExpr && isAggFuncName(name) {
+				return p.parseAggFuncExpr(name)
+			}
 			if isJSONFuncName(name) || isScalarFuncName(name) {
 				return p.parseJSONFuncExpr()
 			}
@@ -3554,6 +3611,9 @@ func (p *parser) parseExprPrimary() (*Expr, error) {
 			name := strings.ToUpper(p.cur().text)
 			if name == "CAST" {
 				return p.parseCastExpr()
+			}
+			if p.allowAggExpr && isAggFuncName(name) {
+				return p.parseAggFuncExpr(name)
 			}
 			if isJSONFuncName(name) || isScalarFuncName(name) {
 				return p.parseJSONFuncExpr()

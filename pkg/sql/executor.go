@@ -5079,6 +5079,17 @@ func (e *Executor) tryCountFastPath(sess *Session, tx txn.Txn, s *SelectStmt) (*
 
 // execSelectRel 增强路径主流程：FROM（表/子查询）→ JOIN → WHERE → 聚合/分组 → 排序/投影。
 func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt) (*Result, error) {
+	// v2.2.0 W8：ORDER BY 中的聚合函数依赖分组求值。
+	// 无 GROUP BY 时区分两种情形：SELECT 含聚合属隐式单组（结果固定一行，
+	// 聚合排序键对定序无意义，临时剔除）；SELECT 不含聚合则明确拒绝，
+	// 避免落到标量函数求值分支报出无关的 "unsupported JSON function"。
+	if len(s.GroupBy) == 0 && orderByHasAggFunc(s) {
+		if !selectListHasAgg(s) {
+			return nil, &SQLError{Msg: "aggregate function in ORDER BY requires GROUP BY"}
+		}
+		restoreAggOrder := dropAggOrderByItems(s)
+		defer restoreAggOrder()
+	}
 	tabs, err := loadTables(tx.Get)
 	if err != nil {
 		return nil, err
@@ -6021,6 +6032,18 @@ func (e *Executor) groupRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) 
 		}
 		res.ColNullable = append(res.ColNullable, false)
 	}
+	// v2.2.0 W8：ORDER BY 直接书写聚合函数时，分组聚合值不在输出列上，
+	// 这里追加隐藏聚合列，供排序阶段按列名取值；排序后裁剪回 SELECT 列数。
+	aggHidden := collectOrderByAggHidden(s)
+	selColCount := len(res.Columns)
+	if aggHidden != nil {
+		for i := range aggHidden.cols {
+			c := &aggHidden.cols[i]
+			res.Columns = append(res.Columns, c.Name)
+			res.ColTypes = append(res.ColTypes, aggResultType(nil, rel, rel.Rows, c))
+			res.ColNullable = append(res.ColNullable, false)
+		}
+	}
 	for _, k := range order {
 		g := groups[k]
 		out := make([]Value, 0, len(s.Columns))
@@ -6075,6 +6098,16 @@ func (e *Executor) groupRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) 
 			}
 			out = append(out, v)
 		}
+		// v2.2.0 W8：隐藏聚合列按组求值（与输出列同序追加）。
+		if aggHidden != nil {
+			for i := range aggHidden.cols {
+				v, err := aggValues(rel, g.rows, &aggHidden.cols[i])
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, v)
+			}
+		}
 		// P0-4：收集分组键列值（与 res.Rows 平行，供 HAVING/ORDER BY 引用未选列）。
 		gkv := make([]Value, len(keys))
 		for i, ki := range keys {
@@ -6127,8 +6160,16 @@ func (e *Executor) groupRel(sess *Session, tx txn.Txn, s *SelectStmt, rel *Rel) 
 		res.Rows = kept
 		groupKeyVals = keptKeys
 	}
-	if err := sortGroupResult(res, s, groupKeyVals); err != nil {
-		return nil, err
+	// v2.2.0 W8：排序前把 ORDER BY 里的聚合节点临时替换为隐藏列引用，
+	// 排序结束立即还原，保持语句 AST 可重复执行。
+	restoreOrderByAgg := applyOrderByAggHidden(s, aggHidden)
+	errOrderBy := sortGroupResult(res, s, groupKeyVals)
+	restoreOrderByAgg()
+	if errOrderBy != nil {
+		return nil, errOrderBy
+	}
+	if aggHidden != nil {
+		trimOrderByAggHidden(res, selColCount)
 	}
 	// T40 遗留：GROUP BY 分组完成后同样应用 LIMIT/OFFSET（先 OFFSET 跳过、再 LIMIT 截断；LIMIT<=0 不截断）。
 	res.Rows = applyOffsetLimit(res.Rows, s.Offset, s.HasLimit, s.Limit)
