@@ -294,8 +294,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 ## 7. 测试用例 ID 映射索引
 
-> 当前口径：`openxdb_test_suite.sh`（套件版本 v1.4）于 192.168.100.201（`OX_PORT=3307`）对 v2.1.4 实测，`TOTAL PASS=149 FAIL=0 KNOWN(未实现)=13 DEFECT(缺陷)=1`（日志 `oxsuite_20261203_v14b.log`，md5 见远端 `/root`）。
-> 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）。v2.1.3 / v2.1.4 各工作包落地后条目陆续转 PASS，已实现的 29 条已从下表移出，下表只保留仍未实现的 13 条。
+> 当前口径：`openxdb_test_suite.sh`（套件版本 v1.5）于 192.168.100.201（`OX_PORT=3307`）对 v2.2.0 W7 实测，`TOTAL PASS=157 FAIL=0 KNOWN(未实现)=12 DEFECT(缺陷)=1`（共 170 行；日志 `oxsuite_194830_v15g.log`，连续复跑 `oxsuite_*_v15h.log` / `v15i.log` 结果一致）。
+> 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）；v2.1.4 为 `PASS=149 FAIL=0 KNOWN=13 DEFECT=1`（`oxsuite_20261203_v14b.log`）。v2.1.3 / v2.1.4 各工作包落地后条目陆续转 PASS，已实现的 29 条已从下表移出，下表只保留仍未实现的 13 条。
 >
 > 使用约定：① "对应条目"列指向本文 §1–§6 的现有小节，小节重排须同步本表；② "计划版本 / 工作包"为内部排期口径（排期文档按既有约定不入库），以实际 Release 为准；③ 某条用例转 PASS 后，须同时在对应条目里删掉旧口径并删掉本表行，不要只改统计数。
 
@@ -303,7 +303,7 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 `TC-DDL-101` ~ `TC-DDL-110` 已全部落地：`TC-DDL-107` / `108` / `109` 属 v2.1.3 W2（列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT`，§1.11），`TC-DDL-101` ~ `106`、`110` 属 v2.1.4 W1（类型声明集中归一，§1.12），`TC-DDL-111` 属 v2.1.4 W5（`DESCRIBE` / `SHOW COLUMNS`，§1.13）。本节已无用例行，保留标题仅作为索引完整性占位。
 
-### 7.2 M3 查询能力（1 条）
+### 7.2 M3 查询能力（2 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
@@ -312,6 +312,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 > v2.2.0 W7 落地状态（2026-12-03）：`TC-QRY-105`（`UNION` / `UNION ALL`）与 `TC-QRY-106`（`ORDER BY` 接表达式）已实现并从本节 KNOWN 清单移出，能力边界见 §1.17 / §1.18，实现见 `pkg/sql/union.go`、`pkg/sql/order_expr.go`，本地用例见 `pkg/db/db_v220w7_union_orderby_test.go`；套件 v1.5 起把这两条由 `known_err` 升级为正向强断言（`UNION` 去重 / `UNION ALL` 保留重复 / 多段合并 / 列数不一致报错 + `ORDER BY` 列×常数 / 取模多键 / 列间运算 / 聚合结果别名表达式，共 8 条）。
 > v2.2.0 W7 缺陷修复（2026-12-03）：真机首轮 v1.5 回归暴露 `TC-QRY-113` 失败，根因是聚合结果集上表达式排序键按原始行下标预计算、比较器却拿到切片位置下标，首次交换后键序与行内容错位（表现为乱序而非报错），已在 `sortGroupResult` 改为按下标序列排序后重排；同时确认 `ORDER BY` 中直接书写聚合函数（`ORDER BY SUM(sal)`）仍被 `parseColumnRef()` 的聚合守卫拒绝，拆为独立用例 `TC-QRY-114` 并登记 KNOWN，排期 W8，不为凑指标改写口径。`TC-QRY-107` 的关联列绑定仍未实现，继续保留 KNOWN。
+> 套件 v1.5 实测（2026-12-03）：三节点重启到 `e57cbc2` 构建产物（`md5 95120d9975d47f589a4e42a94d5cae07`，三节点一致）后，连续三次全量回归均为 `PASS=157 FAIL=0 KNOWN=12 DEFECT=1`（`oxsuite_194830_v15g.log`、`oxsuite_*_v15h.log`、`oxsuite_*_v15i.log`），W7 目标用例 `TC-QRY-105` / `106` / `108`~`113` 全部正向 PASS。
+> 待观察（不计入 KNOWN / DEFECT，2026-12-03）：其中一次回归（`oxsuite_194748_v15e.log`）在 `TC-DML-014` 断言处读到 `DELETE FROM sx_emp WHERE id=4` 生效后行数仍为 4（其后 `TC-DML-018`~`TC-DML-022`、`TC-QRY-002`/`004`/`005`、`TC-VIEW-002`/`003`/`012` 连锁 FAIL），紧接的复跑即恢复全绿且未再复现。表现为疑似偶发写入丢失 / 副本可见性滞后，属独立于 W7 的既有链路问题，需在后续工作包用单独用例定向复现后再定性，暂不改套件口径。
 
 > v2.1.3 W3 落地状态（2026-12-02）：`TC-QRY-101` ~ `104` 已实现（条件表达式树），口径见 §1.10；`TC-QRY-107` 仅非关联 `EXISTS` 可用，关联列绑定仍未实现，继续保留 KNOWN。
 > v2.1.3 W3 后续（2026-12-02）：`HAVING` 与 `CASE WHEN` 分支条件已升级为条件表达式树，用例见 `cond_tree_w3_having_case_test.go`；`NULL` 相关差异（`HAVING` / `CASE WHEN` 的 `NOT` 为二值取反）已在 §1.10 显式记录。
@@ -358,7 +360,7 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-ERR-007 | `CREATE TABLE sx_bad(c BIGINT)` 被判"应报错" | 1.12 | v2.1.4 W1 起 `BIGINT` 属合法类型别名，该断言已过期；套件 v1.2 改为以非法类型名（`FOO`）验证报错，已转 PASS |
 | — | `DROP TABLE` 后同库重建同名表，偶发 `corrupted row` / `duplicate primary key` | 1.16 / 6.2 | 测试环境观测项（2026-12-03）：脏表残留后重建会命中存储层残留数据，重启节点后恢复；套件 v1.4 已为 DDL 段加 `drop_table` 前置清理，暂按环境问题记录，若稳定复现再升级为缺陷 |
 
-> 全量口径：149 PASS + 13 KNOWN + 1 DEFECT = 163 行。其中 13 条 KNOWN 均为真实功能缺口（语法/语义未实现）；历史 42 条 KNOWN 中 29 条已随 v2.1.3 / v2.1.4 工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
+> 全量口径（套件 v1.4）：149 PASS + 13 KNOWN + 1 DEFECT = 163 行；（套件 v1.5，v2.2.0 W7）：157 PASS + 12 KNOWN + 1 DEFECT = 170 行。其中 13 条 KNOWN 均为真实功能缺口（语法/语义未实现）；历史 42 条 KNOWN 中 29 条已随 v2.1.3 / v2.1.4 工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
 
 ---
 
