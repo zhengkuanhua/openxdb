@@ -109,3 +109,27 @@ func TestV220W7OrderByExprAgg(t *testing.T) {
 	// 分组键列参与表达式排序。
 	wantCol(t, d, "SELECT dept FROM ex2 GROUP BY dept ORDER BY LENGTH(dept) DESC, dept", 0, "a", "b", "c")
 }
+
+// TestV220W7OrderByExprAggPerm 回归：聚合 + 表达式排序的键序与行内容错位。
+// 缺陷成因是排序键按原始行下标预计算、比较器拿到的却是切片位置下标，
+// 首次交换后即错位。此处刻意让"分组首见顺序"与"目标顺序"明显不一致、
+// 且组数 >= 4，任何错位都会立刻表现为顺序错误。
+func TestV220W7OrderByExprAggPerm(t *testing.T) {
+	d, _ := openNode(t, "node-a")
+	defer d.Close()
+	mustSQL(t, d, "CREATE TABLE ex3 (id INT, dept TEXT, sal DECIMAL(12,2), PRIMARY KEY (id))")
+	mustSQL(t, d, "INSERT INTO ex3 (id, dept, sal) VALUES (1,'p1',10000)")
+	mustSQL(t, d, "INSERT INTO ex3 (id, dept, sal) VALUES (2,'p2',9000)")
+	mustSQL(t, d, "INSERT INTO ex3 (id, dept, sal) VALUES (3,'p3',50)")
+	mustSQL(t, d, "INSERT INTO ex3 (id, dept, sal) VALUES (4,'p4',12000)")
+	mustSQL(t, d, "INSERT INTO ex3 (id, dept, sal) VALUES (5,'p1',1000)")
+
+	// 求和后 p1=11000, p2=9000, p3=50, p4=12000；降序 p4,p1,p2,p3。
+	wantCol(t, d, "SELECT dept, SUM(sal) AS s FROM ex3 GROUP BY dept ORDER BY s * 1 DESC", 0, "p4", "p1", "p2", "p3")
+	// 升序 p3,p2,p1,p4（DECIMAL 乘法键不得退化为字符串序）。
+	wantCol(t, d, "SELECT dept, SUM(sal) AS s FROM ex3 GROUP BY dept ORDER BY s * 1 ASC", 0, "p3", "p2", "p1", "p4")
+	// 表达式键 + 分组键多键混合，表达式为主键。
+	wantCol(t, d, "SELECT dept, SUM(sal) AS s FROM ex3 GROUP BY dept ORDER BY s * 1 DESC, dept DESC", 0, "p4", "p1", "p2", "p3")
+	// 排序后接 LIMIT，验证重排后行切片仍与原行配对。
+	wantCol(t, d, "SELECT dept, SUM(sal) AS s FROM ex3 GROUP BY dept ORDER BY s * 1 DESC LIMIT 2", 0, "p4", "p1")
+}

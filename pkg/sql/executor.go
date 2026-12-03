@@ -6347,7 +6347,16 @@ func sortGroupResult(res *Result, s *SelectStmt, groupKeyVals [][]Value) error {
 		}
 		exprVals[ki] = vals
 	}
-	less := func(ri, rj int) bool {
+	// v2.2.0 W7 修正：表达式键取值表 exprVals 按"分组结果原始行下标"预计算，
+	// 而 sort.SliceStable 比较器拿到的是当前切片位置——直接用位置索引 exprVals
+	// 会在首次交换后与行内容错位，导致聚合 + 表达式排序乱序。
+	// 统一改为对下标序列排序，比较时经 idx 还原原始行下标，最后按 idx 重排行。
+	idx := make([]int, len(res.Rows))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(ai, bi int) bool {
+		ri, rj := idx[ai], idx[bi]
 		for ki, k := range keys {
 			var a, b Value
 			switch {
@@ -6367,8 +6376,12 @@ func sortGroupResult(res *Result, s *SelectStmt, groupKeyVals [][]Value) error {
 			}
 		}
 		return false
+	})
+	sorted := make([][]Value, len(res.Rows))
+	for i, ri := range idx {
+		sorted[i] = res.Rows[ri]
 	}
-	sort.SliceStable(res.Rows, less)
+	copy(res.Rows, sorted)
 	return nil
 }
 
