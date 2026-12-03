@@ -123,7 +123,7 @@
 - **建议**：把 `UNION` 两端能用 `WHERE` 区分开的行尽量在段内过滤干净（集合运算不在段间做谓词下推，外层条件不会下推到各段）；确认「无需去重」时一律用 `UNION ALL`，省掉整行去重开销；需要最终顺序时把 `ORDER BY` 写在最后一段之后（顶层位置），不要把期望寄托在段内排序上；列类型不一致的段建议显式 `CAST` 统一；段数多、单段结果大的场景优先改写成单段 `WHERE ... OR ...` 或应用层合并。
 
 ### 1.18 `ORDER BY` 表达式与多键排序边界
-- **限制描述**：v2.2.0 W7 起 `ORDER BY` 从「仅接裸列名」升级为「接任意标量表达式」，并支持多键：`OrderBy` 新增 `Expr *Expr`，`SelectStmt` 新增 `OrderBys []OrderBy`。解析侧新增 `parseOrderByItem()`——先按裸列引用尝试，若后继 token 不属于 `, EOF ; ) ASC DESC LIMIT OFFSET FOR UNION` 则回退并按 `parseExpr()` 解析表达式，因此 `sal*2`、`age % 10`、`sal-age`、标量函数调用、`CASE WHEN` 等写法均可用。执行侧新增 `pkg/sql/order_expr.go`：`sortRowsByOrderKeys` 预计算每行排序键后 `sort.SliceStable` 多键稳定排序，`orderRowsByItems`（Rel 路径）/ `orderMetaRows`（旧单表、meta 路径）统一入口，`sortGroupResult` 支持表达式键 / 分组键 / 输出列三类聚合排序键，`finishSelect` / `finishRel` 均已改接多键。索引有序快路径、单列索引快路径、`DISTINCT` 相邻去重、分布式排序 / Top 下推均在 `pkg/sql/order_index_fastpath.go` 加 `Expr != nil` 守卫，表达式项一律不走索引有序假设。仍未覆盖：`ORDER BY` 直接书写聚合函数（如 `ORDER BY SUM(x)`）在解析期被 `parseColumnRef()` 的聚合守卫拒绝（套件用例 `TC-QRY-114`，排期 v2.2.0 W8），聚合结果的排序请对输出列 / 别名做表达式（如 `SELECT dept, SUM(sal) AS s ... ORDER BY s * 1 DESC`）；`information_schema` 虚拟表上的表达式 `ORDER BY` 显式报错；按序号 / 别名定位输出列的 `ORDER BY 1` 形式未单独适配；表达式排序不能下推到 region（见 §1.16 的 `SortSpec` 仅带列 `Kind` / `Scale`）。
+- **限制描述**：v2.2.0 W7 起 `ORDER BY` 从「仅接裸列名」升级为「接任意标量表达式」，并支持多键：`OrderBy` 新增 `Expr *Expr`，`SelectStmt` 新增 `OrderBys []OrderBy`。解析侧新增 `parseOrderByItem()`——先按裸列引用尝试，若后继 token 不属于 `, EOF ; ) ASC DESC LIMIT OFFSET FOR UNION` 则回退并按 `parseExpr()` 解析表达式，因此 `sal*2`、`age % 10`、`sal-age`、标量函数调用、`CASE WHEN` 等写法均可用。执行侧新增 `pkg/sql/order_expr.go`：`sortRowsByOrderKeys` 预计算每行排序键后 `sort.SliceStable` 多键稳定排序，`orderRowsByItems`（Rel 路径）/ `orderMetaRows`（旧单表、meta 路径）统一入口，`sortGroupResult` 支持表达式键 / 分组键 / 输出列三类聚合排序键，`finishSelect` / `finishRel` 均已改接多键。索引有序快路径、单列索引快路径、`DISTINCT` 相邻去重、分布式排序 / Top 下推均在 `pkg/sql/order_index_fastpath.go` 加 `Expr != nil` 守卫，表达式项一律不走索引有序假设。v2.2.0 W8 起 `ORDER BY` 允许直接书写聚合函数——`ORDER BY SUM(sal)`、`ORDER BY COUNT(*)`、`ORDER BY SUM(sal)*2`、聚合键与普通列键混排多键均可，解析侧不再走 `parseColumnRef()` 的聚合守卫，而是把聚合节点原样挂进 `OrderBy.Expr` 交由执行侧求值。无 `GROUP BY` 的语义按「隐式单组」处理：`SELECT` 列表含聚合、`ORDER BY` 含聚合时按全表单组求值（`SELECT SUM(sal) FROM t ORDER BY COUNT(*)` 正常返回 1 行）；`SELECT` 列表不含聚合却在 `ORDER BY` 使用聚合（`SELECT name FROM t ORDER BY SUM(sal)`）按 SQL 语义非法，返回 `aggregate function in ORDER BY requires GROUP BY`，不再退化成 `unsupported JSON function` 之类实现细节报错。源码见 `pkg/sql/order_expr.go` 的 `exprHasAggFunc` / `orderByHasAggFunc` / `selectListHasAgg` / `dropAggOrderByItems`，守卫插在 `execSelectRel` 入口。仍未覆盖：`information_schema` 虚拟表上的表达式 `ORDER BY` 显式报错；按序号 / 别名定位输出列的 `ORDER BY 1` 形式未单独适配；表达式排序不能下推到 region（见 §1.16 的 `SortSpec` 仅带列 `Kind` / `Scale`）。
 - **影响**：表达式排序键在**每行求值一次后缓存**，比较阶段不再重复求值（`sort.SliceStable` 比较器只比已算好的键），因此代价是「行数 × 表达式数量」一次求值 + `n log n` 次键比较，与表达式复杂度同阶。排序键求值出错立即返回错误（不再静默退化为物理序）。表达式项使索引有序性、`DISTINCT` 相邻去重、分布式排序下推全部失效——这类查询退化为在 coordinator 侧全量取回并内存排序，大结果集会显著增加内存与网络开销；`LIMIT` 仍能在排序后截断，但无法像索引有序路径那样提前停止扫描。多键排序为稳定排序，等键行的相对顺序保持输入物理序。聚合结果集的表达式键另有一处实现约束：排序键按「分组结果原始行下标」预计算，比较器必须经下标序列还原原始行再比较（`sortGroupResult` 现按 `idx` 序列排序后重排 `res.Rows`）；若直接用切片位置索引预计算表，首次交换后键序与行内容即错位，表现为静默乱序（2026-12-03 真机 v1.5 首轮回归的 `TC-QRY-113` 即此因，已修复并补 `TestV220W7OrderByExprAggPerm` 回归）。
 - **建议**：能用裸列表达的排序保持裸列（继续命中索引有序与分布式排序下推）；表达式排序尽量配合强选择性 `WHERE` 把参与排序的行数压下来，或在应用层排序；小结果集上的复杂表达式排序可直接使用，大表上优先考虑把表达式结果冗余为独立列再排序（当前不支持表达式索引）；多键排序请把区分度最高的键放在最前面，减少后续键比较次数。
 
@@ -294,8 +294,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 ## 7. 测试用例 ID 映射索引
 
-> 当前口径：`openxdb_test_suite.sh`（套件版本 v1.5）于 192.168.100.201（`OX_PORT=3307`）对 v2.2.0 W7 实测，`TOTAL PASS=157 FAIL=0 KNOWN(未实现)=12 DEFECT(缺陷)=1`（共 170 行；日志 `oxsuite_194830_v15g.log`，连续复跑 `oxsuite_*_v15h.log` / `v15i.log` 结果一致）。
-> 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）；v2.1.4 为 `PASS=149 FAIL=0 KNOWN=13 DEFECT=1`（`oxsuite_20261203_v14b.log`）。v2.1.3 / v2.1.4 各工作包落地后条目陆续转 PASS，已实现的 29 条已从下表移出，下表只保留仍未实现的 13 条。
+> 当前口径：`openxdb_test_suite.sh`（套件版本 v1.6）于 192.168.100.201（`OX_PORT=3307`）对 v2.2.0 W8 实测，`TOTAL PASS=162 FAIL=0 KNOWN(未实现)=11 DEFECT(缺陷)=1`（共 174 行；日志 `oxsuite_w8a.log` / `w8b.log` / `w8c.log`，连续三次复跑结果一致）。
+> 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）；v2.1.4 为 `PASS=149 FAIL=0 KNOWN=13 DEFECT=1`（`oxsuite_20261203_v14b.log`）；v2.2.0 W7 为 `PASS=157 FAIL=0 KNOWN=12 DEFECT=1`（`oxsuite_194830_v15g.log`）。v2.1.3 / v2.1.4 / v2.2.0 各工作包落地后条目陆续转 PASS，已实现的 30 条已从下表移出，下表只保留仍未实现的 11 条。
 >
 > 使用约定：① "对应条目"列指向本文 §1–§6 的现有小节，小节重排须同步本表；② "计划版本 / 工作包"为内部排期口径（排期文档按既有约定不入库），以实际 Release 为准；③ 某条用例转 PASS 后，须同时在对应条目里删掉旧口径并删掉本表行，不要只改统计数。
 
@@ -303,13 +303,14 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 `TC-DDL-101` ~ `TC-DDL-110` 已全部落地：`TC-DDL-107` / `108` / `109` 属 v2.1.3 W2（列级 `AUTO_INCREMENT`、`UNIQUE`、`DEFAULT`，§1.11），`TC-DDL-101` ~ `106`、`110` 属 v2.1.4 W1（类型声明集中归一，§1.12），`TC-DDL-111` 属 v2.1.4 W5（`DESCRIBE` / `SHOW COLUMNS`，§1.13）。本节已无用例行，保留标题仅作为索引完整性占位。
 
-### 7.2 M3 查询能力（2 条）
+### 7.2 M3 查询能力（1 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
 | TC-QRY-107 | `EXISTS` 关联子查询（有关联列时解析失败） | 1.1 | v2.1.3 | W3 |
-| TC-QRY-114 | `ORDER BY` 直接书写聚合函数（`ORDER BY SUM(x)` 报 `function SUM() only allowed in SELECT list`） | 1.18 | v2.2.0 | W8 |
 
+> v2.2.0 W8 落地状态（2026-12-03）：`TC-QRY-114`（`ORDER BY` 直接书写聚合函数）已实现并从本节 KNOWN 清单移出，能力边界见 §1.18，实现见 `pkg/sql/order_expr.go`（`exprHasAggFunc` / `orderByHasAggFunc` / `selectListHasAgg` / `dropAggOrderByItems`）与 `pkg/sql/executor.go` 的 `execSelectRel` 入口守卫，本地用例见 `pkg/db/db_v220w8_orderby_agg_test.go`（`TestV220W8OrderByAgg*`，含无 `GROUP BY` 隐式单组、`requires GROUP BY` 报错、`WHERE` 聚合、`ROW_NUMBER()` 缺 `OVER`、未知列引用五类断言）。套件 v1.6 起把 `TC-QRY-114` 由 `known_err` 升级为正向强断言，并新增 `TC-QRY-115`（聚合表达式 `SUM(sal)*2` 升序）、`TC-QRY-116`（聚合键 + 列键混排多键）、`TC-QRY-117`（`ORDER BY SUM(sal)` 与 `SELECT SUM(sal) AS s` 同口径）、`TC-QRY-118`（`SELECT` 无聚合却在 `ORDER BY` 用聚合必须报 `requires GROUP BY`）共 4 条。
+> 套件 v1.6 实测（2026-12-03）：三节点重启到 `8fa8ced` 构建产物（`md5 ca71e0ec1bb7ffb4cd65d1a4369b60a9`，三节点一致，旧二进制备份 `/usr/local/bin/openxdb.bak_v220w8`）后，连续三次全量回归均为 `PASS=162 FAIL=0 KNOWN=11 DEFECT=1`（`oxsuite_w8a.log`、`oxsuite_w8b.log`、`oxsuite_w8c.log`），W8 目标用例 `TC-QRY-114`~`118` 全部正向 PASS。
 > v2.2.0 W7 落地状态（2026-12-03）：`TC-QRY-105`（`UNION` / `UNION ALL`）与 `TC-QRY-106`（`ORDER BY` 接表达式）已实现并从本节 KNOWN 清单移出，能力边界见 §1.17 / §1.18，实现见 `pkg/sql/union.go`、`pkg/sql/order_expr.go`，本地用例见 `pkg/db/db_v220w7_union_orderby_test.go`；套件 v1.5 起把这两条由 `known_err` 升级为正向强断言（`UNION` 去重 / `UNION ALL` 保留重复 / 多段合并 / 列数不一致报错 + `ORDER BY` 列×常数 / 取模多键 / 列间运算 / 聚合结果别名表达式，共 8 条）。
 > v2.2.0 W7 缺陷修复（2026-12-03）：真机首轮 v1.5 回归暴露 `TC-QRY-113` 失败，根因是聚合结果集上表达式排序键按原始行下标预计算、比较器却拿到切片位置下标，首次交换后键序与行内容错位（表现为乱序而非报错），已在 `sortGroupResult` 改为按下标序列排序后重排；同时确认 `ORDER BY` 中直接书写聚合函数（`ORDER BY SUM(sal)`）仍被 `parseColumnRef()` 的聚合守卫拒绝，拆为独立用例 `TC-QRY-114` 并登记 KNOWN，排期 W8，不为凑指标改写口径。`TC-QRY-107` 的关联列绑定仍未实现，继续保留 KNOWN。
 > 套件 v1.5 实测（2026-12-03）：三节点重启到 `e57cbc2` 构建产物（`md5 95120d9975d47f589a4e42a94d5cae07`，三节点一致）后，连续三次全量回归均为 `PASS=157 FAIL=0 KNOWN=12 DEFECT=1`（`oxsuite_194830_v15g.log`、`oxsuite_*_v15h.log`、`oxsuite_*_v15i.log`），W7 目标用例 `TC-QRY-105` / `106` / `108`~`113` 全部正向 PASS。
@@ -349,7 +350,7 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 > v2.1.4 W6 落地状态（2026-12-03）：`TC-SES-102`（`SHOW STATUS`）已实现，实现见 `pkg/sql/show_status.go`（`execShowStatus`，含 `GLOBAL` / `SESSION` 作用域与 `LIKE` 过滤），用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15。
 
-### 7.6 与之并行的缺陷项（不计入 13 条 KNOWN）
+### 7.6 与之并行的缺陷项（不计入 11 条 KNOWN）
 
 | 用例 ID | 现象 | 对应条目 | 处置 |
 | --- | --- | --- | --- |
@@ -360,7 +361,7 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-ERR-007 | `CREATE TABLE sx_bad(c BIGINT)` 被判"应报错" | 1.12 | v2.1.4 W1 起 `BIGINT` 属合法类型别名，该断言已过期；套件 v1.2 改为以非法类型名（`FOO`）验证报错，已转 PASS |
 | — | `DROP TABLE` 后同库重建同名表，偶发 `corrupted row` / `duplicate primary key` | 1.16 / 6.2 | 测试环境观测项（2026-12-03）：脏表残留后重建会命中存储层残留数据，重启节点后恢复；套件 v1.4 已为 DDL 段加 `drop_table` 前置清理，暂按环境问题记录，若稳定复现再升级为缺陷 |
 
-> 全量口径（套件 v1.4）：149 PASS + 13 KNOWN + 1 DEFECT = 163 行；（套件 v1.5，v2.2.0 W7）：157 PASS + 12 KNOWN + 1 DEFECT = 170 行。其中 13 条 KNOWN 均为真实功能缺口（语法/语义未实现）；历史 42 条 KNOWN 中 29 条已随 v2.1.3 / v2.1.4 工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
+> 全量口径（套件 v1.4）：149 PASS + 13 KNOWN + 1 DEFECT = 163 行；（套件 v1.5，v2.2.0 W7）：157 PASS + 12 KNOWN + 1 DEFECT = 170 行；（套件 v1.6，v2.2.0 W8）：162 PASS + 11 KNOWN + 1 DEFECT = 174 行。其中 11 条 KNOWN 均为真实功能缺口（语法/语义未实现）；历史 42 条 KNOWN 中 29 条已随 v2.1.3 / v2.1.4 工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
 
 ---
 
