@@ -112,6 +112,11 @@
 - 影响：内核无会话级独立状态变量表，`GLOBAL`与`SESSION`返回同一结果集，作用域仅作语法兼容；状态变量为OpenXDB自有子集，MySQL的数百个`Innodb_*`/`Ssl_*`/`Performance_schema`等变量未提供，客户端按缺失变量判存需回退；两条`SHOW`的`LIKE`仅支持`%`/`_`通配，`WHERE`扩展条件未支持；过程目录为全库共享键（`m:procedures`），`Db`列取会话当前库（空库回退`default`）、`Definer`取当前会话账户，`Created`/`Modified`自W6起按UTC记录，W6之前写入的存量过程目录该两列为`NULL`（不做回填推断），`Comment`恒为空串。
 - 建议：跨版本一致的监控口径以`SHOW STATS`或Prometheus导出为准，`SHOW STATUS`主要用于MySQL客户端连通性与能力探测；过程清单用`SHOW PROCEDURE STATUS`对接Navicat/mysqldump等客户端，查看过程参数与过程体仍需`SHOW PROCEDURES`。
 
+### 1.16 跨节点 `ORDER BY` 排序键（`SortSpec`）边界
+- 限制：v2.1.4 W6起，分布式排序下推的`SortSpec`必须携带排序列类型信息（`Kind`）与`DECIMAL`定点小数位（`Scale`）；`Scale`由`pkg/sql/orderlimit.go`的`sortColumnScale`按列定义归一（`DECIMAL(p,s)`取`s`，缺省或越界回退内核默认4位），非`DECIMAL`列恒为0。
+- 影响：W6之前`execDistributedOrder`构造`SortSpec`未传`Scale`，远端`decSortScaled`以`scale=0`解析形如`12000.00`的排序键直接报错`DECIMAL too many fractional digits`，而旧`sortRowLess`在比较函数内吞掉该错误并返回`false`，排序退化为物理键序，远端只按物理序下发窗口行，coordinator 再归并截断 —— 表现为`ORDER BY <DECIMAL列> LIMIT/OFFSET`在跨节点场景静默返回错误行（真机套件`TC-DML-022`即该形状）。W6改为排序键一次性预解析（`sortRowsBySpec`/`sortKeyLess`）：键解析失败立即返回错误，键类型失配（如`TEXT`排序列取到非字符串）同样报错，不再静默错序；`NULL`键按MySQL语义排序（升序最前、降序最后），等键保持物理序稳定。
+- 建议：排序键解析失败此前会静默返回错误结果，升级后同一查询将显式报错，若客户端曾依赖“有结果即可”的行为需按新报错调整；`DECIMAL`排序列建议显式声明精度`(p,s)`，避免落默认4位小数口径；跨节点分页结果一致性以`pkg/db`用例`db_v214w6_decimal_orderlimit_test.go`与`pkg/cluster`用例`v214w6_sort_spec_test.go`为准。
+
 ## 2. 性能边界
 
 ### 2.1 协议/解析性能边界（v1.13.0 已落地 P1 并发处理；v1.14.0 落地 P0 只读并行 + P1 组提交定时窗口）
@@ -370,8 +375,10 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-ERR-002 | 唯一索引未拦截重复值 | 6.2 | v2.1.3 W2 已复核关闭：唯一性校验生效，表级 `UNIQUE (col)` 与列级 `UNIQUE` 均拦截重复值（`constraint_w2_test.go` 覆盖），`pkg/sql` 全量用例通过 |
 | TC-MDB-003 | 不同库可建同名表被判 FAIL | 6.1 | v2.1.2 已修复，属套件断言滞后；随 W0 修正套件后转 PASS |
 | TC-MDB-004 | 新库内 `SHOW TABLES` 为空被判 FAIL | 6.1 | 同上 |
+| TC-DML-022 | 跨节点 `ORDER BY sal DESC LIMIT 1 OFFSET 1` 返回第二物理行 | 1.16 | v2.1.4 W6 已修复：根因为 `SortSpec` 漏传 `DECIMAL` 列 `Scale`，远端排序键解析失败后被比较函数吞错、排序退化为物理键序；现改为键预解析 + 解析失败 fail-fast（`pkg/cluster/server.go` 的 `sortRowsBySpec`/`sortKeyLess`），并用 `pkg/db/db_v214w6_decimal_orderlimit_test.go`（三 region 跨节点）与 `pkg/cluster/v214w6_sort_spec_test.go` 覆盖，口径见 §1.16；随套件断言升级后转 PASS |
+| TC-ERR-007 | `CREATE TABLE sx_bad(c BIGINT)` 被判“应报错” | 1.12 | v2.1.4 W1 起 `BIGINT` 属合法类型别名，该断言已过期，属套件断言滞后；套件 v1.2 改为以非法类型名（如 `FOO`）验证报错 |
 
-> 全量口径：115 PASS + 42 KNOWN = 157 行；含 3 条口径滞后用例（MDB-003/004、ERR-002）在套件修正后应全部落回 PASS。
+> 全量口径：115 PASS + 42 KNOWN = 157 行；含上述口径滞后用例（MDB-003/004、ERR-002、ERR-007、DML-022）在套件修正后应全部落回 PASS。
 
 ---
 

@@ -96,10 +96,13 @@ func (e *Executor) execDistributedOrder(sess *Session, tx txn.Txn, meta *TableMe
 		return nil, &SQLError{Msg: "order by column not found: " + ob.Col}
 	}
 	fetchN := s.windowFetch() // canDistributedOrder 保证 HasLimit
+	// v2.1.4 W6：DECIMAL 排序键必须携带列定点小数位，否则远端 decSortScaled
+	// 以 scale=0 解析 "12000.00" 报错并使排序静默退化（详见 sortColumnScale 注释）。
 	spec := &cluster.SortSpec{
 		ColIndex: ci,
 		Kind:     meta.Columns[ci].Type,
 		Desc:     ob.Desc,
+		Scale:    sortColumnScale(meta.Columns[ci]),
 		Limit:    fetchN,
 	}
 	// 收集各分片窗口行（本地 + 远端），coordinator 端统一 decode 为 Value 归并。
@@ -165,6 +168,22 @@ func (e *Executor) execDistributedOrder(sess *Session, tx txn.Txn, meta *TableMe
 		return cmp < 0
 	})
 	return e.finishSelect(sess, meta, s, got, true)
+}
+
+// sortColumnScale 返回远端排序键的定点小数位：DECIMAL 列取列声明 Scale
+// （与 sql 侧 parseDecimalScaled 默认一致，<=0 或越界回退 decScale=4），
+// 非 DECIMAL 列返回 0（远端按字符串/字节序比较）。v2.1.4 W6 修复：
+// 此前未传 Scale，远端 decSortScaled 以 scale=0 解析带小数位值报错，
+// sortRowLess 吞错后排序退化为物理键序，导致 ORDER BY 数值列 + LIMIT
+// 在跨节点场景返回错误 top-N。
+func sortColumnScale(c ColumnDef) int {
+	if c.Type != "DECIMAL" {
+		return 0
+	}
+	if c.Scale <= 0 || c.Scale > maxDecScale {
+		return decScale
+	}
+	return c.Scale
 }
 
 // scanMergedClusterTop 无 ORDER BY 分页优化：各分片按内层物理键序取足量 n 行，

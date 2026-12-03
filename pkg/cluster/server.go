@@ -943,9 +943,13 @@ func (s *Server) scanRange(start, end []byte, limit int, beginTS uint64, spec *S
 		return out, nil
 	}
 	// M12-2 本地排序 + 窗口截取：coordinator 只需归并已有序的窗口行。
-	sort.SliceStable(out, func(i, j int) bool {
-		return sortRowLess(out[i], out[j], spec)
-	})
+	// v2.1.4 W6：排序键预解析，任一键解析失败即报错（此前 sortRowLess 吞错，
+	// 会把物理键序当已序返回，使 ORDER BY 数值列 + LIMIT 得到错误 top-N）。
+	sorted, serr := sortRowsBySpec(out, spec)
+	if serr != nil {
+		return nil, serr
+	}
+	out = sorted
 	if spec.Offset > 0 {
 		if spec.Offset >= len(out) {
 			out = out[:0]
@@ -959,16 +963,48 @@ func (s *Server) scanRange(start, end []byte, limit int, beginTS uint64, spec *S
 	return out, nil
 }
 
-// sortRowLess 按 SortSpec 比较两行：提取第 ColIndex 列排序键后按类型比较。
-// INT/DECIMAL 按数值（DECIMAL 按 Scale 位定点整数）；TEXT/DATE/BLOB 按字符串。
-func sortRowLess(a, b QueryRow, spec *SortSpec) bool {
-	ka, ea := sortRowKey(a, spec)
-	kb, eb := sortRowKey(b, spec)
-	if ea != nil {
-		return false
+// sortRowsBySpec 按 SortSpec 稳定排序窗口行（v2.1.4 W6）。
+// 排序键一次性预解析：任一行键解析失败立即返回错误，不再像旧版那样在比较
+// 函数内吞掉错误（旧行为会把物理键序当作已序窗口下发，造成 ORDER BY 数值列
+// 在跨节点分页时返回错误 top-N，且错误完全静默）。
+func sortRowsBySpec(rows []QueryRow, spec *SortSpec) ([]QueryRow, error) {
+	if spec == nil || len(rows) < 2 {
+		return rows, nil
 	}
-	if eb != nil {
-		return true
+	keys := make([]sortKeyVal, len(rows))
+	for i := range rows {
+		k, err := sortRowKey(rows[i], spec)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = k
+	}
+	idx := make([]int, len(rows))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool {
+		return sortKeyLess(keys[idx[a]], keys[idx[b]], spec)
+	})
+	out := make([]QueryRow, len(rows))
+	for i, j := range idx {
+		out[i] = rows[j]
+	}
+	return out, nil
+}
+
+// sortKeyLess 按 SortSpec 比较两个已解析排序键：
+// INT/DECIMAL 按数值（DECIMAL 按 Scale 位定点整数）；TEXT/DATE/BLOB 按字符串。
+// NULL 语义与 MySQL 一致：升序排最前，降序排最后。
+func sortKeyLess(ka, kb sortKeyVal, spec *SortSpec) bool {
+	if ka.null || kb.null {
+		if ka.null && kb.null {
+			return false
+		}
+		if spec.Desc {
+			return kb.null
+		}
+		return ka.null
 	}
 	var cmp int
 	if spec.Kind == "INT" || spec.Kind == "DECIMAL" {
@@ -986,10 +1022,11 @@ func sortRowLess(a, b QueryRow, spec *SortSpec) bool {
 	return cmp < 0
 }
 
-// sortKeyVal 排序键（数值或字符串二选一）。
+// sortKeyVal 排序键（数值或字符串二选一；null 表示该列值为 SQL NULL）。
 type sortKeyVal struct {
-	i int64
-	s string
+	i    int64
+	s    string
+	null bool
 }
 
 // sortRowKey 从行 JSON 数组提取排序键。
@@ -1002,6 +1039,10 @@ func sortRowKey(row QueryRow, spec *SortSpec) (sortKeyVal, error) {
 	}
 	if spec.ColIndex < 0 || spec.ColIndex >= len(arr) {
 		return sortKeyVal{}, errors.New("cluster: sort col index out of range")
+	}
+	// SQL NULL：交由 sortKeyLess 按 MySQL 语义排序（升序最前 / 降序最后）。
+	if arr[spec.ColIndex] == nil {
+		return sortKeyVal{null: true}, nil
 	}
 	switch spec.Kind {
 	case "INT":
@@ -1021,7 +1062,12 @@ func sortRowKey(row QueryRow, spec *SortSpec) (sortKeyVal, error) {
 		}
 		return sortKeyVal{i: scaled}, nil
 	default:
-		s, _ := arr[spec.ColIndex].(string)
+		// TEXT/DATE/BLOB：字符串原样比较；非字符串值视为排序键类型失配
+		// （静默转空串会导致该行被错误排到最前）。
+		s, ok := arr[spec.ColIndex].(string)
+		if !ok {
+			return sortKeyVal{}, errors.New("cluster: string sort key not a string")
+		}
 		return sortKeyVal{s: s}, nil
 	}
 }
