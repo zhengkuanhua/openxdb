@@ -60,6 +60,21 @@ func EncodeIndexKey2(tableID, indexID uint64, idxVal, pk []byte) []byte {
 	return key
 }
 
+// EncodeIndexKeyHead 索引键区间边界：i{tableID}{indexID}，**不含** 'p' 分隔符。
+// 用于"该索引所有键"的扫描下界 / 上界（如整表索引清理、无值下界的范围查询）。
+// v2.2.0 W12 修复：历史实现直接用 EncodeIndexKey2(tid, idxID, nil, nil) 作下界，
+// 其尾部携带 0x70('p')，导致索引值首字节小于 'p' 的键（'a'..'o' 开头的 TEXT/VARCHAR
+// 值，以及翻转符号位后首字节 < 0x70 的编码值）比较时小于下界而被整段漏扫——
+// 表现为 DROP TABLE/DROP INDEX 后索引键残留、复用 tableID 的新表读到幽灵索引项
+// 误报 duplicate unique key。
+func EncodeIndexKeyHead(tableID, indexID uint64) []byte {
+	key := make([]byte, 0, 1+8+8)
+	key = append(key, 'i')
+	key = binary.BigEndian.AppendUint64(key, tableID)
+	key = binary.BigEndian.AppendUint64(key, indexID)
+	return key
+}
+
 // indexPKSuffixLen 从索引键 i{tid}{idxID}{idxVal}p{pk} 提取主键后缀。
 // idxValLen 为索引列编码后的定长字节数（INT/DECIMAL 恒 8B）：>=0 时 pk 位于固定偏移
 // key[1+8+8+idxValLen+1:]，避免 LastIndexByte 定位受 pk/idxVal 内 0x70('p') 字节干扰
@@ -99,9 +114,14 @@ func idxValLenOf(meta *TableMeta, idx *IndexMeta) int {
 // hi 非 nil 时上界排他（idxVal < hi）；hi 为 nil 时上界为整表索引边界（+inf）。
 // 等值匹配请用 EncodeIndexKey2 构造 [prefix(V), prefix(V)+0xff]。
 func IndexRange(tableID, indexID uint64, lo, hi []byte) (start, end []byte) {
-	start = EncodeIndexKey2(tableID, indexID, lo, nil)
+	// v2.2.0 W12：无值下界必须用不带 'p' 的键头，否则 idxVal 首字节 < 0x70 的键漏扫。
+	if lo == nil {
+		start = EncodeIndexKeyHead(tableID, indexID)
+	} else {
+		start = EncodeIndexKey2(tableID, indexID, lo, nil)
+	}
 	if hi == nil {
-		end = EncodeIndexKey2(tableID+1, 0, nil, nil)
+		end = EncodeIndexKeyHead(tableID+1, 0)
 	} else {
 		end = EncodeIndexKey2(tableID, indexID, hi, nil)
 	}
@@ -110,8 +130,9 @@ func IndexRange(tableID, indexID uint64, lo, hi []byte) (start, end []byte) {
 
 // IndexTableRange 整表索引区间：[i{tableID}, i{tableID+1})
 func IndexTableRange(tableID uint64) (start, end []byte) {
-	start = EncodeIndexKey2(tableID, 0, nil, nil)
-	end = EncodeIndexKey2(tableID+1, 0, nil, nil)
+	// v2.2.0 W12：边界不带 'p'，保证该表全部索引键（任意首字节）都落在区间内。
+	start = EncodeIndexKeyHead(tableID, 0)
+	end = EncodeIndexKeyHead(tableID+1, 0)
 	return start, end
 }
 
@@ -486,6 +507,10 @@ func findTableInDB(tabs []*TableMeta, db, name string) *TableMeta {
 }
 
 // nextTableID 分配新表 ID。
+// v2.2.0 W12：目录内 max+1 在"删除 ID 最大的表"后会回落，使新表复用刚释放的 tableID，
+// 与该表尚未清理干净的残留行键/索引键撞在同一物理键空间（残留索引键会让新表误报
+// duplicate unique key）。这里保持旧签名兼容只读用途，实际分配请走 nextTableIDInTx，
+// 由持久水位键保证单调不复用。
 func nextTableID(tabs []*TableMeta) uint64 {
 	var max uint64
 	for _, t := range tabs {
@@ -494,6 +519,38 @@ func nextTableID(tabs []*TableMeta) uint64 {
 		}
 	}
 	return max + 1
+}
+
+// tableSeqKey 已分配表 ID 的持久水位（单调递增，不随 DROP 回落）。
+var tableSeqKey = []byte("m:tableseq")
+
+// tableSeqStore 写水位所需的最小 KV 接口（*txn.Txn 及测试替身均满足）。
+type tableSeqStore interface {
+	Get(key []byte) ([]byte, error)
+	Put(key, value []byte) error
+}
+
+// nextTableIDInTx 分配新表 ID 并写回水位：取 max(持久水位, 目录内 max)+1。
+// 水位在调用方同一事务内落盘，因此 DROP TABLE/DATABASE 不会让 ID 回退复用。
+func nextTableIDInTx(tx tableSeqStore, tabs []*TableMeta) (uint64, error) {
+	var seq uint64
+	raw, err := tx.Get(tableSeqKey)
+	switch {
+	case err == nil && len(raw) == 8:
+		seq = binary.BigEndian.Uint64(raw)
+	case err != nil && err != storage.ErrNotFound:
+		return 0, err
+	}
+	id := nextTableID(tabs)
+	if seq >= id {
+		id = seq + 1
+	}
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf, id)
+	if err := tx.Put(tableSeqKey, buf); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // findIndex 按名查找表内索引。

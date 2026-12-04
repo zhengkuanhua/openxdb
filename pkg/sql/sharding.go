@@ -159,9 +159,10 @@ func incBytes8(b []byte) []byte {
 // 索引键 i{tableID}{indexID}... 所在 region 由写入时行路由决定；
 // 对每个 region 扫描 [r{rid}i{tid}{idxID}*, r{rid}i{tid}{idxID+1}*) 覆盖该 region 全部索引键。
 func (e *Executor) indexTableRanges(meta *TableMeta, idxID uint64) []storage.KeyRange {
+	// v2.2.0 W12：边界用不带 'p' 的键头，避免首字节 < 0x70 的索引值被漏扫（残留键）。
 	return e.indexRanges(meta, idxID,
-		EncodeIndexKey2(meta.ID, idxID, nil, nil),
-		EncodeIndexKey2(meta.ID, idxID+1, nil, nil))
+		EncodeIndexKeyHead(meta.ID, idxID),
+		EncodeIndexKeyHead(meta.ID, idxID+1))
 }
 
 // indexRanges 给定索引扫描的内层完整边界 [startInner, endInner) 按 regions 展开的物理区间。

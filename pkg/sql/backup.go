@@ -490,8 +490,8 @@ func (e *Executor) backupDataSegmentParallel(snap storage.Snapshot, bt []*TableM
 			// 索引区间：该 region 上各索引键 [i{tid}{idxID}, i{tid}{idxID+1})。
 			for _, idx := range m.Indexes {
 				rngs = append(rngs, storage.KeyRange{
-					Start: sharding.EncodeRegionKey(rg.RegionID, EncodeIndexKey2(m.ID, idx.ID, nil, nil)),
-					End:   sharding.EncodeRegionKey(rg.RegionID, EncodeIndexKey2(m.ID, idx.ID+1, nil, nil)),
+					Start: sharding.EncodeRegionKey(rg.RegionID, EncodeIndexKeyHead(m.ID, idx.ID)),
+					End:   sharding.EncodeRegionKey(rg.RegionID, EncodeIndexKeyHead(m.ID, idx.ID+1)),
 				})
 			}
 			shards = append(shards, backupScanShard{ranges: rngs})

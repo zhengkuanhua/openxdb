@@ -203,8 +203,13 @@ func (e *Executor) execCreateMatView(sess *Session, s *CreateMatViewStmt) (*Resu
 	if info != nil {
 		pkType = info.pkType
 	}
+	// v2.2.0 W12：物化视图影子表同样走持久水位分配。
+	shadowID, iderr := nextTableIDInTx(tx, tabs)
+	if iderr != nil {
+		return nil, iderr
+	}
 	shadow := &TableMeta{
-		ID:      nextTableID(tabs),
+		ID:      shadowID,
 		Name:    s.Name,
 		Columns: append(defs, ColumnDef{Name: mvHiddenPK, Type: pkType}),
 		PK:      mvHiddenPK,

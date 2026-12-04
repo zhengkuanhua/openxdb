@@ -1888,7 +1888,12 @@ func (e *Executor) execCreateTable(sess *Session, s *CreateTableStmt) (*Result, 
 		s.PK = s.Columns[0].Name
 	}
 	// v2.1.3 W2：列级 UNIQUE 约束在建表时物化为唯一索引（与表级 UNIQUE KEY 同路径校验）。
-	meta := &TableMeta{ID: nextTableID(tabs), Name: s.Name, DB: db, Columns: s.Columns, PK: s.PK, PKCols: s.PKCols, ForeignKeys: s.ForeignKeys, Indexes: appendColumnUniqueIndexes(s.Indexes, s.Columns)}
+	// v2.2.0 W12：表 ID 走持久水位分配（单调不复用），避免 DROP 后重建表撞残留键。
+	tblID, iderr := nextTableIDInTx(tx, tabs)
+	if iderr != nil {
+		return nil, iderr
+	}
+	meta := &TableMeta{ID: tblID, Name: s.Name, DB: db, Columns: s.Columns, PK: s.PK, PKCols: s.PKCols, ForeignKeys: s.ForeignKeys, Indexes: appendColumnUniqueIndexes(s.Indexes, s.Columns)}
 	// M9 外键：建表时校验引用关系（父表存在/列存在/引用主键/类型兼容）
 	if err := validateForeignKeys(tabs, meta); err != nil {
 		return nil, err
@@ -1950,8 +1955,13 @@ func (e *Executor) execCreateTableAsSelect(sess *Session, s *CreateTableStmt, ta
 	if err != nil {
 		return nil, err
 	}
+	// v2.2.0 W12：CTAS 与普通建表共用持久水位分配。
+	tblID, iderr := nextTableIDInTx(tx, tabs)
+	if iderr != nil {
+		return nil, iderr
+	}
 	meta := &TableMeta{
-		ID:      nextTableID(tabs),
+		ID:      tblID,
 		Name:    s.Name,
 		DB:      db,
 		Columns: defs,
@@ -2450,8 +2460,8 @@ func (e *Executor) execDropIndex(sess *Session, s *DropIndexStmt) (*Result, erro
 	}
 	// 仅删该索引区间 [i{tid}{idxID}, i{tid}{idxID+1})（跨 region 展开）
 	pairs, err := e.scanMerged(tx, e.indexRanges(meta, idx.ID,
-		EncodeIndexKey2(meta.ID, idx.ID, nil, nil),
-		EncodeIndexKey2(meta.ID, idx.ID+1, nil, nil)))
+		EncodeIndexKeyHead(meta.ID, idx.ID),
+		EncodeIndexKeyHead(meta.ID, idx.ID+1)))
 	if err != nil {
 		return nil, err
 	}
@@ -2612,8 +2622,8 @@ func (e *Executor) execAlterTable(sess *Session, s *AlterTableStmt) (*Result, er
 		for _, in := range meta.Indexes {
 			if in.Col == s.Col {
 				pairs, err := e.scanMerged(tx, e.indexRanges(meta, in.ID,
-					EncodeIndexKey2(meta.ID, in.ID, nil, nil),
-					EncodeIndexKey2(meta.ID, in.ID+1, nil, nil)))
+					EncodeIndexKeyHead(meta.ID, in.ID),
+					EncodeIndexKeyHead(meta.ID, in.ID+1)))
 				if err != nil {
 					return nil, err
 				}
@@ -2799,8 +2809,8 @@ func (e *Executor) execAlterTable(sess *Session, s *AlterTableStmt) (*Result, er
 			return nil, &SQLError{Msg: "index not exists: " + s.Name}
 		}
 		pairs, err := e.scanMerged(tx, e.indexRanges(meta, idx.ID,
-			EncodeIndexKey2(meta.ID, idx.ID, nil, nil),
-			EncodeIndexKey2(meta.ID, idx.ID+1, nil, nil)))
+			EncodeIndexKeyHead(meta.ID, idx.ID),
+			EncodeIndexKeyHead(meta.ID, idx.ID+1)))
 		if err != nil {
 			return nil, err
 		}
@@ -3946,15 +3956,15 @@ func (e *Executor) indexLookup(sess *Session, tx txn.Txn, meta *TableMeta, s *Se
 		end = prefix(append(append([]byte{}, val...), 0xff))
 	case ">=":
 		start = prefix(val)
-		end = EncodeIndexKey2(meta.ID+1, 0, nil, nil)
+		end = EncodeIndexKeyHead(meta.ID+1, 0)
 	case ">":
 		start = prefix(append(append([]byte{}, val...), 0xff))
-		end = EncodeIndexKey2(meta.ID+1, 0, nil, nil)
+		end = EncodeIndexKeyHead(meta.ID+1, 0)
 	case "<":
-		start = EncodeIndexKey2(meta.ID, idx.ID, nil, nil)
+		start = EncodeIndexKeyHead(meta.ID, idx.ID)
 		end = prefix(val)
 	case "<=":
-		start = EncodeIndexKey2(meta.ID, idx.ID, nil, nil)
+		start = EncodeIndexKeyHead(meta.ID, idx.ID)
 		end = prefix(append(append([]byte{}, val...), 0xff))
 	default:
 		return nil, false, nil
