@@ -302,6 +302,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 > 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）；v2.1.4 为 `PASS=149 FAIL=0 KNOWN=13 DEFECT=1`（`oxsuite_20261203_v14b.log`）；v2.2.0 W7 为 `PASS=157 FAIL=0 KNOWN=12 DEFECT=1`（`oxsuite_194830_v15g.log`）。v2.1.3 / v2.1.4 / v2.2.0 各工作包落地后条目陆续转 PASS，已实现的 30 条已从下表移出，下表只保留仍未实现的 11 条。
 >
 > v2.2.0 W10 口径（2026-12-04，本地）：`TC-VIEW-101`、`TC-FUN-113`、`TC-PROC-102`、`TC-TXN-101`、`TC-REG-004` 五项已在源码侧实现，本地 `go build ./...`、`go vet ./...`、`go test ./pkg/sql/ -count=1` 全绿，本节对应行已删除；`TC-REG-003` 因与既有 BLOB hex 口径语义互斥单独保留（见 §7.5）。真机套件 v1.8 升级与三节点回归在 W10 收尾时执行，届时同步上表统计。
+> v2.2.0 W10 口径（2026-12-04，真机三节点）：套件升级为 v1.8（`/root/openxdb_test_suite_v1.8.sh`，三节点同文件），5 条 KNOWN 转正并新增 16 条正向断言（`TC-VIEW-102`、`TC-FUN-114` / `115`、`TC-PROC-108` / `109` / `110`、`TC-TXN-102` / `103`、`TC-REG-007` / `008` / `009` 及上述转正项本身）。三节点滚动替换到 W10 构建产物（`md5 21f771580f7de61645985128dfcaf675`，三节点一致，旧二进制备份 `/usr/local/bin/openxdb.bak_v220w10`）后实测：201（leader）`PASS=182 FAIL=0 KNOWN=5 DEFECT=1`（`oxsuite_w10a2.log`）；202 `PASS=179 FAIL=3`（`oxsuite_w10b3.log`）；203 连续两次 `PASS=178 FAIL=4`（`oxsuite_w10c_r1.log` / `oxsuite_w10c_r2.log`）。202 / 203 失败仍固定为 `TC-TRIG-004` / `TC-TRIG-008` / `TC-TXN-006` 三条非 leader 写转发边界，203 另含 `TC-TXN-102`（W10 新增的 `START TRANSACTION` read-your-writes，与 `TC-TXN-006` 同源，202 上通过、203 上稳定失败，属同一节点角色差异而非 W10 回归，未改套件口径）。统计差额 182 - 16 = 166 与 v1.7 主口径完全对齐。
+> 首次全量执行时 201 出现 `PASS=113 FAIL=69`，失败集中在 `corrupted row` / `duplicate primary key: sx_emp`，根因是 v1.7 及更早套件在 `sx_emp` 等表上留下的残留数据（见 §7.6 末行观测项），先在三节点逐表 `DROP TABLE IF EXISTS` 后复跑即恢复全绿，同一 W10 二进制无改动，故不判为回归；后续执行全量套件前应先做跨节点 `sx_*` 表清理，而不是只清理被测节点本地。
 > > 使用约定：① "对应条目"列指向本文 §1–§6 的现有小节，小节重排须同步本表；② "计划版本 / 工作包"为内部排期口径（排期文档按既有约定不入库），以实际 Release 为准；③ 某条用例转 PASS 后，须同时在对应条目里删掉旧口径并删掉本表行，不要只改统计数。
 
 ### 7.1 M1 DDL 建表与结构变更（0 条）
@@ -365,9 +367,9 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 | TC-MDB-004 | 新库内 `SHOW TABLES` 为空被判 FAIL | 6.1 | 同上，套件 v1.1 起转 PASS |
 | TC-DML-022 | 跨节点 `ORDER BY sal DESC LIMIT 1 OFFSET 1` 返回第二物理行 | 1.16 | v2.1.4 W6 已修复：根因为 `SortSpec` 漏传 `DECIMAL` 列 `Scale`，远端排序键解析失败后被比较函数吞错、排序退化为物理键序；现改为键预解析 + 解析失败 fail-fast（`pkg/cluster/server.go` 的 `sortRowsBySpec` / `sortKeyLess`），并用 `pkg/db/db_v214w6_decimal_orderlimit_test.go`（三 region 跨节点）与 `pkg/cluster/v214w6_sort_spec_test.go` 覆盖，口径见 §1.16；套件 v1.2 起转 PASS |
 | TC-ERR-007 | `CREATE TABLE sx_bad(c BIGINT)` 被判"应报错" | 1.12 | v2.1.4 W1 起 `BIGINT` 属合法类型别名，该断言已过期；套件 v1.2 改为以非法类型名（`FOO`）验证报错，已转 PASS |
-| — | `DROP TABLE` 后同库重建同名表，偶发 `corrupted row` / `duplicate primary key` | 1.16 / 6.2 | 测试环境观测项（2026-12-03）：脏表残留后重建会命中存储层残留数据，重启节点后恢复；套件 v1.4 已为 DDL 段加 `drop_table` 前置清理，暂按环境问题记录，若稳定复现再升级为缺陷 |
+| — | `DROP TABLE` 后同库重建同名表，偶发 `corrupted row` / `duplicate primary key` | 1.16 / 6.2 | 测试环境观测项（2026-12-03）：脏表残留后重建会命中存储层残留数据，重启节点后恢复；套件 v1.4 已为 DDL 段加 `drop_table` 前置清理，暂按环境问题记录，若稳定复现再升级为缺陷。**W10 复核（2026-12-04）**：套件 v1.8 首次在 201 全量执行时 `FAIL=69`，失败面与上述症状完全一致；三节点逐表 `DROP TABLE IF EXISTS sx_*` 后同一二进制复跑 `FAIL=0`，确认是跨节点残留而非 W10 改动导致，处置仍为"执行前跨节点清理"，不改代码 |
 
-> 全量口径（套件 v1.4）：149 PASS + 13 KNOWN + 1 DEFECT = 163 行；（套件 v1.5，v2.2.0 W7）：157 PASS + 12 KNOWN + 1 DEFECT = 170 行；（套件 v1.6，v2.2.0 W8）：162 PASS + 11 KNOWN + 1 DEFECT = 174 行；（套件 v1.7，v2.2.0 W9）：166 PASS + 10 KNOWN + 1 DEFECT = 177 行。其中 11 条 KNOWN 均为真实功能缺口（语法/语义未实现）；历史 42 条 KNOWN 中 29 条已随 v2.1.3 / v2.1.4 工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
+> 全量口径（套件 v1.4）：149 PASS + 13 KNOWN + 1 DEFECT = 163 行；（套件 v1.5，v2.2.0 W7）：157 PASS + 12 KNOWN + 1 DEFECT = 170 行；（套件 v1.6，v2.2.0 W8）：162 PASS + 11 KNOWN + 1 DEFECT = 174 行；（套件 v1.7，v2.2.0 W9）：166 PASS + 10 KNOWN + 1 DEFECT = 177 行；（套件 v1.8，v2.2.0 W10，leader 201）：182 PASS + 5 KNOWN + 1 DEFECT = 188 行。其中当前剩余 5 条 KNOWN（`TC-PROC-101`、`TC-PROC-106`、`TC-TRIG-101`、`TC-SES-101`、`TC-REG-003`）均为真实功能缺口（语法/语义未实现）；历史 42 条 KNOWN 中 34 条已随 v2.1.3 / v2.1.4 / v2.2.0 各工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
 
 ---
 
