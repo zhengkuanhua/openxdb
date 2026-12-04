@@ -34,18 +34,21 @@
 - **限制描述**：存储过程与触发器覆盖设计文档（T28）所定义的语法与语义：v1.2.0 补齐 IF/循环/CASE/递归深度上限，v1.6.0 补齐 DECLARE/DEFAULT、IF/ELSIF/ELSE、WHILE/LOOP/FOR/REPEAT、游标（OPEN/FETCH/CLOSE）与 OUT/INOUT 参数回写；v1.8.0 补齐触发器行级语义（FOR EACH ROW、NEW/OLD 行引用、体回滚递归策略），v1.19.0 补齐触发器体 `BEGIN…END` 复合块（复用过程体解释器，自动获得块作用域、DECLARE、控制流、异常处理与动态 SQL）、`BEFORE INSERT/UPDATE` 的 `SET NEW.<col> = <expr>` 行回写、`FOLLOWS`/`PRECEDES` 执行顺序声明；同一版本亦补齐存储过程异常处理（`DECLARE {CONTINUE|EXIT} HANDLER FOR SQLSTATE / 错误码 / SQLEXCEPTION / SQLWARNING / NOT FOUND`、`SIGNAL`、`RESIGNAL`）与动态 SQL（`PREPARE ... FROM`、`EXECUTE ... USING`、`DEALLOCATE PREPARE`），并补齐嵌套 `BEGIN…END` 复合语句块（块内 `DECLARE` 变量/游标/处理器的嵌套作用域与块退出出栈）、`DECLARE <name> CONDITION FOR SQLSTATE '<值>' / <错误码>` 命名条件（可在 `HANDLER FOR` / `SIGNAL` / `RESIGNAL` 按名引用）、`GET DIAGNOSTICS`（`ROW_COUNT` 与 `CONDITION <n>` 的 `RETURNED_SQLSTATE` / `MYSQL_ERRNO` / `MESSAGE_TEXT`）、HANDLER 体多语句复合块。仍不支持完整 SQL/PL 能力（如 `GET DIAGNOSTICS` 的其余条件信息项、`DECLARE ... CONDITION FOR` 引用已声明条件、游标 `FOR UPDATE` / 可更新游标、`SIGNAL` 之外的 `RAISE` 等方言语法）。
 - **影响**：复杂业务逻辑若依赖完整 PL/SQL 需要改写为应用层逻辑或其他等价实现；动态 SQL 仅覆盖过程体已支持的语句类型（如 `SHOW` 等语句经 `EXECUTE` 会被拒绝），且 `HANDLER` 匹配按「最近声明优先」、不做同块重复条件声明校验；诊断区仅保留最近一条语句的条件信息（`CONDITION <n>` 序号仅支持 1）。触发器体复合块与过程体共用同一解释器，故可用语句范围与存储过程一致；`SET NEW.<col>` 仅在 `BEFORE INSERT` / `BEFORE UPDATE` 行级触发器内生效，`OLD` 侧始终只读；`FOLLOWS` / `PRECEDES` 仅表达同表同事件同时机触发器组内的相对次序，跨表或跨事件无排序语义，成环与指向组外触发器名的依赖被忽略并按创建顺序兜底。
 - **建议**：业务逻辑优先在应用层实现；确需数据库内逻辑时，使用文档内已支持的 CREATE PROCEDURE / TRIGGER 语法子集；异常处理建议把 `EXIT HANDLER` 放在过程顶层做统一兜底，`CONTINUE HANDLER` 限定在需要跳过失败的语句附近，需读取错误详情时在处理器体内首条语句使用 `GET DIAGNOSTICS`；触发器若需改写待写入值，把赋值逻辑集中在 `BEFORE` 触发器内，`AFTER` 触发器只做观测与落痕，并用 `FOLLOWS` 显式声明有先后依赖的触发器，避免依赖隐式创建顺序。
+- **v2.2.0 W10 补充（用户函数与入参类型）**：`CREATE FUNCTION <name>([[IN|OUT|INOUT] <p>] <type>) RETURNS <type> <body>`、`DROP FUNCTION [IF EXISTS]`、`SHOW FUNCTION STATUS [LIKE]` 已接入（`TC-FUN-113`；`OR REPLACE` 不适用于函数，见 §1.8）。函数与存储过程共用同一目录（`m:procedures`），以 `ProcedureMeta.IsFunction` / `Returns` 区分并做同名互斥；函数体只校验非空且含 `RETURN`，**不做返回表达式求值，也不支持在 SQL 表达式中调用用户函数**（`SELECT myfunc(1)` 仍按未知函数报错），`CALL` 一个函数会报 `name refers to a function, not a procedure`，`SHOW PROCEDURE STATUS` 会跳过函数条目，`SHOW CREATE FUNCTION` 未实现（提示改用 `SHOW FUNCTION STATUS`）。入参类型统一走 `parseRoutineParamType`：接受 `VARCHAR(n)` / `CHAR(n)` / `CHARACTER VARYING(n)` / `DECIMAL(p,s)` 并归一到 `INT` / `TEXT` / `DECIMAL` 之一（`TC-PROC-102`），长度与精度修饰被丢弃、不参与校验，`IN` / `OUT` / `INOUT` 语义不变。
 
 ### 1.4 行协议与类型精度
 
 - **限制描述**：行协议单元格边界自 v1.5.0 起已消除 NULL/空串二义：NULL 渲染为 `\N` 字面量、空字符串渲染为空单元格；单元格内换行/回车/反斜杠由服务端转义为 `\n` / `\r` / `\\` 并在驱动端解码还原，文本参数通过 `E'...'` 转义字符串字面量发送（详见 docs/T19_client_drivers.md §2.2/§5）。DECIMAL 自 v1.12.0 起支持按列声明 scale 的可配置精度：内部值对象携带小数位（DS）字段，跨 scale 比较/舍入按对齐规则处理，行协议与 JSON 导出按声明 scale 保留小数位，不再强制 4 位规范化。
 - **影响**：高精度 DECIMAL（>4 位小数）按列精度直接存取，无需整数单位换算；未声明 scale 时沿用默认 4 位；超列 scale 的导入值按拒绝策略处理（宽松模式跳过该行）。
 - **建议**：金融等要求高精度的场景在 DDL 中显式声明 DECIMAL scale（如 `DECIMAL(18,6)`）；文本/NULL/空串语义边界保持不变。
+- **v2.2.0 W10 补充（BLOB 字面量口径）**：`X'...'` / `x'...'` 十六进制字面量已支持（`TC-REG-004`），词法层产出独立的 `tokHexString`（要求长度为偶数且字符落在 `0-9a-fA-F`，否则 `invalid hex literal`；未闭合为 `unterminated hex literal`），字面量层直接构造 `Kind=BLOB` 的值：写 BLOB 列不再走 hex 文本校验、追加零成本；写字符列按原始字节还原（`X'414243'` → `ABC`）。BLOB 值对外仍统一以**大写 hex 文本**承载（协议渲染、CSV / PARQUET 导出、`SELECT` 展示均沿用既有形态），因此 `X'62696e'` 读取结果仍是 `62696E`。**普通字符串字面量写 BLOB 列的语义未变**：按 hex 文本解释（`'0a1b'` → `0A1B`），非法 hex 报 `invalid BLOB hex`——这条与 `TC-REG-003` 要求的「普通字符串按原始字节落库」互斥，见 §7.5，本次不放开。
 
 ### 1.5 事务保存点（`SAVEPOINT`）语义与 2PC 边界
 
 - **限制描述**：v1.19.0 落地 `SAVEPOINT <name>`、`ROLLBACK [WORK] TO [SAVEPOINT] <name>`、`RELEASE SAVEPOINT <name>` 三条语句（关键字大小写不敏感），语义对齐 MySQL：同一事务内重名 `SAVEPOINT` 覆盖旧标记；`ROLLBACK TO` 只回退标记点之后的本事务写入、不删除该保存点（可重复回到同一点）；`RELEASE SAVEPOINT` 删除该点及其之后所有保存点但不撤销已写入数据；回滚到已释放/不存在的名报 `savepoint <name> does not exist`；`COMMIT` / `ROLLBACK` 结束事务时清空全部保存点；未开启事务时执行三条语句均报既有文案 `no active transaction`；支持任意层嵌套。实现上保存点标记的是事务有序操作日志（`ops`）的序位，`ROLLBACK TO` 用标记前的日志前缀重建写批次与写集，因此回滚后读己写（dirty 读路径）同步回到标记点状态。**跨节点 2PC 场景采用「本地保存点生效 + 跨节点写集按写集前缀丢弃」策略**（非显式拒绝）。
 - **影响**：显式事务内的语句级局部回退（如应用侧 SAVEPOINT 包裹的乐观重试、存储过程内局部补救）可直接使用保存点，无需整事务回滚重做。2PC 路径下 `ROLLBACK TO` 的有效范围限于本节点已应用写入与已暂存的跨节点写集：远端参与者只在 `COMMIT` 阶段才收到 `PREPARE`，`ROLLBACK TO` 时远端不存在任何未提交状态，故按写集前缀截断即等价于远端丢弃，保持本地与远端写集一致，不产生语义漂移。边界：保存点状态仅存于单次事务会话内存中，不写入 WAL/协调者记录，进程崩溃后不做保存点级恢复（崩溃恢复以整事务为粒度）；会话级代理/连接池切换会话后保存点不跨会话可见；保存点不改变事务快照隔离的读视图（回滚不重建快照，仍读事务开始时的可见版本）。
 - **建议**：把保存点用于「语句级可重试的局部失败」而不是「事务级进度管理」；跨节点写事务中若需回退到某个业务阶段，仍应显式设计重新执行的写集，不要依赖保存点保存跨节点中间态；长时间运行的事务中保存点数量与嵌套深度应受控（每个保存点保留一份操作日志序位，`ROLLBACK TO` 的重建成本与标记点后的日志长度相关）。
+- **v2.2.0 W10 补充（`START TRANSACTION`）**：`START TRANSACTION` 已接入 parser（`TC-TXN-101`），与 `BEGIN` 等价开启显式事务，支持 `START TRANSACTION READ WRITE` / `READ ONLY` 两个可选修饰，但两者**仅做语法兼容、不改变执行行为**（不引入只读拦截，等价于无修饰），`WITH CONSISTENT SNAPSHOT` 未解析（按额外 token 报语法错误）。事务状态机、TSO 取号路径与 `BEGIN` 完全共用，不引入新的隔离级别或快照语义。
 
 ### 1.6 递归 CTE（`WITH RECURSIVE`）边界
 
@@ -64,6 +67,7 @@
 - **限制描述**：v1.19.0 A2 在 A1 可更新视图基础上落地 `WITH CHECK OPTION`。`CREATE VIEW ... WITH [CASCADED|LOCAL] CHECK OPTION` 在建视图时把定义 `WHERE` 规范化为「基表裸列名」条件副本，随视图目录持久化（`ViewMeta` 新增 `CheckOption` / `CheckCond`，均 `omitempty`；写法省略 `CASCADED` / `LOCAL` 时按 `CASCADED` 记录）。可更新性判定与 A1 一致（仅单表 `FROM`、无 `DISTINCT` / `GROUP BY` / `HAVING` / 聚合函数 / 窗口函数 / CTE / `LIMIT` / `OFFSET`，投影列全部为可逆裸列引用，允许 `t.col` 与 `AS` 别名，`SELECT *` 按基表列序恒等展开）；不可更新视图带 `CHECK OPTION` 在建表期即报 `view <name> is not updatable: <reason>`。**`LOCAL` 与 `CASCADED` 在本版本语义等价**——可更新性判定要求基表为真实表（不支持视图套视图），不存在需要级联检查的下层视图，两者仅按写法原样记录。经带 `CHECK OPTION` 的视图写入时，对新行（`INSERT` 含视图未暴露基表列的默认取值，`UPDATE` 为 `SET` 生效后的整行）求值视图定义条件，不满足报 `CHECK OPTION failed '<view>'` 并整条语句回滚；`DELETE` 不受限、不校验。`ON DUPLICATE KEY UPDATE` 命中冲突后的更新分支与 `REPLACE` 的冲突替换分支不施加校验（仅普通插入与 `UPDATE` 产生的新行求解条件）。
 - **影响**：带 `CHECK OPTION` 的视图写入失败粒度为**整条语句**——多行 `INSERT` / 多行 `UPDATE` 中任一行越界即全语句回滚（此前已处理的行同样不落盘，语句末尾统一应用写集的设计天然保证这一点）。校验复用查询侧条件求值（`matchWhereRel`），不引入额外全表扫描，仅在逐行写入路径上多一次条件求值开销；写入仍按 A1 的列映射落到基表，权限按基表判定。不带 `CHECK OPTION` 的视图沿用 A1 行为——视图「看不到」的基表行同样可能被 `UPDATE` / `DELETE` 改动（与 MySQL 无 `CHECK OPTION` 时一致）。视图列映射与校验条件均在 `CREATE VIEW` 时静态固化，`ALTER TABLE` 增删改被引用的基表列**不会**刷新既有视图，失效后写入报 `unknown column`。语句级额外开销为一次视图目录读取（每条视图 DML 一次只读事务，显式事务内复用当前事务），无计划期缓存。
 - **建议**：需要严格约束「写入不得越出视图可见范围」时使用 `WITH CHECK OPTION`；批量写入前在应用层预校验可减少整条语句回滚的代价（一行越界会使同批全部回滚）。需要 `ON DUPLICATE KEY UPDATE` 的更新分支也受约束时，改为显式 `UPDATE`（走校验）或应用层比对。`LOCAL` 与 `CASCADED` 可任选其一，本版本无行为差异。基表结构变更（尤其重命名 / 删除被视图引用的列）后重建视图以刷新列映射与校验条件。高频写入路径直接写基表可省去每语句一次的视图目录读取。旧版本创建的视图如需可写或需要校验，重建一次即可补齐映射与条件。
+- **v2.2.0 W10 补充（`CREATE OR REPLACE VIEW`）**：`CREATE OR REPLACE VIEW` 已接入（`TC-VIEW-101`），同名视图存在时按新定义整体替换（列映射、`WITH CHECK OPTION` 校验条件一并刷新，等于 `DROP` + `CREATE` 的原子效果），不存在时等价于普通 `CREATE VIEW`；`OR REPLACE` **仅对 `VIEW` 生效**：紧随 `OR REPLACE` 的不是 `VIEW` 时直接报 `expected VIEW after OR REPLACE`，即 `CREATE OR REPLACE TABLE|PROCEDURE|FUNCTION|TRIGGER` 均不支持。替换不改变视图可更新性与权限判定口径，被引用列的权限仍按基表判定。
 
 ### 1.9 会话信息标量函数（`DATABASE()` / `SCHEMA()` / `USER()` / `CURRENT_USER()` / `SESSION_USER()`）边界
 
@@ -297,7 +301,8 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 > 当前口径：`openxdb_test_suite.sh`（套件版本 v1.7）于 2026-12-04 对 v2.2.0 W9 实测，主口径取 192.168.100.201（`OX_HOST=192.168.100.201 OX_PORT=3307`）：`TOTAL PASS=166 FAIL=0 KNOWN(未实现)=10 DEFECT(缺陷)=1`（共 177 行；日志 `oxsuite_w9a.log`）。同轮在 192.168.100.202 / 192.168.100.203 上执行同一套件得到 `PASS=163 FAIL=3`（`oxsuite_w9b.log` / `oxsuite_w9c.log`），失败固定为 `TC-TRIG-004` / `TC-TRIG-008` / `TC-TXN-006`，属非 leader 节点的写转发边界，见本节 W9 段。
 > 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）；v2.1.4 为 `PASS=149 FAIL=0 KNOWN=13 DEFECT=1`（`oxsuite_20261203_v14b.log`）；v2.2.0 W7 为 `PASS=157 FAIL=0 KNOWN=12 DEFECT=1`（`oxsuite_194830_v15g.log`）。v2.1.3 / v2.1.4 / v2.2.0 各工作包落地后条目陆续转 PASS，已实现的 30 条已从下表移出，下表只保留仍未实现的 11 条。
 >
-> 使用约定：① "对应条目"列指向本文 §1–§6 的现有小节，小节重排须同步本表；② "计划版本 / 工作包"为内部排期口径（排期文档按既有约定不入库），以实际 Release 为准；③ 某条用例转 PASS 后，须同时在对应条目里删掉旧口径并删掉本表行，不要只改统计数。
+> v2.2.0 W10 口径（2026-12-04，本地）：`TC-VIEW-101`、`TC-FUN-113`、`TC-PROC-102`、`TC-TXN-101`、`TC-REG-004` 五项已在源码侧实现，本地 `go build ./...`、`go vet ./...`、`go test ./pkg/sql/ -count=1` 全绿，本节对应行已删除；`TC-REG-003` 因与既有 BLOB hex 口径语义互斥单独保留（见 §7.5）。真机套件 v1.8 升级与三节点回归在 W10 收尾时执行，届时同步上表统计。
+> > 使用约定：① "对应条目"列指向本文 §1–§6 的现有小节，小节重排须同步本表；② "计划版本 / 工作包"为内部排期口径（排期文档按既有约定不入库），以实际 Release 为准；③ 某条用例转 PASS 后，须同时在对应条目里删掉旧口径并删掉本表行，不要只改统计数。
 
 ### 7.1 M1 DDL 建表与结构变更（0 条）
 
@@ -320,38 +325,38 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 > v2.1.3 W3 落地状态（2026-12-02）：`TC-QRY-101` ~ `104` 已实现（条件表达式树），口径见 §1.10；`TC-QRY-107` 仅非关联 `EXISTS` 可用，关联列绑定仍未实现，继续保留 KNOWN。（该口径已由 v2.2.0 W9 更新，见本节 W9 落地状态。）
 > v2.1.3 W3 后续（2026-12-02）：`HAVING` 与 `CASE WHEN` 分支条件已升级为条件表达式树，用例见 `cond_tree_w3_having_case_test.go`；`NULL` 相关差异（`HAVING` / `CASE WHEN` 的 `NOT` 为二值取反）已在 §1.10 显式记录。
 
-### 7.3 M4 内置函数（1 条）
+### 7.3 M4 内置函数（0 条）
 
-| 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
-| --- | --- | --- | --- | --- |
-| TC-FUN-113 | `CREATE FUNCTION`（`CREATE` 分支缺 `FUNCTION`） | 1.3 | v2.2.0 | W8 |
+`TC-FUN-113` 已随 v2.2.0 W10 转正（2026-12-04），本节 0 条。
 
+> v2.2.0 W10 落地状态（2026-12-04）：`TC-FUN-113`（`CREATE FUNCTION`）已实现并移出 KNOWN 清单。parser 在 `CREATE` / `DROP` / `SHOW` 三处分支新增 `FUNCTION`，支持 `CREATE FUNCTION <name>([[IN|OUT|INOUT] <p>] <type>) RETURNS <type> <body>`、`DROP FUNCTION [IF EXISTS]`、`SHOW FUNCTION STATUS [LIKE]`；函数与存储过程共用 `m:procedures` 目录，以 `ProcedureMeta.IsFunction` / `Returns` 字段区分，并做同名互斥（名称已被过程占用时报 `name already used by a procedure`，`CALL` 一个函数报 `name refers to a function, not a procedure`，`SHOW PROCEDURE STATUS` 跳过函数条目）。函数体仅校验包含 `RETURN` 且非空，**用户函数暂不支持在表达式中调用**（`SELECT myfunc(1)` 不在本轮范围）；`SHOW CREATE FUNCTION` 明确拒绝并提示改用 `SHOW FUNCTION STATUS`。能力边界见 §1.3，本地用例见 `pkg/sql/reg_function_v220_test.go`。
 > v2.1.4 W4 落地状态（2026-12-03）：`TC-FUN-101` ~ `TC-FUN-112` 已全部实现（含 `CAST`，原计划列在 W5），实现见 `pkg/sql/scalar_func.go`、用例见 `pkg/sql/w4_scalar_func_test.go`，能力边界见 §1.14；`TC-FUN-113`（`CREATE FUNCTION` 语法分支）属 v2.2.0 W8，继续保留。
 
-### 7.4 M5 / M6 / M7 / M8 存储程序与事务（6 条）
+### 7.4 M5 / M6 / M7 / M8 存储程序与事务（3 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
-| TC-VIEW-101 | `CREATE OR REPLACE VIEW`（`CREATE` 分支缺 `OR REPLACE` 组合） | 1.8 / 1.1 | v2.2.0 | W8 |
-| TC-PROC-101 | 多语句过程体（协议层按分号切分，过程体无法整体下发） | 1.2 / 1.3 | v2.2.0 | W8 |
-| TC-PROC-102 | `VARCHAR` 类型入参（参数类型仅 `INT` / `TEXT`） | 1.3 | v2.2.0 | W8 |
-| TC-PROC-106 | `OUT` 参数过程体（`SET` 回写未实现） | 1.3 | v2.2.0 | W8 |
-| TC-TRIG-101 | `BEGIN ... END` 复合触发器（缺 `END` 收尾） | 1.3 | v2.2.0 | W8 |
-| TC-TXN-101 | `START TRANSACTION` 整条语句未注册 | 1.5 | v2.2.0 | W9 |
+| TC-PROC-101 | 多语句过程体（协议层按分号切分，过程体无法整体下发） | 1.2 / 1.3 | v2.2.0 | W11 |
+| TC-PROC-106 | `OUT` 参数过程体（`SET` 回写未实现） | 1.3 | v2.2.0 | W11 |
+| TC-TRIG-101 | `BEGIN ... END` 复合触发器（缺 `END` 收尾） | 1.3 | v2.2.0 | W11 |
+
+> v2.2.0 W10 落地状态（2026-12-04）：三项已实现并移出 KNOWN 清单——① `TC-VIEW-101`：`CREATE` 分支识别 `OR REPLACE` 组合，重建同名视图时复用既有视图目录条目（边界见 §1.8）；② `TC-PROC-102`：过程/函数入参类型统一走 `parseRoutineParamType`，接受 `VARCHAR(n)` / `CHAR(n)` / `CHARACTER VARYING(n)` / `DECIMAL(p,s)` 等并归一到既有标量类型（`INT` / `TEXT` / `DECIMAL`），仍是归一存储、不保留长度约束（边界见 §1.3）；③ `TC-TXN-101`：`START TRANSACTION [READ WRITE|READ ONLY]` 接入 parser 并映射为 `BEGIN` 语义（边界见 §1.5）。本地用例见 `pkg/sql/reg_view_orreplace_v220_test.go`、`pkg/sql/reg_function_v220_test.go`（`TestW10ProcedureVarcharParam`）、`pkg/sql/reg_txn_v220_test.go`。
 
 > v2.1.4 W6 落地状态（2026-12-03）：`TC-PROC-105`（`SHOW PROCEDURE STATUS`）已实现，实现见 `pkg/sql/show_status.go`（`execShowProcedureStatus`）、解析见 `pkg/sql/parser.go`，用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15。
 
-### 7.5 M10 / M12 会话与兼容性（3 条）
+### 7.5 M10 / M12 会话与兼容性（2 条）
 
 | 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
 | --- | --- | --- | --- | --- |
 | TC-SES-101 | 跨连接用户变量不可见（用户变量为连接内私有） | 1.1 / 5 | v2.2.0 | W9 |
-| TC-REG-003 | `BLOB` 普通字符串写入（字面量到 `BLOB` 的隐式转换缺失） | 1.4 | v2.1.4 | W10 |
-| TC-REG-004 | `BLOB` 的 `X''` 十六进制字面量（词法未支持） | 1.4 | v2.1.4 | W10 |
+| TC-REG-003 | `BLOB` 普通字符串写入（字面量到 `BLOB` 的隐式转换缺失） | 1.4 | 待定 | — |
+
+> v2.2.0 W10 落地状态（2026-12-04）：`TC-REG-004`（`X''` 十六进制字面量）已实现并移出 KNOWN 清单——词法层新增独立 token `tokHexString`（校验长度为偶数、字符落在 `0-9a-fA-F`，否则报 `invalid hex literal`；未闭合报 `unterminated hex literal`），字面量层直接产出 `Kind=BLOB` 的值，因此 BLOB 列无需经过 hex 文本校验即可落字节，写入字符列时按原始字节还原（`X'414243'` → `ABC`），读取/导出仍以大写 hex 文本承载，与既有 BLOB 表示一致（边界见 §1.4）。本地用例见 `pkg/sql/reg_blob_v220_test.go`。
+> `TC-REG-003` 仍保留：本次核查确认它与既有 BLOB 口径**语义互斥**——BLOB 列现接受「合法 hex 文本」并按 hex 解码（`'0a1b'` → `0A1B`，P1 类型用例、PARQUET 导出、物化视图均依赖该口径），而 `TC-REG-003` 要求「任意普通字符串按原始字节落库」（`'bin'` → `62696E`），两者对同一字面量给出不同字节；同时既有断言要求 `'xyz'` 必须报 `invalid BLOB hex`，与「普通字符串一律当字节」直接冲突。要转正需先定口径（对齐 MySQL 原文存储 / 保留 hex 扩展），并同步改协议渲染、CSV/PARQUET 导出与 §1.4 描述，属语义变更而非语法补齐，故不在 W10 内处理。
 
 > v2.1.4 W6 落地状态（2026-12-03）：`TC-SES-102`（`SHOW STATUS`）已实现，实现见 `pkg/sql/show_status.go`（`execShowStatus`，含 `GLOBAL` / `SESSION` 作用域与 `LIKE` 过滤），用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15。
 
-### 7.6 与之并行的缺陷项（不计入 10 条 KNOWN）
+### 7.6 与之并行的缺陷项（不计入 KNOWN 条目数）
 
 | 用例 ID | 现象 | 对应条目 | 处置 |
 | --- | --- | --- | --- |
