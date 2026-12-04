@@ -114,6 +114,11 @@ func (e *Executor) precomputeSubqueries(sess *Session, tx txn.Txn, tabs []*Table
 			}
 			out[c] = subqueryResult{inSet: set}
 		case "EXISTS":
+			// v2.2.0 W9：关联 EXISTS 与外层行强相关，不能一次性预计算，交由行级
+			// matchCondRelCore 绑定外层列后逐行执行。
+			if subqueryHasOuterRef(c.Sub) {
+				continue
+			}
 			ok, err := e.existsSubquery(sess, tx, c.Sub)
 			if err != nil {
 				return nil, err
@@ -335,11 +340,12 @@ func (e *Executor) matchCondRelCached(sess *Session, tx txn.Txn, rel *Rel, row [
 // 非子查询条件逻辑与 matchCondRel 一致；Op 恒为肯定形态（否定由上层 Negated 处理）。
 func (e *Executor) matchCondRelCore(sess *Session, tx txn.Txn, rel *Rel, row []Value, c *Cond, cache map[*Cond]subqueryResult) (bool, error) {
 	// EXISTS：无左操作数，直接判定。
+	// v2.2.0 W9：关联（correlated）EXISTS 不能走一次性预计算缓存，按行绑定外层列后执行。
 	if c.Op == "EXISTS" {
 		if r, ok := cache[c]; ok {
 			return r.exists, nil
 		}
-		return e.existsSubquery(sess, tx, c.Sub)
+		return e.existsSubqueryBound(sess, tx, rel, row, c.Sub)
 	}
 	var a Value
 	var err error

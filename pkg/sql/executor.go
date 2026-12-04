@@ -4532,11 +4532,18 @@ func collectSelectCols(s *SelectStmt) (map[string]bool, bool) {
 	if s.Where != nil {
 		for i := range s.Where.Conds {
 			collectCondCols(&s.Where.Conds[i], set)
+			// v2.2.0 W9：关联 EXISTS/IN 子查询引用的外层列须一并下推。
+			if s.Where.Conds[i].Sub != nil {
+				collectSubOuterCols(s.Where.Conds[i].Sub, set)
+			}
 		}
 	}
 	if s.Having != nil {
 		for i := range s.Having.Conds {
 			collectCondCols(&s.Having.Conds[i], set)
+			if s.Having.Conds[i].Sub != nil {
+				collectSubOuterCols(s.Having.Conds[i].Sub, set)
+			}
 		}
 	}
 	for _, g := range s.GroupBy {
