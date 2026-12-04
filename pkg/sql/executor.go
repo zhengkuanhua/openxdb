@@ -1070,6 +1070,15 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 	case *ShowProcedureStatusStmt:
 		// v2.1.4 W6（TC-PROC-105）：SHOW PROCEDURE STATUS。
 		return e.execShowProcedureStatus(sess, s)
+	case *CreateFunctionStmt:
+		// v2.2.0 W10（TC-FUN-113）：CREATE FUNCTION。
+		return e.execCreateFunction(sess, s)
+	case *DropFunctionStmt:
+		// v2.2.0 W10（TC-FUN-113）：DROP FUNCTION。
+		return e.execDropFunction(sess, s)
+	case *ShowFunctionStatusStmt:
+		// v2.2.0 W10（TC-FUN-113）：SHOW FUNCTION STATUS。
+		return e.execShowFunctionStatus(sess, s)
 	case *CallStmt:
 		return e.execCall(sess, s)
 	case *CreateUserStmt:
@@ -7907,6 +7916,8 @@ func timeNow() string {
 // execCreateView CREATE VIEW：校验重名（表/视图）、定义引用的表/视图存在、
 // 循环引用防护（含间接环），随后持久化视图目录。
 func (e *Executor) execCreateView(sess *Session, s *CreateViewStmt) (*Result, error) {
+	// replaceIdx >= 0 表示 CREATE OR REPLACE VIEW 覆盖同名视图时的原位置（否则为新建）。
+	replaceIdx := -1
 	tx, err := e.getTx(sess)
 	if err != nil {
 		return nil, err
@@ -7931,7 +7942,17 @@ func (e *Executor) execCreateView(sess *Session, s *CreateViewStmt) (*Result, er
 		if s.IfNotExists {
 			return &Result{}, nil
 		}
-		return nil, &SQLError{Msg: "view already exists: " + s.Name}
+		// v2.2.0 W10（TC-VIEW-101）：CREATE OR REPLACE VIEW——同名视图原地替换。
+		// 记录原位置，保持视图列表顺序（SHOW / catalog 输出稳定）。
+		if !s.OrReplace {
+			return nil, &SQLError{Msg: "view already exists: " + s.Name}
+		}
+		for i, v := range views {
+			if v.Name == s.Name {
+				replaceIdx = i
+				break
+			}
+		}
 	}
 	if s.Select == nil {
 		return nil, &SQLError{Msg: "view definition missing"}
@@ -7981,7 +8002,11 @@ func (e *Executor) execCreateView(sess *Session, s *CreateViewStmt) (*Result, er
 		}
 		vw.NotUpdatableReason = reason
 	}
-	views = append(views, vw)
+	if replaceIdx >= 0 {
+		views[replaceIdx] = vw
+	} else {
+		views = append(views, vw)
+	}
 	raw, err := saveViews(views)
 	if err != nil {
 		return nil, err

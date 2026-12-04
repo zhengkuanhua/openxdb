@@ -487,6 +487,9 @@ type CreateViewStmt struct {
 	// "CASCADED" / "LOCAL"；语法上省略 CASCADED|LOCAL 时按 CASCADED 记录。
 	// 本实现基表必为真实表（不支持视图套视图），故 LOCAL 与 CASCADED 等价。
 	CheckOption string
+	// OrReplace CREATE OR REPLACE VIEW（v2.2.0 W10，TC-VIEW-101）：同名视图已存在时
+	// 原地替换定义；不存在时等价普通创建。与 IfNotExists 互斥（MySQL 语法）。
+	OrReplace bool
 }
 
 func (CreateViewStmt) stmt() {}
@@ -590,6 +593,12 @@ type ProcedureMeta struct {
 	// 不做时间回填推断。
 	CreatedAt  string `json:"created_at,omitempty"`
 	ModifiedAt string `json:"modified_at,omitempty"`
+	// Returns / IsFunction 为 v2.2.0 W10（TC-FUN-113）新增：CREATE FUNCTION 建立
+	// 的存储函数与存储过程共用 m:procedures 目录，用 IsFunction 区分类型，
+	// Returns 记录 RETURNS 声明的返回值类型（仅元数据展示，调用侧暂不做类型强校验）。
+	// 存量条目该两字段为空，等价于存储过程。
+	Returns    string `json:"returns,omitempty"`
+	IsFunction bool   `json:"is_function,omitempty"`
 }
 
 // CreateProcedureStmt CREATE PROCEDURE <name> [( [IN] <param> <TYPE> [, ...] )]
@@ -612,6 +621,38 @@ type DropProcedureStmt struct {
 }
 
 func (DropProcedureStmt) stmt() {}
+
+// CreateFunctionStmt CREATE FUNCTION <name> ( [<param> <TYPE> [, ...]] ) RETURNS <TYPE>
+// [<characteristics>] BEGIN <body> END | RETURN <expr>（v2.2.0 W10 / TC-FUN-113）。
+// 存储函数与存储过程共用 m:procedures 目录，用 ProcedureMeta.IsFunction 区分；
+// 函数体以原始 SQL 文本持久化，参数只支持 IN 方向（MySQL 函数不支持 OUT/INOUT）。
+type CreateFunctionStmt struct {
+	Name        string
+	Params      []ParamMeta
+	Returns     string
+	Body        string
+	IfNotExists bool
+}
+
+func (CreateFunctionStmt) stmt() {}
+
+// DropFunctionStmt DROP FUNCTION [IF EXISTS] <name>（v2.2.0 W10 / TC-FUN-113）。
+type DropFunctionStmt struct {
+	Name     string
+	IfExists bool
+}
+
+func (DropFunctionStmt) stmt() {}
+
+// ShowFunctionStatusStmt SHOW FUNCTION STATUS [LIKE '<pattern>']
+// （v2.2.0 W10 / TC-FUN-113），11 列口径与 SHOW PROCEDURE STATUS 一致，
+// Type 列输出 FUNCTION。
+type ShowFunctionStatusStmt struct {
+	Like    string
+	HasLike bool
+}
+
+func (ShowFunctionStatusStmt) stmt() {}
 
 // CallStmt CALL <name> [( <expr> [, <expr> ...] )]（M15-3 / P0-2）。
 // Args 为实参表达式列表（支持字面量、@var 引用及算术表达式，如 CALL p(@n - 1)），

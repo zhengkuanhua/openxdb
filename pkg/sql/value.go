@@ -448,7 +448,16 @@ func coerceValueScaled(typ, name string, scale int, v Value) (Value, error) {
 		}
 		return v, nil
 	case "TEXT":
-		if v.Kind == "INT" || v.Kind == "DECIMAL" || v.Kind == "BLOB" {
+		if v.Kind == "BLOB" {
+			// v2.2.0 W10（TC-REG-004）：X'..' 是二进制字符串，写入字符列取原始字节
+			// （BLOB 值内部以大写 hex 文本承载，此处解码回字节串）。
+			raw, err := decodeHex(v.S)
+			if err != nil {
+				return Value{}, &SQLError{Msg: "invalid BLOB value for column " + name}
+			}
+			return Value{Kind: "TEXT", S: string(raw)}, nil
+		}
+		if v.Kind == "INT" || v.Kind == "DECIMAL" {
 			return Value{}, &SQLError{Msg: "type mismatch for column: " + name}
 		}
 		return StrVal(v.S), nil

@@ -1785,6 +1785,132 @@ func validateCursorRefs(stmts []procStmt) error {
 	return walk(stmts)
 }
 
+// validateFunctionBody 创建期校验存储函数体（v2.2.0 W10 / TC-FUN-113）。
+//
+// W10 只做最低限度一致性校验：体非空，且包含 RETURN 关键字（MySQL 要求函数
+// 至少存在一个 RETURN 返回路径）。函数体表达式的求值与运行不在 W10 范围，
+// 用户函数暂不能在表达式中被调用，见 KNOWN_LIMITATIONS.md。
+func validateFunctionBody(body string) error {
+	if strings.TrimSpace(body) == "" {
+		return &SQLError{Msg: "function body required"}
+	}
+	if !strings.Contains(strings.ToUpper(body), "RETURN") {
+		return &SQLError{Msg: "function body must contain RETURN"}
+	}
+	return nil
+}
+
+// execCreateFunction CREATE FUNCTION <name>(...) RETURNS <TYPE> <body>
+// （v2.2.0 W10 / TC-FUN-113）。
+//
+// 存储函数与存储过程共用 m:procedures 目录（IsFunction 区分类型），同名跨类型
+// 冲突直接报错，保证 CALL 名字解析无歧义。创建只登记元数据，不触发任何 DML。
+func (e *Executor) execCreateFunction(sess *Session, s *CreateFunctionStmt) (*Result, error) {
+	if s.Name == "" {
+		return nil, &SQLError{Msg: "function name required"}
+	}
+	if s.Body == "" {
+		return nil, &SQLError{Msg: "function body required"}
+	}
+	if s.Returns == "" {
+		return nil, &SQLError{Msg: "function return type required"}
+	}
+	if err := validateFunctionBody(s.Body); err != nil {
+		return nil, err
+	}
+	tx, err := e.getTx(sess)
+	if err != nil {
+		return nil, err
+	}
+	auto := e.autocommit(sess)
+	if auto {
+		defer tx.Rollback()
+	}
+	procs, err := loadProcedures(tx.Get)
+	if err != nil {
+		return nil, err
+	}
+	if existing := findProcedure(procs, s.Name); existing != nil {
+		if !existing.IsFunction {
+			return nil, &SQLError{Msg: "name already used by a procedure: " + s.Name}
+		}
+		if s.IfNotExists {
+			return &Result{}, nil
+		}
+		return nil, &SQLError{Msg: "function already exists: " + s.Name}
+	}
+	createdAt := time.Now().UTC().Format("2006-01-02 15:04:05")
+	procs = append(procs, &ProcedureMeta{
+		Name:       s.Name,
+		Params:     s.Params,
+		Body:       s.Body,
+		CreatedAt:  createdAt,
+		ModifiedAt: createdAt,
+		Returns:    s.Returns,
+		IsFunction: true,
+	})
+	raw, err := saveProcedures(procs)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Put(proceduresKey, raw); err != nil {
+		return nil, err
+	}
+	if auto {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	return &Result{AffectedRows: 1}, nil
+}
+
+// execDropFunction DROP FUNCTION [IF EXISTS] <name>（v2.2.0 W10 / TC-FUN-113）。
+// 同名条目若为存储过程则报错，避免误删过程。
+func (e *Executor) execDropFunction(sess *Session, s *DropFunctionStmt) (*Result, error) {
+	tx, err := e.getTx(sess)
+	if err != nil {
+		return nil, err
+	}
+	auto := e.autocommit(sess)
+	if auto {
+		defer tx.Rollback()
+	}
+	procs, err := loadProcedures(tx.Get)
+	if err != nil {
+		return nil, err
+	}
+	existing := findProcedure(procs, s.Name)
+	if existing == nil || !existing.IsFunction {
+		if existing != nil {
+			return nil, &SQLError{Msg: "name refers to a procedure, not a function: " + s.Name}
+		}
+		if s.IfExists {
+			return &Result{}, nil
+		}
+		return nil, &SQLError{Msg: "function not exists: " + s.Name}
+	}
+	out := make([]*ProcedureMeta, 0, len(procs))
+	for _, p := range procs {
+		if p.Name == s.Name && p.IsFunction {
+			continue
+		}
+		out = append(out, p)
+	}
+	raw, err := saveProcedures(out)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Put(proceduresKey, raw); err != nil {
+		return nil, err
+	}
+	if auto {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	return &Result{AffectedRows: 1}, nil
+}
+
 // execCreateProcedure CREATE PROCEDURE <name> [( [IN] <param> <TYPE> [, ...] )]
 // BEGIN <stmt>; [<stmt>; ...] END（M15-3）。
 // 创建时校验：名称唯一、参数类型合法（parser 已校验）、体可解析且为受支持
@@ -1812,7 +1938,11 @@ func (e *Executor) execCreateProcedure(sess *Session, s *CreateProcedureStmt) (*
 	if err != nil {
 		return nil, err
 	}
-	if findProcedure(procs, s.Name) != nil {
+	if existing := findProcedure(procs, s.Name); existing != nil {
+		// v2.2.0 W10：函数与过程共用目录，跨类型同名一律拒绝。
+		if existing.IsFunction {
+			return nil, &SQLError{Msg: "name already used by a function: " + s.Name}
+		}
 		// T41：CREATE PROCEDURE IF NOT EXISTS——存储过程已存在时静默跳过
 		if s.IfNotExists {
 			return &Result{}, nil
@@ -1855,11 +1985,14 @@ func (e *Executor) execDropProcedure(sess *Session, s *DropProcedureStmt) (*Resu
 	if err != nil {
 		return nil, err
 	}
-	if findProcedure(procs, s.Name) == nil {
+	if existing := findProcedure(procs, s.Name); existing == nil {
 		if s.IfExists {
 			return &Result{}, nil
 		}
 		return nil, &SQLError{Msg: "procedure not exists: " + s.Name}
+	} else if existing.IsFunction {
+		// v2.2.0 W10：函数与过程共用目录，DROP PROCEDURE 不得误删同名函数。
+		return nil, &SQLError{Msg: "name refers to a function, not a procedure: " + s.Name}
 	}
 	var out []*ProcedureMeta
 	for _, p := range procs {
@@ -1899,6 +2032,10 @@ func (e *Executor) execShowProcedures(sess *Session, s *ShowProceduresStmt) (*Re
 	res := &Result{Columns: []string{"procedure", "params", "statement"}}
 	sort.Slice(procs, func(i, j int) bool { return procs[i].Name < procs[j].Name })
 	for _, p := range procs {
+		// v2.2.0 W10：SHOW PROCEDURES 只列存储过程，函数走 SHOW FUNCTION STATUS。
+		if p.IsFunction {
+			continue
+		}
 		var params []string
 		for _, pm := range p.Params {
 			params = append(params, pm.Name+" "+pm.Type)
@@ -1945,6 +2082,10 @@ func (e *Executor) execCallOut(sess *Session, s *CallStmt, outSink map[string]Va
 	proc := findProcedure(procs, s.Name)
 	if proc == nil {
 		return nil, &SQLError{Msg: "procedure not exists: " + s.Name}
+	}
+	// v2.2.0 W10：函数与过程共用目录，CALL 不得执行同名函数。
+	if proc.IsFunction {
+		return nil, &SQLError{Msg: "name refers to a function, not a procedure: " + s.Name}
 	}
 	if len(s.Args) != len(proc.Params) {
 		return nil, &SQLError{Msg: "procedure " + s.Name + " expects " + strconv.Itoa(len(proc.Params)) + " argument(s), got " + strconv.Itoa(len(s.Args))}

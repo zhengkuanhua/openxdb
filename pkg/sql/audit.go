@@ -256,6 +256,12 @@ func auditEventOf(stmt Stmt) (event, object string, ok bool) {
 		return AuditDDL, s.Name, true
 	case *DropProcedureStmt:
 		return AuditDDL, s.Name, true
+	case *CreateFunctionStmt:
+		// v2.2.0 W10（TC-FUN-113）：CREATE FUNCTION 属 DDL 审计。
+		return AuditDDL, s.Name, true
+	case *DropFunctionStmt:
+		// v2.2.0 W10（TC-FUN-113）：DROP FUNCTION 属 DDL 审计。
+		return AuditDDL, s.Name, true
 	case *ExportStmt:
 		return AuditDDL, s.Table, true
 	case *ImportStmt:

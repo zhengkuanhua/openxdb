@@ -11,6 +11,7 @@ const (
 	tokIdent
 	tokNumber
 	tokString
+	tokHexString // X'..' 十六进制字面量（v2.2.0 W10，TC-REG-004）
 	tokStar      // *
 	tokPlus      // +
 	tokMinus     // -
@@ -214,6 +215,16 @@ func lex(sql string) ([]token, error) {
 				}
 				continue
 			}
+			// v2.2.0 W10：X'...' / x'...' 十六进制字面量（TC-REG-004）。按 MySQL 语义
+			// 解码为原始字节并以 tokString 承载（string 在 Go 中可存任意字节），
+			// 因此 BLOB 列写入按字节落库，TEXT 列写入得到同字节串，无需新增 token 种类。
+			if (c == 'X' || c == 'x') && l.pos+1 < len(l.src) &&
+				l.src[l.pos+1] == '\'' {
+				if err := l.lexHexString(); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			l.lexIdent()
 		default:
 			return nil, errf("unexpected character %q at %d", c, l.pos)
@@ -349,6 +360,31 @@ func (l *lexer) lexEString(q byte) error {
 		l.pos++
 	}
 	return errf("unterminated string at %d", start)
+}
+
+// lexHexString 词法识别 X'...' 十六进制字面量（v2.2.0 W10，TC-REG-004）。
+// 校验后产出 tokHexString（text 保留引号内原样十六进制文本），由字面量解析层
+// 转成 Kind=BLOB 的值，从而使 BLOB 列直接接受、TEXT 列按字节串落库；长度为
+// 奇数或含非 hex 字符时报语法错误。
+func (l *lexer) lexHexString() error {
+	start := l.pos
+	l.pos += 2 // 跳过 X 与前引号
+	begin := l.pos
+	for l.pos < len(l.src) && l.src[l.pos] != '\'' {
+		l.pos++
+	}
+	if l.pos >= len(l.src) {
+		return errf("unterminated hex literal at %d", start)
+	}
+	hexText := l.src[begin:l.pos]
+	l.pos++ // 跳过收尾引号
+	raw, err := decodeHex(hexText)
+	if err != nil {
+		return errf("invalid hex literal %q at %d", l.src[start:l.pos], start)
+	}
+	_ = raw
+	l.toks = append(l.toks, token{kind: tokHexString, text: hexText, pos: start})
+	return nil
 }
 
 func (l *lexer) lexNumber() error {

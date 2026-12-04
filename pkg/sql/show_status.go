@@ -108,6 +108,18 @@ func (e *Executor) execShowStatus(sess *Session, s *ShowStatusStmt) (*Result, er
 // Modified / Created 取 W6 起记录的 UTC 时间戳；W6 之前写入的存量目录无时间，
 // 输出 NULL 而不做回填推断。
 func (e *Executor) execShowProcedureStatus(sess *Session, s *ShowProcedureStatusStmt) (*Result, error) {
+	return e.showRoutineStatus(sess, s.Like, s.HasLike, false)
+}
+
+// execShowFunctionStatus SHOW FUNCTION STATUS [LIKE '<pattern>']
+// （v2.2.0 W10 / TC-FUN-113）：11 列口径与 SHOW PROCEDURE STATUS 一致，
+// Type 列输出 FUNCTION，仅列出 IsFunction 条目。
+func (e *Executor) execShowFunctionStatus(sess *Session, s *ShowFunctionStatusStmt) (*Result, error) {
+	return e.showRoutineStatus(sess, s.Like, s.HasLike, true)
+}
+
+// showRoutineStatus 过程 / 函数状态列表的公共实现，按 isFunction 过滤类型。
+func (e *Executor) showRoutineStatus(sess *Session, like string, hasLike bool, isFunction bool) (*Result, error) {
 	tx, err := e.getTx(sess)
 	if err != nil {
 		return nil, err
@@ -134,13 +146,20 @@ func (e *Executor) execShowProcedureStatus(sess *Session, s *ShowProcedureStatus
 
 	res := &Result{Columns: procStatusColumns}
 	for _, p := range procs {
-		if s.HasLike && !likeMatch(p.Name, s.Like) {
+		if p.IsFunction != isFunction {
 			continue
+		}
+		if hasLike && !likeMatch(p.Name, like) {
+			continue
+		}
+		kind := "PROCEDURE"
+		if isFunction {
+			kind = "FUNCTION"
 		}
 		res.Rows = append(res.Rows, []Value{
 			StrVal(db),
 			StrVal(p.Name),
-			StrVal("PROCEDURE"),
+			StrVal(kind),
 			StrVal(definer),
 			timeVal(p.ModifiedAt),
 			timeVal(p.CreatedAt),

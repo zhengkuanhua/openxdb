@@ -105,6 +105,9 @@ func (p *parser) parseStmt() (Stmt, error) {
 			return p.parseSavepoint()
 		case strings.EqualFold(p.cur().text, "RELEASE"):
 			return p.parseReleaseSavepoint()
+		case strings.EqualFold(p.cur().text, "START"):
+			// v2.2.0 W10（TC-TXN-101）：START TRANSACTION 同样未注册进关键字表。
+			return p.parseStartTransaction()
 		}
 	}
 	if p.cur().kind != tokKeyword {
@@ -131,6 +134,9 @@ func (p *parser) parseStmt() (Stmt, error) {
 	case "BEGIN":
 		p.next()
 		return &BeginStmt{}, nil
+	case "START":
+		// v2.2.0 W10（TC-TXN-101）：START TRANSACTION 与 BEGIN 等价。
+		return p.parseStartTransaction()
 	case "COMMIT":
 		p.next()
 		return &CommitStmt{}, nil
@@ -182,6 +188,23 @@ func (p *parser) parseStmt() (Stmt, error) {
 		return p.parseRevoke()
 	}
 	return nil, errf("unsupported statement %q at %d", p.cur().text, p.cur().pos)
+}
+
+// parseStartTransaction 解析 START TRANSACTION [READ WRITE | READ ONLY]（v2.2.0 W10 / TC-TXN-101）。
+//
+// 语义与 BEGIN 等价（会话级显式事务）；READ WRITE / READ ONLY 只做语法兼容，
+// 不改变执行行为。START 未注册进关键字表，由 parseStmt 按标识符文本分派。
+func (p *parser) parseStartTransaction() (Stmt, error) {
+	p.next() // 消费 START
+	if !p.acceptWord("TRANSACTION") {
+		return nil, errf("expected keyword TRANSACTION after START at %d, got %q", p.cur().pos, p.cur().text)
+	}
+	if p.acceptWord("READ") {
+		if !p.acceptWord("WRITE") && !p.acceptWord("ONLY") {
+			return nil, errf("expected keyword WRITE or ONLY after READ at %d, got %q", p.cur().pos, p.cur().text)
+		}
+	}
+	return &BeginStmt{}, nil
 }
 
 // parseSet SET [PERSIST] <name> = <value>：会话变量设置（M9 查询缓存开关等；
@@ -1032,6 +1055,29 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if err := p.expectKeyword("CREATE"); err != nil {
 		return nil, err
 	}
+	// v2.2.0 W10（TC-VIEW-101）：CREATE OR REPLACE VIEW。OR REPLACE 是 MySQL 视图语法，
+	// 仅视图支持，本分支限定紧随 VIEW；其余对象出现 OR REPLACE 直接报语法错误。
+	if strings.EqualFold(p.cur().text, "OR") && p.pos+1 < len(p.toks) &&
+		strings.EqualFold(p.toks[p.pos+1].text, "REPLACE") {
+		p.next() // OR
+		p.next() // REPLACE
+		if !strings.EqualFold(p.cur().text, "VIEW") {
+			return nil, errf("expected VIEW after OR REPLACE at %d, got %q", p.cur().pos, p.cur().text)
+		}
+		st, err := p.parseCreateView()
+		if err != nil {
+			return nil, err
+		}
+		cv, ok := st.(*CreateViewStmt)
+		if !ok {
+			return nil, errf("expected CREATE VIEW after OR REPLACE at %d", p.cur().pos)
+		}
+		if cv.IfNotExists {
+			return nil, errf("IF NOT EXISTS is not allowed together with OR REPLACE at %d", p.cur().pos)
+		}
+		cv.OrReplace = true
+		return cv, nil
+	}
 	switch p.cur().text {
 	case "INDEX":
 		return p.parseCreateIndex()
@@ -1054,6 +1100,9 @@ func (p *parser) parseCreate() (Stmt, error) {
 	case "PROCEDURE":
 		// M15-3：CREATE PROCEDURE <name> [( [IN] <param> <TYPE> [, ...] )] BEGIN <body> END
 		return p.parseCreateProcedure()
+	case "FUNCTION":
+		// v2.2.0 W10（TC-FUN-113）：CREATE FUNCTION <name>(...) RETURNS <TYPE> <body>
+		return p.parseCreateFunction()
 	case "ROLE":
 		// M17：CREATE ROLE '<role>'
 		return p.parseCreateRole()
@@ -1814,6 +1863,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 	case "PROCEDURE":
 		// M15-3：DROP PROCEDURE [IF EXISTS] <name>
 		return p.parseDropProcedure()
+	case "FUNCTION":
+		// v2.2.0 W10（TC-FUN-113）：DROP FUNCTION [IF EXISTS] <name>
+		return p.parseDropFunction()
 	case "ROLE":
 		// M17：DROP ROLE [IF EXISTS] '<role>'
 		return p.parseDropRole()
@@ -2128,16 +2180,9 @@ func (p *parser) parseCreateProcedure() (Stmt, error) {
 				if err != nil {
 					return nil, err
 				}
-				typTok, err := p.expect(tokIdent, "parameter type")
+				typ, err := p.parseRoutineParamType()
 				if err != nil {
 					return nil, err
-				}
-				typ := strings.ToUpper(typTok.text)
-				if typ == "STRING" {
-					typ = "TEXT"
-				}
-				if typ != "INT" && typ != "TEXT" {
-					return nil, errf("unsupported parameter type %q at %d (expected INT or TEXT)", typTok.text, typTok.pos)
 				}
 				stmt.Params = append(stmt.Params, ParamMeta{Name: paramTok.text, Type: typ, Mode: mode})
 				if p.cur().kind == tokComma {
@@ -2176,6 +2221,251 @@ func (p *parser) parseCreateProcedure() (Stmt, error) {
 	return stmt, nil
 }
 
+// parseCreateFunction 解析 CREATE FUNCTION（v2.2.0 W10 / TC-FUN-113）。
+//
+// 语法：
+//
+//	CREATE FUNCTION [IF NOT EXISTS] <name> ( [<param> <TYPE> [, ...]] ) RETURNS <TYPE>
+//	    [<characteristics>] ( BEGIN <body> END | RETURN <expr> )
+//
+// 参数只支持 IN 语义（MySQL 函数不支持 OUT / INOUT，遇到直接报错）；特性词
+// （DETERMINISTIC / NO SQL / READS SQL DATA / MODIFIES SQL DATA /
+// SQL SECURITY DEFINER|INVOKER / COMMENT '<text>'）接受但不影响执行。
+// W10 只登记元数据并做函数体最小校验，不做体表达式的求值与缓存优化。
+func (p *parser) parseCreateFunction() (Stmt, error) {
+	// FUNCTION 未登记为关键字，由 CREATE 分派处在当前 token 上直接进入。
+	if !strings.EqualFold(p.cur().text, "FUNCTION") {
+		return nil, errf("expected keyword FUNCTION at %d, got %q", p.cur().pos, p.cur().text)
+	}
+	p.next()
+	ifNot, err := p.parseIfNotExists()
+	if err != nil {
+		return nil, err
+	}
+	nameTok, err := p.expect(tokIdent, "function name")
+	if err != nil {
+		return nil, err
+	}
+	stmt := &CreateFunctionStmt{Name: nameTok.text, IfNotExists: ifNot}
+	// 参数列表：( [IN] <param> <TYPE> [, ...] )
+	if p.cur().kind == tokLParen {
+		p.next()
+		if p.cur().kind != tokRParen {
+			for {
+				if p.cur().kind == tokIdent || p.cur().kind == tokKeyword {
+					switch strings.ToUpper(p.cur().text) {
+					case "IN":
+						p.next()
+					case "OUT", "INOUT":
+						return nil, errf("function parameter cannot be %s at %d", strings.ToUpper(p.cur().text), p.cur().pos)
+					}
+				}
+				paramTok, err := p.expect(tokIdent, "parameter name")
+				if err != nil {
+					return nil, err
+				}
+				typ, err := p.parseRoutineParamType()
+				if err != nil {
+					return nil, err
+				}
+				stmt.Params = append(stmt.Params, ParamMeta{Name: paramTok.text, Type: typ, Mode: "IN"})
+				if p.cur().kind == tokComma {
+					p.next()
+					continue
+				}
+				break
+			}
+		}
+		if _, err := p.expect(tokRParen, ")"); err != nil {
+			return nil, err
+		}
+	}
+	// RETURNS <TYPE>
+	if !p.acceptWord("RETURNS") {
+		return nil, errf("expected keyword RETURNS at %d, got %q", p.cur().pos, p.cur().text)
+	}
+	retType, err := p.parseRoutineParamType()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Returns = retType
+	// 可选特性词：接受并忽略，不影响 W10 的元数据登记与校验口径。
+chars:
+	for {
+		if p.cur().kind != tokIdent && p.cur().kind != tokKeyword {
+			break chars
+		}
+		switch strings.ToUpper(p.cur().text) {
+		case "DETERMINISTIC":
+			p.next()
+		case "NOT":
+			p.next()
+			if !p.acceptWord("DETERMINISTIC") {
+				return nil, errf("expected keyword DETERMINISTIC at %d, got %q", p.cur().pos, p.cur().text)
+			}
+		case "NO":
+			p.next()
+			if !p.acceptWord("SQL") {
+				return nil, errf("expected keyword SQL after NO at %d, got %q", p.cur().pos, p.cur().text)
+			}
+		case "READS":
+			p.next()
+			if !p.acceptWord("SQL") {
+				return nil, errf("expected keyword SQL after READS at %d, got %q", p.cur().pos, p.cur().text)
+			}
+			if p.cur().kind != tokIdent || !strings.EqualFold(p.cur().text, "DATA") {
+				return nil, errf("expected DATA after READS SQL at %d, got %q", p.cur().pos, p.cur().text)
+			}
+			p.next()
+		case "MODIFIES":
+			p.next()
+			if !p.acceptWord("SQL") {
+				return nil, errf("expected keyword SQL after MODIFIES at %d, got %q", p.cur().pos, p.cur().text)
+			}
+			if p.cur().kind != tokIdent || !strings.EqualFold(p.cur().text, "DATA") {
+				return nil, errf("expected DATA after MODIFIES SQL at %d, got %q", p.cur().pos, p.cur().text)
+			}
+			p.next()
+		case "SQL":
+			p.next()
+			if !p.acceptWord("SECURITY") {
+				return nil, errf("expected keyword SECURITY after SQL at %d, got %q", p.cur().pos, p.cur().text)
+			}
+			if p.cur().kind == tokEOF {
+				return nil, errf("expected DEFINER or INVOKER at %d", p.cur().pos)
+			}
+			switch strings.ToUpper(p.cur().text) {
+			case "DEFINER", "INVOKER":
+				p.next()
+			default:
+				return nil, errf("expected DEFINER or INVOKER at %d, got %q", p.cur().pos, p.cur().text)
+			}
+		case "COMMENT":
+			p.next()
+			if _, err := p.expect(tokString, "comment string"); err != nil {
+				return nil, err
+			}
+		default:
+			break chars
+		}
+	}
+	// 函数体：BEGIN ... END 复合体，或单语句 RETURN <expr>。
+	if p.cur().kind == tokEOF {
+		return nil, errf("function body required at %d", nameTok.pos)
+	}
+	if strings.EqualFold(p.cur().text, "BEGIN") {
+		p.next()
+		if p.cur().kind == tokEOF {
+			return nil, errf("function body required at %d", p.cur().pos)
+		}
+		bodyStart := p.cur().pos
+		last := p.toks[len(p.toks)-2]
+		if last.kind != tokKeyword || !strings.EqualFold(last.text, "END") {
+			return nil, errf("expected keyword END at %d, got %q", last.pos, last.text)
+		}
+		stmt.Body = strings.TrimSpace(p.src[bodyStart:last.pos])
+	} else {
+		if !strings.EqualFold(p.cur().text, "RETURN") {
+			return nil, errf("expected RETURN or BEGIN in function body at %d, got %q", p.cur().pos, p.cur().text)
+		}
+		last := p.toks[len(p.toks)-2]
+		stmt.Body = strings.TrimSpace(p.src[p.cur().pos : last.pos+len(last.text)])
+	}
+	p.pos = len(p.toks) - 1
+	if stmt.Body == "" {
+		return nil, errf("function body required at %d", nameTok.pos)
+	}
+	if err := validateFunctionBody(stmt.Body); err != nil {
+		return nil, errf("invalid function body at %d: %v", nameTok.pos, err)
+	}
+	return stmt, nil
+}
+
+// parseDropFunction 解析 DROP FUNCTION [IF EXISTS] <name>（v2.2.0 W10 / TC-FUN-113）。
+func (p *parser) parseDropFunction() (Stmt, error) {
+	// FUNCTION 未登记为关键字，由 DROP 分派处在当前 token 上直接进入。
+	if !strings.EqualFold(p.cur().text, "FUNCTION") {
+		return nil, errf("expected keyword FUNCTION at %d, got %q", p.cur().pos, p.cur().text)
+	}
+	p.next()
+	s := &DropFunctionStmt{}
+	if p.cur().kind == tokKeyword && p.cur().text == "IF" {
+		if err := p.expectKeyword("IF"); err != nil {
+			return nil, err
+		}
+		if err := p.expectKeyword("EXISTS"); err != nil {
+			return nil, err
+		}
+		s.IfExists = true
+	}
+	nameTok, err := p.expect(tokIdent, "function name")
+	if err != nil {
+		return nil, err
+	}
+	s.Name = nameTok.text
+	return s, nil
+}
+
+// parseRoutineParamType 解析存储过程 / 存储函数的参数与返回值类型声明
+// （v2.2.0 W10 / TC-PROC-102），归一为元数据口径 "INT" | "TEXT" | "DECIMAL"。
+//
+// 支持写法：
+//
+//	INT/INTEGER/BIGINT/SMALLINT/TINYINT/MEDIUMINT     -> INT
+//	TEXT/VARCHAR(n)/CHAR(n)/CHARACTER VARYING/STRING -> TEXT
+//	LONGTEXT/MEDIUMTEXT/TINYTEXT                     -> TEXT
+//	DECIMAL[(p[,s])]/NUMERIC[(p[,s])]                -> DECIMAL
+//
+// 长度 / 精度括号会被消费但不参与元数据（参数与返回值类型仅用于展示，
+// 运行时不做强类型校验）。
+func (p *parser) parseRoutineParamType() (string, error) {
+	typTok, err := p.expect(tokIdent, "parameter type")
+	if err != nil {
+		return "", err
+	}
+	upper := strings.ToUpper(typTok.text)
+	var canon string
+	switch upper {
+	case "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT":
+		canon = "INT"
+	case "TEXT", "STRING", "LONGTEXT", "MEDIUMTEXT", "TINYTEXT":
+		canon = "TEXT"
+	case "VARCHAR", "CHAR", "CHARACTER":
+		canon = "TEXT"
+		if upper == "CHARACTER" {
+			// CHARACTER VARYING 视作 VARCHAR；其它用法（如 CHARACTER SET）不支持。
+			if p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "VARYING") {
+				p.next()
+			}
+		}
+	case "DECIMAL", "NUMERIC":
+		canon = "DECIMAL"
+	default:
+		return "", errf("unsupported parameter type %q at %d (expected INT, TEXT, VARCHAR(n) or DECIMAL)", typTok.text, typTok.pos)
+	}
+	// 可选长度 / 精度括号：(n) 或 (p,s)，仅消费，不参与元数据。
+	switch upper {
+	case "VARCHAR", "CHAR", "CHARACTER", "DECIMAL", "NUMERIC":
+		if p.cur().kind == tokLParen {
+			depth := 0
+			for {
+				switch p.cur().kind {
+				case tokLParen:
+					depth++
+				case tokRParen:
+					depth--
+				case tokEOF:
+					return "", errf("unterminated type length at %d", p.cur().pos)
+				}
+				p.next()
+				if depth == 0 {
+					break
+				}
+			}
+		}
+	}
+	return canon, nil
+}
 // parseDropProcedure 解析 DROP PROCEDURE [IF EXISTS] <name>（M15-3）。
 func (p *parser) parseDropProcedure() (Stmt, error) {
 	if err := p.expectKeyword("PROCEDURE"); err != nil {
@@ -3530,6 +3820,15 @@ func (p *parser) parseExprPrimary() (*Expr, error) {
 		}
 		v := IntVal(n)
 		return &Expr{Val: &v, Raw: text}, nil
+	case tokHexString:
+		hv := p.cur().text
+		p.next()
+		raw, err := decodeHex(hv)
+		if err != nil {
+			return nil, errf("invalid hex literal")
+		}
+		bv := Value{Kind: "BLOB", S: encodeHex(raw)}
+		return &Expr{Val: &bv, Raw: "X'" + hv + "'"}, nil
 	case tokString:
 		s := p.cur().text
 		p.next()
@@ -4482,6 +4781,14 @@ func (p *parser) parseValue() (Value, error) {
 			return Value{}, err
 		}
 		return IntVal(n), nil
+	case tokHexString:
+		hv := p.cur().text
+		p.next()
+		raw, err := decodeHex(hv)
+		if err != nil {
+			return Value{}, errf("invalid hex literal")
+		}
+		return Value{Kind: "BLOB", S: encodeHex(raw)}, nil
 	case tokString:
 		s := p.cur().text
 		p.next()
@@ -4716,6 +5023,10 @@ func (p *parser) parseShow() (Stmt, error) {
 	case "CREATE":
 		// D7.4：SHOW CREATE TABLE <t>：重建建表语句（供 mysqldump/第三方工具）。
 		p.next()
+		// v2.2.0 W10（TC-FUN-113）：SHOW CREATE FUNCTION 不在支持范围，给出明确提示。
+		if strings.EqualFold(p.cur().text, "FUNCTION") {
+			return nil, errf("SHOW CREATE FUNCTION is not supported at %d (use SHOW FUNCTION STATUS)", p.cur().pos)
+		}
 		if err := p.expectKeyword("TABLE"); err != nil {
 			return nil, err
 		}
@@ -4769,6 +5080,19 @@ func (p *parser) parseShow() (Stmt, error) {
 			return nil, err
 		}
 		return &ShowProcedureStatusStmt{Like: like, HasLike: hasLike}, nil
+	case "FUNCTION":
+		// v2.2.0 W10（TC-FUN-113）：SHOW FUNCTION STATUS [LIKE '<pattern>']
+		// 仅支持 STATUS 形式；SHOW CREATE FUNCTION 不在支持范围。
+		p.next()
+		if !(p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "STATUS")) {
+			return nil, errf("expected keyword STATUS after SHOW FUNCTION at %d, got %q", p.cur().pos, p.cur().text)
+		}
+		p.next()
+		like, hasLike, err := p.parseShowLikeTail()
+		if err != nil {
+			return nil, err
+		}
+		return &ShowFunctionStatusStmt{Like: like, HasLike: hasLike}, nil
 	case "ROLES":
 		// M17：SHOW ROLES
 		p.next()
