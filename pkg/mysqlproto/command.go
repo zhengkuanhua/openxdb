@@ -349,11 +349,30 @@ func (c *mysqlConn) execOneQuery(query string) error {
 // splitSQLStatements 按分号切分 SQL 为多条语句，跳过单引号/双引号/反引号
 // 字符串与 -- 、# 、/* */ 注释内的分号；返回去除首尾空白后的非空语句列表。
 // 单语句输入返回 1 段；纯空白/纯注释输入返回空列表。
+//
+// v2.2.0 W11（TC-PROC-101 / TC-PROC-106 / TC-TRIG-101）：客户端下发
+// CREATE [OR REPLACE] PROCEDURE / FUNCTION / TRIGGER 复合体时不一定带
+// DELIMITER（mysql CLI 的 `-e`、驱动多语句均按裸分号发送），因此块内分号
+// 必须保留、不得切分。此处对这类语句做块感知：进入复合体定义后按
+// BEGIN ... END 嵌套深度与 CASE ... END 深度判断分号是否属于块内，
+// 直到 END 收口后的第一个顶层分号才切分。非复合体语句走原路径，行为不变。
 func splitSQLStatements(sqlText string) []string {
 	var stmts []string
 	start := 0
 	i := 0
 	n := len(sqlText)
+	// routineBody：当前语句是否已确认为复合体定义（CREATE ... PROCEDURE/FUNCTION/TRIGGER）。
+	routineBody := false
+	// sawCreate：当前语句首个词是否为 CREATE（限定复合体只从 CREATE 起头识别）。
+	sawCreate := false
+	// wordCount：当前语句已扫描的词数，用于限定只在语句头部识别复合体关键字。
+	wordCount := 0
+	// depth：BEGIN ... END 嵌套深度；caseDepth：CASE ... END 深度（语句式与表达式共用）。
+	depth := 0
+	caseDepth := 0
+	// pendingEndCase：刚扫描到 END CASE 的收口词 END，随后的 CASE 属收口词
+	// 本身（不再开启新的 CASE 深度）。
+	pendingEndCase := false
 	for i < n {
 		ch := sqlText[i]
 		switch {
@@ -371,11 +390,76 @@ func splitSQLStatements(sqlText string) []string {
 		case ch == '/' && i+1 < n && sqlText[i+1] == '*':
 			i = skipSQLBlockComment(sqlText, i+2)
 		case ch == ';':
+			// 复合体块内的分号属于过程体/触发器体原文，保留不切分。
+			if depth > 0 || caseDepth > 0 {
+				i++
+				continue
+			}
 			if stmt := strings.TrimSpace(sqlText[start:i]); stmt != "" {
 				stmts = append(stmts, stmt)
 			}
 			i++
 			start = i
+			routineBody = false
+			sawCreate = false
+			wordCount = 0
+			depth = 0
+			caseDepth = 0
+		case isSQLWordByte(ch):
+			j := i
+			for j < n && isSQLWordByte(sqlText[j]) {
+				j++
+			}
+			word := strings.ToUpper(sqlText[i:j])
+			wordCount++
+			if !routineBody {
+				if wordCount == 1 {
+					sawCreate = word == "CREATE"
+				}
+				// 语句头部（CREATE [OR REPLACE] 之后）出现三个复合体关键字之一即进入块感知。
+				if sawCreate && wordCount <= 4 &&
+					(word == "PROCEDURE" || word == "FUNCTION" || word == "TRIGGER") {
+					routineBody = true
+				}
+			} else {
+				if word != "CASE" {
+					pendingEndCase = false
+				}
+				switch word {
+				case "BEGIN":
+					// BEGIN; 为事务语句而非块起点，不参与深度计数。
+					if k := skipSQLBlankAndComments(sqlText, j); k < n && sqlText[k] == ';' {
+						break
+					}
+					depth++
+				case "CASE":
+					if pendingEndCase {
+						// END CASE 的收口词 CASE：关闭一个 CASE 深度而不是新开。
+						pendingEndCase = false
+						if caseDepth > 0 {
+							caseDepth--
+						}
+						break
+					}
+					caseDepth++
+				case "END":
+					switch peekSQLWord(sqlText, skipSQLBlankAndComments(sqlText, j)) {
+					case "IF", "LOOP", "WHILE", "REPEAT", "FOR":
+						// IF / LOOP / WHILE / REPEAT / FOR 块收口：不影响 BEGIN 深度。
+					case "CASE":
+						// CASE ... END CASE 收口，CASE 词由后续扫描消费。
+						pendingEndCase = true
+					default:
+						// CASE 表达式 CASE ... END 优先收口；否则收口最近的 BEGIN 块。
+						if caseDepth > 0 {
+							caseDepth--
+						} else if depth > 0 {
+							depth--
+						}
+					}
+				}
+			}
+			i = j
 		default:
 			i++
 		}
@@ -433,6 +517,49 @@ func skipSQLBlockComment(s string, i int) int {
 // isSQLCommentSpace 判断 -- 后字符是否为 MySQL 要求的空白。
 func isSQLCommentSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// isSQLWordByte 判断 b 是否可作为一个 SQL 词（关键字 / 标识符 / 数字字面量）
+// 的组成字节；非 ASCII 字节（UTF-8 多字节标识符）一并视为词内字节。
+func isSQLWordByte(b byte) bool {
+	if b == '_' || b == '$' || b >= 0x80 {
+		return true
+	}
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// skipSQLBlankAndComments 跳过连续空白与 -- / # 行注释、/* */ 块注释，
+// 返回其后首个有效字节位置（供块感知判断下一个词）。
+func skipSQLBlankAndComments(s string, i int) int {
+	n := len(s)
+	for i < n {
+		switch {
+		case s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n':
+			i++
+		case s[i] == '-' && i+1 < n && s[i+1] == '-' &&
+			(i+2 >= n || isSQLCommentSpace(s[i+2])):
+			i = skipSQLLineComment(s, i+2)
+		case s[i] == '#':
+			i = skipSQLLineComment(s, i+1)
+		case s[i] == '/' && i+1 < n && s[i+1] == '*':
+			i = skipSQLBlockComment(s, i+2)
+		default:
+			return i
+		}
+	}
+	return n
+}
+
+// peekSQLWord 读取 s 从 i 起的词并大写返回；非词首（空白 / 分号 / EOF 等）返回空串。
+func peekSQLWord(s string, i int) string {
+	if i >= len(s) || !isSQLWordByte(s[i]) {
+		return ""
+	}
+	j := i
+	for j < len(s) && isSQLWordByte(s[j]) {
+		j++
+	}
+	return strings.ToUpper(s[i:j])
 }
 
 // handleStmtPrepare COM_STMT_PREPARE：登记 SQL 文本并返回 PREPARE OK。

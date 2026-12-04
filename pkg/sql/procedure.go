@@ -474,6 +474,13 @@ func (p *procParser) collectUntil(stopSemicolon bool, extra ...string) ([]token,
 	caseDepth := 0
 	for !p.eof() {
 		t := p.cur()
+		if t.kind == tokEOF {
+			// v2.2.0 W11：语句末尾 EOF 占位 token 不纳入表达式收集。
+			// 过程体原文末尾无分号时（如 OUT 参数过程体 "SET o=1"），旧实现把
+			// tokEOF 一并收进表达式，求值尾部残留空 token 报
+			// "unexpected token in procedure expression"。
+			return p.toks[start:p.pos], nil
+		}
 		switch {
 		case t.kind == tokLParen:
 			parenDepth++

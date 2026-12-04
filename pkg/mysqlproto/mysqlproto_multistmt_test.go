@@ -72,6 +72,61 @@ func TestSplitSQLStatements(t *testing.T) {
 			want: []string{"SELECT 1"},
 		},
 		{
+			name: "procedure multi statement body",
+			sql:  "CREATE PROCEDURE sx_p_multi() BEGIN INSERT INTO sx_emp(id,name) VALUES(311,'a'); INSERT INTO sx_emp(id,name) VALUES(312,'b') END",
+			want: []string{"CREATE PROCEDURE sx_p_multi() BEGIN INSERT INTO sx_emp(id,name) VALUES(311,'a'); INSERT INTO sx_emp(id,name) VALUES(312,'b') END"},
+		},
+		{
+			name: "procedure body then trailing statements",
+			sql:  "CREATE PROCEDURE sx_p_out(OUT o INT) BEGIN SET o=1 END; CALL sx_p_out(@r); SELECT @r",
+			want: []string{"CREATE PROCEDURE sx_p_out(OUT o INT) BEGIN SET o=1 END", "CALL sx_p_out(@r)", "SELECT @r"},
+		},
+		{
+			name: "trigger composite body",
+			sql:  "CREATE TRIGGER sx_trg_c AFTER INSERT ON sx_emp FOR EACH ROW BEGIN INSERT INTO sx_audit(id,tag) VALUES(NEW.id,'a'); END",
+			want: []string{"CREATE TRIGGER sx_trg_c AFTER INSERT ON sx_emp FOR EACH ROW BEGIN INSERT INTO sx_audit(id,tag) VALUES(NEW.id,'a'); END"},
+		},
+		{
+			name: "procedure with nested block and control flow",
+			sql:  "CREATE PROCEDURE p() BEGIN IF 1=1 THEN BEGIN INSERT INTO t VALUES(1); END; END IF; END; SELECT 1",
+			want: []string{"CREATE PROCEDURE p() BEGIN IF 1=1 THEN BEGIN INSERT INTO t VALUES(1); END; END IF; END", "SELECT 1"},
+		},
+		{
+			name: "procedure with case expression body",
+			sql:  "CREATE PROCEDURE p() BEGIN SELECT CASE WHEN 1=1 THEN 2 END AS x; INSERT INTO t VALUES(1); END; SELECT 2",
+			want: []string{"CREATE PROCEDURE p() BEGIN SELECT CASE WHEN 1=1 THEN 2 END AS x; INSERT INTO t VALUES(1); END", "SELECT 2"},
+		},
+		{
+			name: "procedure with case statement body",
+			sql:  "CREATE PROCEDURE p() BEGIN CASE 1 WHEN 1 THEN INSERT INTO t VALUES(1); END CASE; INSERT INTO t VALUES(2); END; SELECT 3",
+			want: []string{"CREATE PROCEDURE p() BEGIN CASE 1 WHEN 1 THEN INSERT INTO t VALUES(1); END CASE; INSERT INTO t VALUES(2); END", "SELECT 3"},
+		},
+		{
+			name: "create or replace function body",
+			sql:  "CREATE OR REPLACE FUNCTION f() RETURNS INT BEGIN RETURN 1; END; SELECT f()",
+			want: []string{"CREATE OR REPLACE FUNCTION f() RETURNS INT BEGIN RETURN 1; END", "SELECT f()"},
+		},
+		{
+			name: "trigger single statement body still splits",
+			sql:  "CREATE TRIGGER tg AFTER INSERT ON t FOR EACH ROW INSERT INTO a VALUES(1); SELECT 1",
+			want: []string{"CREATE TRIGGER tg AFTER INSERT ON t FOR EACH ROW INSERT INTO a VALUES(1)", "SELECT 1"},
+		},
+		{
+			name: "begin transaction statements still split",
+			sql:  "BEGIN; INSERT INTO t VALUES(1); COMMIT",
+			want: []string{"BEGIN", "INSERT INTO t VALUES(1)", "COMMIT"},
+		},
+		{
+			name: "begin work transaction keyword",
+			sql:  "BEGIN WORK; SELECT 1; COMMIT",
+			want: []string{"BEGIN WORK", "SELECT 1", "COMMIT"},
+		},
+		{
+			name: "routine body with semicolon inside string literal",
+			sql:  "CREATE PROCEDURE p() BEGIN INSERT INTO t VALUES('a;b'); END; SELECT 1",
+			want: []string{"CREATE PROCEDURE p() BEGIN INSERT INTO t VALUES('a;b'); END", "SELECT 1"},
+		},
+		{
 			name: "empty input",
 			sql:  "",
 			want: []string{},
