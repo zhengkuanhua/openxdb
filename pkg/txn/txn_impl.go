@@ -300,6 +300,15 @@ type txnImpl struct {
 	ops   []opEntry // 事务内操作序列（按时间序，read-your-writes 判定依据）
 	snap  storage.Snapshot
 	state TxnState
+	// v2.2.0 W12-FIX：同一 key 在事务内先 Delete 后 Put（或先 Put 后 Delete）时
+	// 必须「后写胜出」。batch 的 Puts/Deletes 是两张独立列表，底层按
+	// 「先应用 Puts、再应用 Deletes」落盘，若不抵消则 delete 恒胜，导致
+	// UPDATE 维护索引（删旧键+写未变更键）把索引键整体删掉（读路径查不到行）。
+	// putIdx/delIdx 记录 key 在对应列表中的下标，抵消时置 nil 占位，
+	// 提交前由 compactBatch 压实（nil 条目剔除并重建下标）。
+	putIdx   map[string]int
+	delIdx   map[string]int
+	batchDirty int // 待压实的 nil 占位条目数
 	// v1.17.0 D1.2：本事务延迟持久化确认标记（事务级，非全局）。置位时
 	// Commit 阶段 2 跳过 WAL SyncUpTo（deferredLSN 归并到管理器水位），
 	// 由调用方批尾 FlushDeferredSync 统一刷盘。仅 autocommit 写 pipeline
@@ -559,7 +568,19 @@ func (t *txnImpl) Put(key, value []byte) error {
 	if t.serEnabled {
 		t.writeSet[string(key)] = true
 	}
+	// v2.2.0 W12-FIX：同 key 先前已登记 Delete 时撤销该删除（后写胜出）。
+	if t.delIdx != nil {
+		if i, ok := t.delIdx[string(key)]; ok {
+			t.batch.Deletes[i] = nil
+			delete(t.delIdx, string(key))
+			t.batchDirty++
+		}
+	}
 	t.batch.Puts = append(t.batch.Puts, storage.KVPair{Key: key, Value: value})
+	if t.putIdx == nil {
+		t.putIdx = make(map[string]int, 8)
+	}
+	t.putIdx[string(key)] = len(t.batch.Puts) - 1
 	t.ops = append(t.ops, opEntry{key: key, value: value})
 	return nil
 }
@@ -572,7 +593,20 @@ func (t *txnImpl) Delete(key []byte) error {
 	if t.serEnabled {
 		t.writeSet[string(key)] = true
 	}
+	// v2.2.0 W12-FIX：同 key 先前已登记 Put 时作废该写入（后写胜出）。
+	if t.putIdx != nil {
+		if i, ok := t.putIdx[string(key)]; ok {
+			t.batch.Puts[i].Key = nil
+			t.batch.Puts[i].Value = nil
+			delete(t.putIdx, string(key))
+			t.batchDirty++
+		}
+	}
 	t.batch.Deletes = append(t.batch.Deletes, key)
+	if t.delIdx == nil {
+		t.delIdx = make(map[string]int, 8)
+	}
+	t.delIdx[string(key)] = len(t.batch.Deletes) - 1
 	t.ops = append(t.ops, opEntry{isDelete: true, key: key})
 	return nil
 }
@@ -688,10 +722,19 @@ func (t *txnImpl) rewindOpsTo(n int) {
 	t.ops = t.ops[:n]
 	batch := &storage.WriteBatch{}
 	if n > 0 {
-		batch.Puts = make([]storage.KVPair, 0, n)
-		batch.Deletes = make([][]byte, 0, n)
+		// v2.2.0 W12-FIX：同 key 多次操作只保留最后一次（后写胜出），
+		// 否则 Puts/Deletes 双列表落盘时 delete 恒胜，丢弃后续 Put。
+		last := make(map[string]int, n)
+		for i := 0; i < n; i++ {
+			last[string(t.ops[i].key)] = i
+		}
+		batch.Puts = make([]storage.KVPair, 0, len(last))
+		batch.Deletes = make([][]byte, 0, len(last))
 		for i := 0; i < n; i++ {
 			op := t.ops[i]
+			if last[string(op.key)] != i {
+				continue
+			}
 			if op.isDelete {
 				batch.Deletes = append(batch.Deletes, op.key)
 				continue
@@ -700,6 +743,7 @@ func (t *txnImpl) rewindOpsTo(n int) {
 		}
 	}
 	t.batch = batch
+	t.resetBatchIdx()
 	if t.serEnabled {
 		if t.writeSet == nil {
 			t.writeSet = make(map[string]bool, n)
@@ -711,6 +755,61 @@ func (t *txnImpl) rewindOpsTo(n int) {
 		for i := 0; i < n; i++ {
 			t.writeSet[string(t.ops[i].key)] = true
 		}
+	}
+}
+
+// compactBatch 压实 batch：剔除抵消占位（Puts 中 Key 为 nil、Deletes 中 nil），
+// 并重建 key→下标索引（v2.2.0 W12-FIX）。提交/回滚写盘前调用。
+func (t *txnImpl) compactBatch() {
+	if t.batchDirty == 0 {
+		return
+	}
+	puts := make([]storage.KVPair, 0, len(t.batch.Puts))
+	t.putIdx = make(map[string]int, len(t.batch.Puts))
+	for _, p := range t.batch.Puts {
+		if p.Key == nil {
+			continue
+		}
+		t.putIdx[string(p.Key)] = len(puts)
+		puts = append(puts, p)
+	}
+	t.batch.Puts = puts
+	dels := make([][]byte, 0, len(t.batch.Deletes))
+	t.delIdx = make(map[string]int, len(t.batch.Deletes))
+	for _, k := range t.batch.Deletes {
+		if k == nil {
+			continue
+		}
+		t.delIdx[string(k)] = len(dels)
+		dels = append(dels, k)
+	}
+	t.batch.Deletes = dels
+	t.batchDirty = 0
+	if len(t.putIdx) == 0 {
+		t.putIdx = nil
+	}
+	if len(t.delIdx) == 0 {
+		t.delIdx = nil
+	}
+}
+
+// resetBatchIdx 按当前 batch 内容重建 key→下标索引（v2.2.0 W12-FIX）。
+// 供 rewindOpsTo 重建 batch 后复用，保证后续 Put/Delete 的抵消判断正确。
+func (t *txnImpl) resetBatchIdx() {
+	t.batchDirty = 0
+	t.putIdx = make(map[string]int, len(t.batch.Puts))
+	for i := range t.batch.Puts {
+		t.putIdx[string(t.batch.Puts[i].Key)] = i
+	}
+	t.delIdx = make(map[string]int, len(t.batch.Deletes))
+	for i := range t.batch.Deletes {
+		t.delIdx[string(t.batch.Deletes[i])] = i
+	}
+	if len(t.putIdx) == 0 {
+		t.putIdx = nil
+	}
+	if len(t.delIdx) == 0 {
+		t.delIdx = nil
 	}
 }
 
@@ -727,6 +826,8 @@ func (t *txnImpl) Commit() error {
 	m := t.mgr
 
 	// 空批次：无需写 WAL / 存储，直接结束（与旧版行为一致，不消耗 LSN 与序号）。
+	// v2.2.0 W12-FIX：先压实抵消占位，避免 nil 条目让空事务误判为非空。
+	t.compactBatch()
 	if len(t.batch.Puts) == 0 && len(t.batch.Deletes) == 0 {
 		m.mu.Lock()
 		t.finish(TxnCommitted)
@@ -996,6 +1097,8 @@ func (t *txnImpl) Rollback() error {
 	defer m.mu.Unlock()
 	// 空批次：与空批次 Commit 对称，跳过 WAL。恢复语义不变——Rollback 记录本就不重放，
 	// 崩溃时缺失的审计记录等同从未存在的事务，无任何可恢复状态。
+	// v2.2.0 W12-FIX：先压实抵消占位，避免 nil 条目写进 Rollback 审计记录。
+	t.compactBatch()
 	if len(t.batch.Puts) == 0 && len(t.batch.Deletes) == 0 {
 		t.finish(TxnRolledBack)
 		return nil
