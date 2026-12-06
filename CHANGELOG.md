@@ -4,7 +4,86 @@ OpenXDB 版本变更记录。
 
 > 版本线说明：历史版本以仓库 README Status 行、docs/ 设计文档头部标注与 git 提交记录为准。早期部分中间 -alpha 版本未单独打标（git 与文档均无显式版本号），按里程碑区间归纳，版本号不做臆造。
 
-## Unreleased
+## v2.3.0 (2026-12-06)
+
+> 本段对应本地提交 `6e23734`（W15 收尾），tag `v2.3.0` 与双远端推送**尚未执行**，以授权为准。真机出口：套件 v1.13 在三节点（192.168.100.201/202/203）串行全量 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`。
+
+- **W15 表达式函数调用与回显/审计能力补齐（2026-12-06，提交 `6e23734`）**：承接 W14-2，把「用户函数只能被 `CALL`」「触发器体只能写常量」「JSON 路径只认单键」「函数不可回显」「审计不可截断」五处口子一并收口。
+  - **W15-1 用户函数表达式调用**：新增 `pkg/sql/user_func.go`。`evalFuncCall` 求值优先级改为「内建标量/JSON 函数 → `m:procedures` 函数目录 → 报 `function %q not supported`」，用户函数从此可出现在 `SELECT`/`WHERE`/`VALUES` 等任意表达式位置；支持单语句 `RETURN <expr>` 与只含一条 `RETURN` 的 `BEGIN...END` 体；参数个数不符、函数体引用非形参列均给明确错误；函数体解析结果按 `Body + 参数名` 缓存；自引用与互递归由 128 层嵌套守卫（`userFuncMaxDepth`）拦截。
+  - **W15-2 `NEW.<col>` 算术组合**：`InsertStmt` 新增 `RowExprs`（与 `Rows` 逐行对齐，纯字面量行不建表项，既有字面量路径零变化）；`execInsert` 入口 `applyInsertRowExprs` 求值回填，求值前由 `checkNoColumnRef` 拒绝裸列引用；`trigger_row.go` 的 `replaceTrigRefs`/`collectTrigRefsStmt` 覆盖 `RowExprs`，`NEW.`/`OLD.` 一并物化；支持 `SET NEW.<col> = <expr>` 单语句触发器体。
+  - **W15-3 JSON 路径通配**：`jsonPathStep` 新增 `wild`/`rec`/`fromEnd`；路径支持 `.*`、`[*]`、`**` 与 `..`、`[-n]`/`[last]`，`[-0]` 按非法下标报错；`jsonGetPathAll`/`jsonStepAll`/`jsonCollectDescendants` 实现多值求值，含通配的路径回传 JSON 数组、普通路径语义不变；写入侧 `jsonSetPath` 对通配/递归路径报 `wildcard path is read-only`，尾部索引越界报 `out of range`。
+  - **W15-4 `SHOW CREATE FUNCTION`**：新增 `ShowCreateFunctionStmt` 与 `execShowCreateFunction`（`show_status.go`），6 列结果与 MySQL 8.0 对齐；`ProcedureMeta.Compound` 标记函数体是否 `BEGIN...END`，重建时据此补回包裹词；同名过程按「函数不存在」处理。
+  - **W15-5 `SHOW AUDITLOG [LIMIT n]`**：parser 接入 `AUDITLOG`（按折叠文本匹配），`execShowAuditLog` 返回新→旧内存审计记录，`LIMIT` 缺省全量。
+  - **验证**：`go build ./...`、`go vet ./pkg/sql/` 通过；`go test ./pkg/sql/ -count=1` 全绿（106.6s）；`go test ./... -count=1` 全仓通过。新增 `w151_user_func_test.go`（含递归守卫）、`w152_new_arith_test.go`、`w153_json_wildcard_test.go`、`w15_show_test.go`；旧口径同步 `reg_function_v220_test.go`、`json_func_test.go`、`pkg/db` 的 `TestV220W8OrderByAggGuard`。
+  - **真机验收**：三节点替换新二进制（MD5 `dc2a4b41ad4beaabd882fa963b22e821`，备份 `openxdb.bak.pre_w15`）后，`CREATE FUNCTION zz_w15_add(a INT,b INT) RETURNS INT RETURN a+b` → `SELECT zz_w15_add(3,4)` 返回 `7`；`JSON_EXTRACT('{"a":1,"b":2}','$.*')` 返回 `[1, 2]`；`SHOW AUDITLOG LIMIT 2` 正常；触发器 `AFTER INSERT` 与 `SET NEW.v=NEW.v+100` 均按新语义生效。注意 `CREATE OR REPLACE FUNCTION` 仍不支持，须用标准 `CREATE FUNCTION`。
+  - **遗留边界（详见 KNOWN_LIMITATIONS §1.5）**：多语句/流程控制函数体在表达式上下文仍报明确不支持；函数目录每次调用读 `m:procedures`，高频表达式场景有放大空间；嵌套深度守卫为进程级计数，极端并发下报错时机可能提前；`RowExprs` 只覆盖 `INSERT ... VALUES`；JSON 通配仅读路径；`SHOW CREATE FUNCTION` 的 `sql_mode` 列固定空串。
+- **W14-2 派生路径统一按库寻址 + 跨库外键解绑（2026-12-06，提交 `f16fbf2`）**：W6 起表元数据已按 `(库, 表)` scope，但派生查询路径仍裸表名寻址，跨库同名表存在串库风险；同时跨库外键在前置表被删时不自动解绑。
+  - **新增 `pkg/sql/db_addr.go`**：`lookupTableInStmt`（未限定取会话当前库，限定按 `db.tbl` 且校验库存在）、`lookupTableInDB`、`stmtQualifiedName`（库等于当前库时还原裸名）。
+  - **派生路径改造**：`execSelect` 已解析的 `selDB` 注入 `tryCountFastPath`/`execSelectRel`，内部 6 处表定位改 `lookupTableInDB`；`relFromTable` 主 FROM 用 `stmtQualifiedName` 还原；`distjoin.go` 的 `joinRel`、`distributed_subquery.go` 的 `inSubqueryRoutable` 改走 `lookupTableInStmt`。
+  - **只读辅助路径同步**：`SHOW INDEX`/`SHOW CREATE TABLE`/`EXPLAIN` 目标表按会话当前库解析，消除同名表串库。
+  - **外键跨库**：`ForeignKey` 新增 `RefDB`（空=同库，兼容存量）；parser 支持 `REFERENCES db.tbl`（第三段点号报错）；新增 `fkParentDB`/`fkRefName`/`findFKParent`/`fkPointsTo`/`unbindForeignKeysTo`；`validateForeignKeys`、`checkFKOnRow`、`fkReferencing`、`collectFKDeleteOps`/`UpdateOps` 全部按 `(库, 表)` 精确匹配，未限定库名只在子表库解析、不跨库回退同名表；`DROP TABLE` 改 `unbindForeignKeysTo(tabs, meta)`，`DROP DATABASE` 逐表解绑，`SHOW CREATE TABLE` 回显 `db.tbl`。
+  - **验证**：新增 `pkg/sql/w142_fk_db_addr_test.go` 7 例全 PASS；本地全量除 `pkg/wal` 的 `TestSyncUpToSingleWaitSkipsWindow`（单跑 `-count=3` 通过，判并行负载偶发）外全绿。
+  - **遗留边界**：`ViewMeta` 无库字段，视图仍为全局名空间；`trigger.go`、`matview*.go`、`csv.go`、`mysqldump_import.go`、`sharding.go` 仍存在裸名 `findTable`，属跨库同名表风险面（详见 KNOWN_LIMITATIONS §1.14）。
+- **W14 跨节点事务读己写与触发器副作用写可见性，修复唯一索引键被折叠误删（2026-12-05，提交 `b6b6dc1`）**：把 W12 起真机反复出现的「非 leader 节点写转发读不回自己的写」「UPDATE 后重复值不被拦」三条同源根因拆解修复。
+  - **W14-1 read-your-writes**：非 owner 节点事务内 DML 只落 `Session.pendingRemote`，读远端 region 时未合并会话未提交写；新增会话读视图，在 `getKVClusterMode`/`scanMergedCluster`/`mgetKVCluster` 合并缓冲。
+  - **W14-2 触发器副作用写丢失**：autocommit 语句内触发器体跨 region 写只挂 `pendingRemote`，外层 ops 未含导致提交时被丢弃；`exec2pcWrite` 提交前取回暂存远端 ops 并入。
+  - **W14-3 唯一索引键被折叠误删**：`UPDATE` 非索引列时新旧索引键相同，`WriteBatch` 固定「先 Puts 后 Deletes」使 Delete 恒胜，跨节点 2PC 提交后唯一索引键丢失；`commit2pc` 构造批次前按 key 折叠写（后写胜出）。
+  - **验证**：新增 `pkg/sql/w141_buffered_write_test.go`、`w141_buffered_read_test.go`、`pkg/cluster/w143_collapse_ops_test.go`；三节点 v1.10 套件均 `PASS=193 FAIL=0 KNOWN=2 DEFECT=0`；复刻脚本确认 UPDATE 后重复 name 报 `duplicate unique key`。
+- **W13-2 BLOB 普通字符串口径定稿（2026-12-06，提交 `5beab8f`）**：`TC-REG-003` 长期挂 KNOWN 的根因是两条语义互斥——「合法 hex 文本按 hex 解码」与「任意字符串按原始字节落库」。本轮定方案 B：**写入侧普通字符串按 UTF-8 原始字节落库，合法 hex 文本仍按 hex 解释**（兼容 `X''` 与 `--hex-blob`），内部以大写 hex 文本承载，读回按原始字节还原。
+  - **落点**：`value.go` 新增 `blobValueFromText`/`blobTextSafe`/`Bytes`/`OutputText`，普通字符串写 BLOB 不再报 `invalid BLOB hex`；`coerceValueScaled`、`convertColValue`、索引等值查找统一走新口径；输出层 MySQL 文本与二进制协议、行协议、CSV、JSON、PARQUET 均按原始字节还原，二进制载荷回落大写 hex；`CAST AS BLOB/TEXT`、物化视图投影同步。
+  - **验证**：`reg_blob_v220` 旧断言按新口径改写，新增 `w132_blob_text_test.go`、`pkg/mysqlproto/w132_blob_bytes_test.go`；三节点 v1.12 套件 `PASS=205 FAIL=0 KNOWN=0 DEFECT=0`，`TC-REG-003` 由 KNOWN 转正。
+- **W13-1 用户变量会话级隔离（2026-12-06，提交 `6d2a1e2`）**：此前 `SET @a=1` 后同连接读不到（`user variable not set: @a`）。修复后用户变量按会话隔离、新连接不可见，符合 MySQL 语义。
+  - **口径**：用户变量键统一经 `userVarKey` 归一化（补 `@` 前缀 + 转小写），变量名大小写不敏感，读/写全路径（`SET`、`SELECT` 常量列、`WHERE`/`CASE`、`PREPARE USING`、过程实参）一致；`SET @var = 小数/指数` 不再被 `strconv.ParseInt` 吞成 `0`（整数走 `IntVal`，小数走 DECIMAL，`userVarNumberText` 规整指数文本、`userVarDecimalScale` 定标，解析失败显式报错）；`SELECT @a+1` 等含变量表达式改由 `parseExpr` 解析，`execSelect` 入口新增 `resolveSelectColumnVars` 递归替换 VAR 叶子。
+  - **验证**：新增 `pkg/sql/w131_user_var_test.go`（会话隔离、大小写不敏感、数值保真、表达式参与、同名覆盖五组）；三节点 v1.11 套件 `PASS=200 FAIL=0 KNOWN=1 DEFECT=0`，`TC-SES-101` 由 KNOWN 转正。
+- **v1.13 回归套件与三节点出口（2026-12-06）**：基于 v1.12 新增 `scripts/openxdb_test_suite_v1.13.sh`，补 M13（W14-2）与 M14（W15）两段共 71 条用例（`TC-W142` 43 条、`TC-W15` 28 条）。库级 helper 由 `mysql -D "$db"` 改为 `$CONN -e "USE $db; ..."`（握手指定库被引擎忽略）。三节点串行全量 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`；跑测纪律：跑前 `SET auto_balance=off; SET auto_balance_interval=3600;`，跑后恢复 `on`/`3`，节点间等待 ≥180 秒待复制静默。
+
+## v2.2.0 (2026-12-05)
+
+> 本段覆盖 W7–W12（含 W12-FIX）。真机口径按阶段演进：W10 后套件 v1.8 三节点 `182/0/5/1`；W11 后套件 v1.9 leader `192/0/2/1`；W12-FIX 后套件 v1.10 leader `PASS=193 FAIL=0 KNOWN=2 DEFECT=0`，非 leader `PASS=187 FAIL=6`（写转发边界，见 KNOWN_LIMITATIONS §7.2）。
+> **本版未打 tag**：`v2.2.0` 为阶段版本口径，打标动作与 `v2.3.0` 合并处理。
+
+- **W12-FIX 事务内同 key 后写胜出（2026-12-05，提交 `ade7640`）**：真机 `TC-ERR-002` 反复失败的最终根因在事务层而非索引层——batch 的 `Puts` 与 `Deletes` 是两张独立列表，存储层固定「先应用 Puts 再应用 Deletes」，同一 key 在一个事务内既 Put 又 Delete 时不作抵消，**Delete 恒胜**；`UPDATE` 维护索引（删旧键 + 重写未变更键）会把索引键整体删掉，表现为唯一索引失效、重复值不拦截。
+  - **修复（`pkg/txn/txn_impl.go`）**：新增 `putIdx`/`delIdx` 记录同 key 在 batch 中的下标；`Put` 时撤销该 key 先前登记的 `Delete`，`Delete` 时作废先前登记的 `Put`（后写胜出）；被作废位置置 nil 占位，`compactBatch` 在提交/回滚写盘前剔除占位并重建下标；`batchDirty` 计数避免无抵消时重复压实。
+  - **语义口径**：事务内「Put 后 Delete」净效果为删除，只作废 Put、保留一条 Delete，不互抵成空批（该 key 的前镜像可能已存在于存储，互抵会让旧值残留）；真空批仍走空批短路，不写 WAL、不消耗提交序号、不触发提交钩子。
+  - **验证**：新增 `pkg/txn/w13_write_after_delete_test.go` 6 条（`Put`/`Delete` 互逆、混合覆盖最后写胜出、savepoint 回卷后保持最后写胜出、净效果删除、真空批短路）；`go test ./...` 22 个包全 ok，0 FAIL。
+- **W12 索引整区间边界漏扫与表 ID 复用幽灵唯一索引（2026-12-04，提交 `e27baab`）**：`TC-ERR-002` 的第二个根因。
+  - **根因一**：`IndexRange`/`IndexTableRange`/`indexTableRanges` 及 `DROP INDEX`、`DROP COLUMN`、`BACKUP`、`indexLookup` 的无值边界统一用 `EncodeIndexKey2(tid,idxID,nil,nil)`，尾部携带 `p`（0x70）分隔符；真实索引键为 `i{tid}{idxID}{idxVal}p{pk}`，当 `idxVal` 首字节 < 0x70（如 `alice`/`bob`/`carol`）时该键小于下界，落在整区间扫描范围之外，`DROP TABLE`/`DROP INDEX` 删不到这些索引键。
+  - **根因二**：`nextTableID` 取 `tabs` 最大 ID +1，删除最大 ID 的表后新表复用同一 tableID，与残留索引键撞在同一物理键空间，新表首次插入旧唯一值即误报 `duplicate unique key`（`SELECT` 看不到任何旧行，只有索引键是幽灵）。
+  - **修复**：`meta.go` 新增 `EncodeIndexKeyHead(tid,idxID)` 生成不含 `p` 的真实前缀，`IndexRange`/`IndexTableRange` 无值上下界改用它；`executor.go` 10 处、`backup.go` 2 处 nil 边界统一替换；`sharding.go` 的 `indexTableRanges` 改为 `[Head(tid,idxID), Head(tid,idxID+1))`；`meta.go` 新增 `m:tableseq` 持久水位键与 `nextTableIDInTx`，表 ID 单调分配、删除后不复用，`CREATE TABLE`/CTAS/物化视图 shadow 表三处改走该路径。
+  - **验证**：新增 `w12_index_range_v220_test.go` 五项用例（边界定义、小写值索引扫描、`DROP TABLE` 清理、`DROP INDEX` 清理、tableID 不复用）全 PASS。
+- **W11 复合体切分与过程体收尾（2026-12-04，提交 `6d031e8`）**：`TC-PROC-101`/`TC-PROC-106`/`TC-TRIG-101` 三项架构级能力，严格串行（过程体切不对，OUT 回写与复合体都无法端到端验证）。
+  - **多语句过程体**：协议层不再按裸分号切分 `CREATE PROCEDURE`/`CREATE FUNCTION`/`CREATE TRIGGER` 体，`pkg/mysqlproto/command.go` 增加复合体识别；**OUT 参数回写**：`SET` 到 OUT/INOUT 形参后调用方可读回，`IN` 不回写；**复合触发器**：`BEGIN...END` 触发器体按序执行，`END` 后可接 `IF`/`SET` 组合不误判。
+  - **验证**：新增 `pkg/mysqlproto/mysqlproto_multistmt_test.go` 增补与 `pkg/sql/w11_proc_trigger_v220_test.go`。
+- **W10 语法补齐六项（2026-12-04，提交 `8b0b98b` + 文档收尾 `2612b2d`）**：
+  - `TC-TXN-101`：`START TRANSACTION [READ WRITE|READ ONLY]` 接入并等价 `BEGIN`；`READ` 修饰仅语法兼容，不改变执行行为。
+  - `TC-VIEW-101`：`CREATE OR REPLACE VIEW`（仅限 VIEW），同名视图整体替换，列映射与 `WITH CHECK OPTION` 一并刷新。
+  - `TC-FUN-113`：`CREATE`/`DROP`/`SHOW FUNCTION` 接入目录层，`ProcedureMeta` 增 `IsFunction`/`Returns` 区分函数与过程并做同名互斥；`CALL` 一个函数报错，`SHOW PROCEDURE STATUS` 跳过函数条目，`SHOW CREATE FUNCTION` 当时明确拒绝（W15-4 补齐）。
+  - `TC-PROC-102`：新增 `parseRoutineParamType`，入参接受 `VARCHAR(n)`/`CHAR(n)`/`CHARACTER VARYING(n)`/`DECIMAL(p,s)` 并归一到 `INT`/`TEXT`/`DECIMAL`，长度与精度修饰不参与校验。
+  - `TC-REG-004`：词法新增 `tokHexString`，`X''` 校验偶数长度与 hex 字符后直接产出 `Kind=BLOB` 字面量，写 BLOB 列免 hex 文本校验，写字符列按原始字节还原；普通字符串写 BLOB 的 hex 文本语义保持不变（与 `TC-REG-003` 语义互斥，留待 W13-2 定稿）。
+  - **验证**：`go build`/`go vet`/`go test ./pkg/sql/` 全绿（188.4s）。`go test ./...` 并发下三条失败（`TestDoctorCorruptWAL`、`TestDoctorCorruptEngine`、`TestBackupScheduleRetainRotation`），单包串行复跑均通过，判并行时序干扰。
+- **W9 关联 EXISTS 子查询（2026-12-04，提交 `dcabcec`）**：新增 `pkg/sql/subquery_correlated.go`，`TC-QRY-107` 由 KNOWN 转正；分布式子查询路由同步适配。
+- **W8 `ORDER BY` 直接书写聚合函数（2026-12-03，提交 `8fa8ced`）**：`order_expr.go` 扩展聚合结果集表达式排序，`TC-QRY-114` 由 KNOWN 转正；修复聚合结果集表达式排序键错位（`e57cbc2`），套件 v1.5 拆分 `TC-QRY-113/114`。
+- **W7 UNION / UNION ALL 与 ORDER BY 表达式（2026-12-03，提交 `2ebf40f`）**：新增 `pkg/sql/union.go` 与 `order_expr.go`，支持 `UNION`/`UNION ALL` 及 `ORDER BY` 表达式列；信息模式与索引快路径同步。
+
+## v2.1.4 (2026-12-03)
+
+> 本段覆盖 W1、W4、W5、W6。真机出口：套件 v1.4 基线，KNOWN 索引与能力边界按 W6 口径重写。
+
+- **W6 `SHOW STATUS` / `SHOW PROCEDURE STATUS`（2026-12-03，提交 `1c664af`）**：新增 `pkg/sql/show_status.go`，`SHOW STATUS` 输出会话/全局状态变量，`SHOW PROCEDURE STATUS` 列出过程目录条目并跳过函数（与 W10 的函数/过程互斥口径衔接）；`ast.go` 增相应语句节点，`procedure.go` 同步目录读取。
+- **W6 远端排序规格确定性（2026-12-03，提交 `0559cd5`）**：集群 `ORDER BY` 分页在远端执行时缺少稳定 tie-breaker，跨段翻页可能重复/漏行。`pkg/cluster/server.go` 补确定性排序规格（`sort spec`），`pkg/sql/orderlimit.go` 同步下发；覆盖 DECIMAL 列的排序 + 分页组合（`db_v214w6_decimal_orderlimit_test.go`），新增 `v214w6_sort_spec_test.go`。
+- **W5 `DESCRIBE` / `SHOW [FULL] COLUMNS|FIELDS`（2026-12-03，提交 `368dacb`）**：新增 `DescribeStmt`，支持 `DESCRIBE`/`DESC`/`EXPLAIN <table>` 与 `SHOW [FULL] COLUMNS|FIELDS FROM|IN`；`execDescribe` 与 `information_schema.columns` 口径对齐；顺带修复 `ALTER ... MODIFY` 丢失类型参数的问题；新增 `ddl_w5_describe_test.go`，限制清单补 §1.13。
+- **W4 内建标量函数族（2026-12-03，提交 `b11db88`）**：新增 `pkg/sql/scalar_func.go`（681 行），补齐数值（`ABS`/`CEIL`/`FLOOR`/`ROUND`/`MOD`/`POWER`）、字符串（`CONCAT`/`SUBSTR`/`LENGTH`/`CHAR_LENGTH`/`UPPER`/`LOWER`/`TRIM`/`LTRIM`/`RTRIM`/`REPLACE`）、空值（`COALESCE`/`IFNULL`/`NULLIF`）、时间（`NOW`/`CURDATE`）、类型转换（`CAST`，含 `parseCastExpr`）与会话信息（`DATABASE`/`CONNECTION_ID`）六族；`session_func.go` 与 `session.go` 补连接 ID 分配。**此函数表即 W15-1 用户函数求值优先级的「内建」一侧**。
+- **W1 列类型别名白名单与统一类型解析（2026-12-02，提交 `ef3d864`）**：`parser.go` 重写列类型解析，统一走白名单（`INT`/`INTEGER`/`VARCHAR`/`TEXT`/`BLOB`/`DATE`/`DECIMAL`/`TIMESTAMP`），别名归一到同一内部类型；新增 `ddl_w1_type_test.go`。
+
+## v2.1.3 (2026-12-02)
+
+> 本段覆盖 W2、W3 及其 HAVING / CASE WHEN 跟进。这两项是后续 W13-1（用户变量）、W14-2（按库寻址）的前置基础。
+
+- **W3 `HAVING` / `CASE WHEN` 条件树跟进（2026-12-02，提交 `8f640a1`）**：抽出通用条件树递归下降解析器 `parseCondTree(leaf)`，`WHERE`/`HAVING`/`CASE WHEN` 共用；`HAVING` 三处过滤（全局聚合、`GROUP BY`、无聚合行过滤）改走条件树，纯 `AND` 仍走历史短路循环与顺序（零回归）；无聚合场景的聚合调用检查提前到过滤前一次性扫描叶子快照，报错口径不变；`CASE WHEN` 分支条件复用 `matchWhereRelCached`。新增 `cond_tree_w3_having_case_test.go`。**语义差异显式记录**：`HAVING`/`CASE WHEN` 的 `NOT` 为二值语义，`WHERE` 的 `NOT` 为三值语义（见 KNOWN_LIMITATIONS §1.10）。
+- **W3 `WHERE` 条件表达式树（2026-12-02，提交 `ceb18e6`）**：新增 `CondNode`（`AND`/`OR`/`NOT`/leaf）与三值真值求值；`Where` 保留 `Conds` 叶子快照服务平面 `AND` 快路径，`Root` 持有条件树；parser 改递归下降，优先级 `NOT > AND > OR`，支持括号分组、`IS [NOT] NULL`、前缀 `NOT`、`NOT IN`/`NOT LIKE`/`NOT BETWEEN`（`BETWEEN` 自行消费内部 `AND`）；执行器 `matchWhere`/`matchWhereRelCached` 非平面条件转树求值，三值逻辑只放行 `TRUE`；优化器 `pkCondPlan`/`indexLookup`/`estimateAccess`/`accessOf`/`hasAdvancedSelect` 在非平面条件上回落全表扫描 + 树求值；视图 `CHECK OPTION` 深拷贝后重绑树叶子，物化视图增量刷新把主键谓词并为 `AND` 节点；`information_schema` 对 `OR`/`NOT` 显式拒绝而非静默按 `AND` 求值。新增 `cond_tree_w3_test.go`，覆盖 `TC-QRY-101/102/103/104`。
+- **W2 列级约束（2026-12-02，提交 `7bd7cae`）**：`CREATE TABLE` 列定义支持 `AUTO_INCREMENT`、列级 `UNIQUE`、`DEFAULT`（含 `CURRENT_TIMESTAMP`）；`executor.go` 补隐式填充判定 `tableHasImplicitFill` 与默认值解析 `resolveDefaultValue`；唯一索引由列级约束自动生成（`appendColumnUniqueIndexes`）；`SHOW CREATE TABLE` 与 `information_schema` 同步回显（`buildCreateTableSQL`/`buildInfoSchemaRows`/`infoSchemaDefaultText`）；新增 `constraint_w2_test.go` 五组用例。
+
+## v2.1.2 (2026-12-02)
 
 > **版本口径（2026-12-02）**：本段内容统一定版为 **v2.1.2** 发布内容。`v2.1.1` **未单独发版**——其唯一内容项（D1-R 周期性 catalog 全局对齐）与 D1-R-1 删除墓碑、D1-R-2 入向目录拉取同批交付，因此不拆出 v2.1.1 条目，段内 `v2.1.1` 标注仅表示"该项原定随 v2.1.1 交付"的历史归属。发版时本段整体转为 `## v2.1.2`，不再保留 Unreleased 第二个未发布版本。
 

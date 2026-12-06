@@ -1,10 +1,10 @@
 # OpenXDB Known Limitations
 
-版本：v2.1.2（2026-12-02）
+版本：v2.3.0（2026-12-06）
 
 > 测试用例 ID 与本文限制条目的对应关系见 **第 7 章「测试用例 ID 映射索引」**：回归套件报出的每条 KNOWN 都能查到它命中的是哪一节限制，便于判断"某条限制是否该改了口径"。
 
-本文档列出 OpenXDB v2.1.2 的已知限制与边界。每条目给出限制描述、影响与建议，帮助用户在选型、部署与使用时做出合理判断。详细功能范围请以 [docs/product_manual_zh.md](docs/product_manual_zh.md)（第 4 章 SQL 参考）与设计文档 docs/ 为准。
+本文档列出 OpenXDB v2.3.0 的已知限制与边界。每条目给出限制描述、影响与建议，帮助用户在选型、部署与使用时做出合理判断。详细功能范围请以 [docs/product_manual_zh.md](docs/product_manual_zh.md)（第 4 章 SQL 参考）与设计文档 docs/ 为准。
 
 ---
 
@@ -36,12 +36,18 @@
 - **建议**：业务逻辑优先在应用层实现；确需数据库内逻辑时，使用文档内已支持的 CREATE PROCEDURE / TRIGGER 语法子集；异常处理建议把 `EXIT HANDLER` 放在过程顶层做统一兜底，`CONTINUE HANDLER` 限定在需要跳过失败的语句附近，需读取错误详情时在处理器体内首条语句使用 `GET DIAGNOSTICS`；触发器若需改写待写入值，把赋值逻辑集中在 `BEFORE` 触发器内，`AFTER` 触发器只做观测与落痕，并用 `FOLLOWS` 显式声明有先后依赖的触发器，避免依赖隐式创建顺序。
 - **v2.2.0 W10 补充（用户函数与入参类型）**：`CREATE FUNCTION <name>([[IN|OUT|INOUT] <p>] <type>) RETURNS <type> <body>`、`DROP FUNCTION [IF EXISTS]`、`SHOW FUNCTION STATUS [LIKE]` 已接入（`TC-FUN-113`；`OR REPLACE` 不适用于函数，见 §1.8）。函数与存储过程共用同一目录（`m:procedures`），以 `ProcedureMeta.IsFunction` / `Returns` 区分并做同名互斥；函数体只校验非空且含 `RETURN`，**不做返回表达式求值，也不支持在 SQL 表达式中调用用户函数**（`SELECT myfunc(1)` 仍按未知函数报错），`CALL` 一个函数会报 `name refers to a function, not a procedure`，`SHOW PROCEDURE STATUS` 会跳过函数条目，`SHOW CREATE FUNCTION` 未实现（提示改用 `SHOW FUNCTION STATUS`）。入参类型统一走 `parseRoutineParamType`：接受 `VARCHAR(n)` / `CHAR(n)` / `CHARACTER VARYING(n)` / `DECIMAL(p,s)` 并归一到 `INT` / `TEXT` / `DECIMAL` 之一（`TC-PROC-102`），长度与精度修饰被丢弃、不参与校验，`IN` / `OUT` / `INOUT` 语义不变。
 
+- **v2.3.0 W15 补充（用户函数表达式调用、`NEW.<col>` 算术、`SHOW CREATE FUNCTION`）**：用户函数自 W15-1 起可在**任意表达式位置**调用（`SELECT myfunc(1)`、`WHERE`、`INSERT ... VALUES`），求值优先级为「内建标量/JSON 函数 → `m:procedures` 函数目录」；函数体支持单语句 `RETURN <expr>`，或 `BEGIN...END` 体内只含一条 `RETURN`；参数个数不符、函数体引用非形参列、函数不存在三类错误均给明确定义。W15-2 起触发器体与 `INSERT ... VALUES` 支持 `NEW.<col>` 参与算术与标量函数（`SET NEW.v = NEW.v + 100`、`VALUES(NEW.id + 1, ...)`），裸列引用仍被拒绝。W15-4 起 `SHOW CREATE FUNCTION` 可用（6 列，对齐 MySQL 8.0）。
+- **W15 边界**：`CREATE OR REPLACE FUNCTION` **不支持**，须用标准 `CREATE FUNCTION`（`OR REPLACE` 仅视图可用，见 §1.8）；多语句/流程控制函数体在表达式上下文报明确不支持（`unsupported function body`），函数体只允许一条 `RETURN`；函数体解析结果按「体 + 参数名」缓存，自引用与互递归由 128 层嵌套守卫（`userFuncMaxDepth`）拦截，该守卫为进程级计数，极端并发下报错时机可能提前；函数目录每次调用读 `m:procedures`，高频表达式场景有额外读放大；`RowExprs` 仅覆盖 `INSERT ... VALUES`，`INSERT ... SELECT` 与 `UPDATE SET col = <expr>` 不走该路径；`SHOW CREATE FUNCTION` 的 `sql_mode` 列固定空串。
+
 ### 1.4 行协议与类型精度
 
 - **限制描述**：行协议单元格边界自 v1.5.0 起已消除 NULL/空串二义：NULL 渲染为 `\N` 字面量、空字符串渲染为空单元格；单元格内换行/回车/反斜杠由服务端转义为 `\n` / `\r` / `\\` 并在驱动端解码还原，文本参数通过 `E'...'` 转义字符串字面量发送（详见 docs/T19_client_drivers.md §2.2/§5）。DECIMAL 自 v1.12.0 起支持按列声明 scale 的可配置精度：内部值对象携带小数位（DS）字段，跨 scale 比较/舍入按对齐规则处理，行协议与 JSON 导出按声明 scale 保留小数位，不再强制 4 位规范化。
 - **影响**：高精度 DECIMAL（>4 位小数）按列精度直接存取，无需整数单位换算；未声明 scale 时沿用默认 4 位；超列 scale 的导入值按拒绝策略处理（宽松模式跳过该行）。
 - **建议**：金融等要求高精度的场景在 DDL 中显式声明 DECIMAL scale（如 `DECIMAL(18,6)`）；文本/NULL/空串语义边界保持不变。
 - **v2.2.0 W10 补充（BLOB 字面量口径）**：`X'...'` / `x'...'` 十六进制字面量已支持（`TC-REG-004`），词法层产出独立的 `tokHexString`（要求长度为偶数且字符落在 `0-9a-fA-F`，否则 `invalid hex literal`；未闭合为 `unterminated hex literal`），字面量层直接构造 `Kind=BLOB` 的值：写 BLOB 列不再走 hex 文本校验、追加零成本；写字符列按原始字节还原（`X'414243'` → `ABC`）。BLOB 值对外仍统一以**大写 hex 文本**承载（协议渲染、CSV / PARQUET 导出、`SELECT` 展示均沿用既有形态），因此 `X'62696e'` 读取结果仍是 `62696E`。**普通字符串字面量写 BLOB 列的语义未变**：按 hex 文本解释（`'0a1b'` → `0A1B`），非法 hex 报 `invalid BLOB hex`——这条与 `TC-REG-003` 要求的「普通字符串按原始字节落库」互斥，见 §7.5，本次不放开。
+
+- **v2.3.0 W13-2 补充（BLOB 普通字符串口径定稿）**：`TC-REG-003` 长期挂 KNOWN 的根因是两条语义互斥——「合法 hex 文本按 hex 解码」与「任意字符串按原始字节落库」。定稿口径：**普通字符串写入 `BLOB` 按 UTF-8 原始字节落库，合法 hex 文本仍按 hex 解释**（兼容 `X''` 与 `--hex-blob`）；内部以大写 hex 文本承载、读回按原始字节还原；输出侧 MySQL 文本与二进制协议、行协议、CSV、JSON、PARQUET 全部同步（`blobValueFromText` / `blobTextSafe` / `Bytes` / `OutputText`）。
+- **BLOB 文本口径边界**：纯文本与 hex 文本无法区分，因此 `'0a1b'` 仍按 hex 解码为 `0A1B`（不按四字节原始字节落库）；需要保证字面量按字节落库时，用 `X'...'` 字面量或含非 hex 字符的普通字符串；二进制载荷在文本协议下回落大写 hex 文本。
 
 ### 1.5 事务保存点（`SAVEPOINT`）语义与 2PC 边界
 
@@ -61,6 +67,9 @@
 - **限制描述**：v1.19.0 落地 8 个 JSON 标量函数——`JSON_VALID`、`JSON_EXTRACT`、`JSON_UNQUOTE`、`JSON_TYPE`、`JSON_LENGTH`、`JSON_OBJECT`、`JSON_ARRAY`、`JSON_SET`（函数名大小写不敏感），可在投影列（含算术与 `AS` 别名组合）、`WHERE` 条件、`UPDATE SET` 赋值、`CASE` 分支及函数实参嵌套位置使用，实参可为列引用、字面量与嵌套函数。路径语法为子集：根 `$`、成员 `.key`、引号成员 `$."key with space"`、数组下标 `[n]`（非负整数），**不支持**通配符 `*` / `[*]`、递归下降 `..`、过滤表达式与负数下标（`$[-1]` 报 `invalid array index`）。`JSON_SET` 为 copy-on-write 深拷贝写入，可替换既有键、追加缺失键、数组末尾追加与根替换，但中间层级已是标量时写入报错（不自动覆盖中间层），数组下标仅允许等于长度处追加（越界报 `out of range`）。非法 JSON 文本报 `invalid JSON text`、非法路径报 `invalid JSON path` 系列错误，**不静默返回 `NULL`**；`JSON_VALID` 例外——对任意（含非法）文本返回 `1` / `0`；`NULL` 实参按 SQL 语义传播为 `NULL`。结果类型仅使用既有 `TEXT` / `INT` / `NULL`：文档类结果（`JSON_EXTRACT` 的对象 / 数组 / 字符串、`JSON_OBJECT`、`JSON_ARRAY`、`JSON_SET`）为紧凑 JSON 文本（分隔符 `", "` / `": "`，字符串值带引号），数值类结果（`JSON_LENGTH`、`JSON_VALID`）为 `INT`，无 `BOOLEAN` / `DOUBLE` 结果类型——`JSON_TYPE` 以文本返回 `OBJECT` / `ARRAY` / `STRING` / `INTEGER` / `DOUBLE` / `BOOLEAN` / `NULL`。自 v2.1.4 W1 起建表侧接受 `JSON` 类型声明（`CREATE TABLE ... j JSON`），但声明归一为 `TEXT` 存储（见 1.12），JSON 文档仍以 `TEXT` 列承载，不做列级 JSON 校验。
 - **影响**：每个函数调用都在执行期对实参文本做一次**完整单遍解析**（`encoding/json` + `UseNumber`，保留数字原始字面量与对象键序，并校验值之后无多余内容），无计划期缓存、无路径预编译、无列级 JSON 索引，因此含 JSON 函数的查询开销与「行数 × 每行文档大小 × 函数调用次数」同阶；同一行内多次引用同一文档会重复解析（如 `JSON_EXTRACT` 与 `JSON_LENGTH` 并列时解析两次）。`JSON_SET` 每次写入完整重建文档并深拷贝，超大文档的更新成本随文档体积线性增长，`UPDATE` 逐行调用时按影响行数放大。`JSON_EXTRACT` 结果为文本，字符串值带引号（如 `"alice"`），与普通字符串列比较需先 `JSON_UNQUOTE`——`JSON_EXTRACT(doc, '$.name') = 'alice'` 为假，`JSON_UNQUOTE(JSON_EXTRACT(doc, '$.name')) = 'alice'` 为真；多路径并列时输出 JSON 数组（缺失路径以 `null` 占位），而非按首路径短路。文档合法性仅在实际求值时校验，`WHERE` 中未加 `JSON_VALID` 守卫时，遇到非 JSON 文本的行会直接报错中断整条查询（与 MySQL 行为一致），扫描顺序靠前的坏数据优先暴露。
 - **建议**：写入时用 `JSON_VALID` 做约束性校验（或应用层前置校验）；查询时对可能含脏数据的列显式加 `JSON_VALID(doc) = 1` 谓词限定后再取值，避免单行坏数据中断整条查询。需要按 JSON 字段做等值 / 范围过滤时，先 `JSON_UNQUOTE(JSON_EXTRACT(...))` 归一为文本再比较，或将该字段在写入时冗余为独立列并建索引（当前无 JSON 函数索引，无法索引下推过滤 JSON 路径）。大文档（数百 KB 以上）避免在逐行 `UPDATE` 中反复 `JSON_SET`，改为整篇替换一次写入，或把高频访问的键拆为独立列；单行内多路径取值优先用 `JSON_EXTRACT(doc, '$.a', '$.b')` 一次调用替代多次单路径调用，减少重复解析。
+
+- **v2.3.0 W15-3 补充（JSON 路径通配）**：读路径支持通配与递归——`.*` / `[*]` 取全部成员或元素、`**` 与 `..` 做递归下降、负索引 `[-n]` 与 `[last]` 从尾部取值；含通配的路径回传 JSON 数组，普通路径语义不变；`[-0]` 按非法下标报错。
+- **JSON 通配边界**：写入路径（`JSON_SET` 等）对含通配/递归的路径一律报 `wildcard path is read-only`，只支持单键路径；尾部索引越界报 `out of range`；递归下降不保证去重顺序稳定，多值结果的顺序按文档内遍历序给出，不宜作为排序依据。
 
 ### 1.8 可更新视图边界
 
@@ -130,6 +139,17 @@
 - **限制描述**：v2.2.0 W7 起 `ORDER BY` 从「仅接裸列名」升级为「接任意标量表达式」，并支持多键：`OrderBy` 新增 `Expr *Expr`，`SelectStmt` 新增 `OrderBys []OrderBy`。解析侧新增 `parseOrderByItem()`——先按裸列引用尝试，若后继 token 不属于 `, EOF ; ) ASC DESC LIMIT OFFSET FOR UNION` 则回退并按 `parseExpr()` 解析表达式，因此 `sal*2`、`age % 10`、`sal-age`、标量函数调用、`CASE WHEN` 等写法均可用。执行侧新增 `pkg/sql/order_expr.go`：`sortRowsByOrderKeys` 预计算每行排序键后 `sort.SliceStable` 多键稳定排序，`orderRowsByItems`（Rel 路径）/ `orderMetaRows`（旧单表、meta 路径）统一入口，`sortGroupResult` 支持表达式键 / 分组键 / 输出列三类聚合排序键，`finishSelect` / `finishRel` 均已改接多键。索引有序快路径、单列索引快路径、`DISTINCT` 相邻去重、分布式排序 / Top 下推均在 `pkg/sql/order_index_fastpath.go` 加 `Expr != nil` 守卫，表达式项一律不走索引有序假设。v2.2.0 W8 起 `ORDER BY` 允许直接书写聚合函数——`ORDER BY SUM(sal)`、`ORDER BY COUNT(*)`、`ORDER BY SUM(sal)*2`、聚合键与普通列键混排多键均可，解析侧不再走 `parseColumnRef()` 的聚合守卫，而是把聚合节点原样挂进 `OrderBy.Expr` 交由执行侧求值。无 `GROUP BY` 的语义按「隐式单组」处理：`SELECT` 列表含聚合、`ORDER BY` 含聚合时按全表单组求值（`SELECT SUM(sal) FROM t ORDER BY COUNT(*)` 正常返回 1 行）；`SELECT` 列表不含聚合却在 `ORDER BY` 使用聚合（`SELECT name FROM t ORDER BY SUM(sal)`）按 SQL 语义非法，返回 `aggregate function in ORDER BY requires GROUP BY`，不再退化成 `unsupported JSON function` 之类实现细节报错。源码见 `pkg/sql/order_expr.go` 的 `exprHasAggFunc` / `orderByHasAggFunc` / `selectListHasAgg` / `dropAggOrderByItems`，守卫插在 `execSelectRel` 入口。仍未覆盖：`information_schema` 虚拟表上的表达式 `ORDER BY` 显式报错；按序号 / 别名定位输出列的 `ORDER BY 1` 形式未单独适配；表达式排序不能下推到 region（见 §1.16 的 `SortSpec` 仅带列 `Kind` / `Scale`）。
 - **影响**：表达式排序键在**每行求值一次后缓存**，比较阶段不再重复求值（`sort.SliceStable` 比较器只比已算好的键），因此代价是「行数 × 表达式数量」一次求值 + `n log n` 次键比较，与表达式复杂度同阶。排序键求值出错立即返回错误（不再静默退化为物理序）。表达式项使索引有序性、`DISTINCT` 相邻去重、分布式排序下推全部失效——这类查询退化为在 coordinator 侧全量取回并内存排序，大结果集会显著增加内存与网络开销；`LIMIT` 仍能在排序后截断，但无法像索引有序路径那样提前停止扫描。多键排序为稳定排序，等键行的相对顺序保持输入物理序。聚合结果集的表达式键另有一处实现约束：排序键按「分组结果原始行下标」预计算，比较器必须经下标序列还原原始行再比较（`sortGroupResult` 现按 `idx` 序列排序后重排 `res.Rows`）；若直接用切片位置索引预计算表，首次交换后键序与行内容即错位，表现为静默乱序（2026-12-03 真机 v1.5 首轮回归的 `TC-QRY-113` 即此因，已修复并补 `TestV220W7OrderByExprAggPerm` 回归）。
 - **建议**：能用裸列表达的排序保持裸列（继续命中索引有序与分布式排序下推）；表达式排序尽量配合强选择性 `WHERE` 把参与排序的行数压下来，或在应用层排序；小结果集上的复杂表达式排序可直接使用，大表上优先考虑把表达式结果冗余为独立列再排序（当前不支持表达式索引）；多键排序请把区分度最高的键放在最前面，减少后续键比较次数。
+
+### 1.19 用户变量会话语义边界
+
+- **语义口径（v2.3.0 W13-1 起）**：用户变量（`@v`）按连接隔离，跨连接不可见；未设置的变量在表达式里读取报 `user variable not set`（`TC-SES-101` / `TC-PROC-114` 已按此口径转 FAIL 断言）；变量名大小写不敏感（键统一补 `@` 前缀并转小写）；`SET @v = <小数/指数>` 保真，整数落 `INT`、小数落 `DECIMAL`，不再被整数解析吞成 `0`；`SELECT @a + 1` 等表达式可正常求值（`execSelect` 入口统一 `resolveSelectColumnVars`）。
+- **边界**：用户变量只存在于连接生命周期内，断连即丢，无持久化与跨节点同步（写转发不携带会话变量）；`SHOW` 类语句没有用户变量回显段（无 `SHOW VARIABLES` 用户变量区）；`PREPARE` 实参按调用时取值，不做绑定期捕获；变量值类型仅覆盖 `INT` / `DECIMAL` / `TEXT` / `BLOB` / `NULL`，无独立的时间类型变量。
+
+### 1.20 按库寻址残留（跨库同名对象）
+
+- **已覆盖（v2.3.0 W14-2 起）**：`SELECT` 主路径与派生查询路径（排序 / 分布式 JOIN / 半连接 / 子查询路由）统一按 `(库, 表)` 寻址（`pkg/sql/db_addr.go`）；`SHOW INDEX` / `SHOW CREATE TABLE` / `EXPLAIN` 同步按库解析；外键新增 `RefDB` 字段，支持 `REFERENCES db.tbl`，`DROP TABLE` / `DROP DATABASE` 会联动解绑跨库外键（`unbindForeignKeysTo`）。
+- **仍存在的边界**：`ViewMeta` 没有库字段，视图仍是**全局名空间**——不同库不能建同名视图，`CREATE VIEW` 判重与 `DROP VIEW` 也按全局名匹配；`trigger.go`、`matview*.go`、`csv.go`、`mysqldump_import.go`、`sharding.go` 中仍有以裸表名调用 `findTable` 的路径，在「会话库与表所属库不一致且库内无同名表」的组合下仍可能命中他库同名表。
+- **建议**：多库场景下为同名表显式加库前缀（`db.tbl`）并避免跨库同名视图；涉及触发器 / 物化视图 / CSV 导入 / 逻辑分片的功能，保持会话库与目标表所属库一致。
 
 ## 2. 性能边界
 
@@ -296,10 +316,24 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 - **唯一索引重复校验（TC-ERR-002）**：源码复核与独立探针均显示校验生效——`CREATE UNIQUE INDEX` 与列级 `UNIQUE` 两条路径在插入重复值、更新为重复值、存量重复建索引三种情形下都报 `duplicate unique key`；2026-12-03 又在 v2.1.4 真机（192.168.100.201:3307）按套件语句序列重放，空表建索引 / 带数据建索引、`ADD COLUMN INT`、`ADD COLUMN VARCHAR(n)`、`ADD`+`DROP COLUMN`、建视图与物化视图、建删触发器前后 6 个时点全部拒绝成功。但套件 v1.4 在 `sx_emp` 上下文执行同一语句仍返回成功（判 `DEFECT`），两者矛盾说明套件侧存在上下文残留或时序因素，须在独立库冷启动条件下专项复核后再定关闭或转缺陷。
 - **`SHOW AUDITLOG LIMIT n`**：该语句未接入 parser，`Limit <= 0` 表示"全部"的口径保留——属 SHOW 类语句的条数上限，非 SELECT 的 `LIMIT` 分页语义，不在本轮范围。
 
+### 6.3 v2.3.0 清账（§6.2 各项处置结论）
+
+> 依据：`openxdb_test_suite_v1.13.sh` 于 2026-12-06 在 192.168.100.201 / 202 / 203 三节点串行实测（分别以 leader 与非 leader 角色），均为 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`；二进制 `md5 dc2a4b41ad4beaabd882fa963b22e821`，三节点一致。
+
+| §6.2 条目 | 处置 | 依据 |
+| --- | --- | --- |
+| 派生查询路径的库解析 | **已修复** | W14-2（`f16fbf2`）统一为按 `(库, 表)` 寻址，残留边界见 §1.20 |
+| 跨库外键（`DROP TABLE` 只解绑同库子表） | **已修复** | W14-2（`f16fbf2`）外键新增 `RefDB`，`DROP TABLE` / `DROP DATABASE` 联动解绑跨库引用 |
+| 唯一索引重复校验（`TC-ERR-002`） | **已修复并转 PASS** | W12（`e27baab`）修 `EncodeIndexKey2` 尾部 `p` 导致的小写索引值落在扫描范围外、`nextTableID` 复用造成的残留索引键撞名；W12-FIX（`ade7640`）修事务内同 key 写后 Delete 恒胜；W14-3（`b6b6dc1`）修 2PC 批次按 key 折叠。v1.13 三节点该用例全 PASS、`DEFECT=0` |
+| `SHOW AUDITLOG LIMIT n` 未接入 parser | **已实现** | W15-5（`6e23734`）接入 `SHOW AUDITLOG [LIMIT n]`，`Limit <= 0` 仍表示"全部"（SHOW 类条数上限，非 SELECT 分页语义） |
+| 非 leader 节点写转发可见性（`TC-TRIG-004` / `008` / `112`、`TC-TXN-006` / `102`） | **已修复并转 PASS** | W14（`b6b6dc1`）三条根因：非 owner 节点事务内 DML 只落 `Session.pendingRemote` 导致远端 region 读不到、autocommit 语句内触发器跨 region 写挂 `pendingRemote` 导致外层 ops 丢弃、UPDATE 非索引列时新旧索引键相同导致 `WriteBatch` 中 Delete 恒胜。v1.13 在 202 / 203 上同步全绿 |
+
+> 遗留观察项（不计入 KNOWN / DEFECT）：v1.13 复测发现 follower 上连续跑套件时仍会出现 `corrupted row` / `duplicate primary key` 的间歇失败，根因是复制未静默（节点间需等待 ≥180 秒），属测试编排而非功能缺口；建议后续在套件内内置"复制静默探测 + 就绪等待"，替代人工等待。
+
 ## 7. 测试用例 ID 映射索引
 
-> 当前口径：`openxdb_test_suite.sh`（套件版本 v1.7）于 2026-12-04 对 v2.2.0 W9 实测，主口径取 192.168.100.201（`OX_HOST=192.168.100.201 OX_PORT=3307`）：`TOTAL PASS=166 FAIL=0 KNOWN(未实现)=10 DEFECT(缺陷)=1`（共 177 行；日志 `oxsuite_w9a.log`）。同轮在 192.168.100.202 / 192.168.100.203 上执行同一套件得到 `PASS=163 FAIL=3`（`oxsuite_w9b.log` / `oxsuite_w9c.log`），失败固定为 `TC-TRIG-004` / `TC-TRIG-008` / `TC-TXN-006`，属非 leader 节点的写转发边界，见本节 W9 段。
-> 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）；v2.1.4 为 `PASS=149 FAIL=0 KNOWN=13 DEFECT=1`（`oxsuite_20261203_v14b.log`）；v2.2.0 W7 为 `PASS=157 FAIL=0 KNOWN=12 DEFECT=1`（`oxsuite_194830_v15g.log`）。v2.1.3 / v2.1.4 / v2.2.0 各工作包落地后条目陆续转 PASS，已实现的 30 条已从下表移出，下表只保留仍未实现的 11 条。
+> 当前口径：`openxdb_test_suite_v1.13.sh`（套件版本 v1.13，共 268 条断言）于 2026-12-06 对 v2.3.0 实测，**三节点串行全绿**：192.168.100.201（leader）、192.168.100.202、192.168.100.203 均为 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`（日志 `suite_201.log` / `suite_202.log` / `suite_203.log`）；二进制 `md5 dc2a4b41ad4beaabd882fa963b22e821`，三节点一致，旧二进制备份 `/usr/local/bin/openxdb.bak.pre_w15`。跑前统一 `SET auto_balance=off` / `SET auto_balance_interval=3600`（执行器进程级配置），跑完恢复 `on` / `3`；follower 上跑套件须等复制静默 ≥180 秒，否则会出现 `corrupted row` / `duplicate primary key` 的间歇失败。原地保留历史说明：v1.10 至 v1.13 各轮的中间口径见本节各工作包段落与 §7.6 末尾全量口径表。
+> 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）；v2.1.4 为 `PASS=149 FAIL=0 KNOWN=13 DEFECT=1`（`oxsuite_20261203_v14b.log`）；v2.2.0 W7 为 `PASS=157 FAIL=0 KNOWN=12 DEFECT=1`（`oxsuite_194830_v15g.log`）；v2.2.0 W9 为 `PASS=166 FAIL=0 KNOWN=10 DEFECT=1`（`oxsuite_w9a.log`）；v2.3.0 W13-1 为 `PASS=200 FAIL=0 KNOWN=1 DEFECT=0`（`TC-SES-101` 转正）；v2.3.0 W13-2 为 `PASS=205 FAIL=0 KNOWN=0 DEFECT=0`（`TC-REG-003` 转正）；v2.3.0 W14 为 `PASS=193 FAIL=0 KNOWN=2 DEFECT=0`（v1.10 口径，非 leader 五条写转发用例转 PASS）；v2.3.0 W15 为 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`（v1.13）。v2.1.3 / v2.1.4 / v2.2.0 / v2.3.0 各工作包落地后条目陆续转 PASS，已实现的 42 条 KNOWN 已全部从下表移出。
 >
 > v2.2.0 W10 口径（2026-12-04，本地）：`TC-VIEW-101`、`TC-FUN-113`、`TC-PROC-102`、`TC-TXN-101`、`TC-REG-004` 五项已在源码侧实现，本地 `go build ./...`、`go vet ./...`、`go test ./pkg/sql/ -count=1` 全绿，本节对应行已删除；`TC-REG-003` 因与既有 BLOB hex 口径语义互斥单独保留（见 §7.5）。真机套件 v1.8 升级与三节点回归在 W10 收尾时执行，届时同步上表统计。
 > v2.2.0 W10 口径（2026-12-04，真机三节点）：套件升级为 v1.8（`/root/openxdb_test_suite_v1.8.sh`，三节点同文件），5 条 KNOWN 转正并新增 16 条正向断言（`TC-VIEW-102`、`TC-FUN-114` / `115`、`TC-PROC-108` / `109` / `110`、`TC-TXN-102` / `103`、`TC-REG-007` / `008` / `009` 及上述转正项本身）。三节点滚动替换到 W10 构建产物（`md5 21f771580f7de61645985128dfcaf675`，三节点一致，旧二进制备份 `/usr/local/bin/openxdb.bak_v220w10`）后实测：201（leader）`PASS=182 FAIL=0 KNOWN=5 DEFECT=1`（`oxsuite_w10a2.log`）；202 `PASS=179 FAIL=3`（`oxsuite_w10b3.log`）；203 连续两次 `PASS=178 FAIL=4`（`oxsuite_w10c_r1.log` / `oxsuite_w10c_r2.log`）。202 / 203 失败仍固定为 `TC-TRIG-004` / `TC-TRIG-008` / `TC-TXN-006` 三条非 leader 写转发边界，203 另含 `TC-TXN-102`（W10 新增的 `START TRANSACTION` read-your-writes，与 `TC-TXN-006` 同源，202 上通过、203 上稳定失败，属同一节点角色差异而非 W10 回归，未改套件口径）。统计差额 182 - 16 = 166 与 v1.7 主口径完全对齐。
@@ -346,12 +380,12 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 > v2.1.4 W6 落地状态（2026-12-03）：`TC-PROC-105`（`SHOW PROCEDURE STATUS`）已实现，实现见 `pkg/sql/show_status.go`（`execShowProcedureStatus`）、解析见 `pkg/sql/parser.go`，用例见 `pkg/sql/show_status_w6_test.go`，能力边界见 §1.15。
 
-### 7.5 M10 / M12 会话与兼容性（2 条）
+### 7.5 M10 / M12 会话与兼容性（0 条）
 
-| 用例 ID | 用例 | 对应条目 | 计划版本 | 工作包 |
-| --- | --- | --- | --- | --- |
-| TC-SES-101 | 跨连接用户变量不可见（用户变量为连接内私有） | 1.1 / 5 | v2.2.0 | W9 |
-| TC-REG-003 | `BLOB` 普通字符串写入（字面量到 `BLOB` 的隐式转换缺失） | 1.4 | 待定 | — |
+`TC-SES-101` 已随 v2.3.0 W13-1 转正、`TC-REG-003` 已随 v2.3.0 W13-2 转正（2026-12-06），本节 0 条。
+
+> v2.3.0 W13-1 落地状态（2026-12-06）：`TC-SES-101`（用户变量会话级隔离）已实现并移出 KNOWN 清单——用户变量键归一化（补 `@` 前缀、转小写，大小写不敏感），`SET @v = 小数/指数` 保真（整数落 `INT`、小数落 `DECIMAL`，不再被 `ParseInt` 吞成 `0`），`SELECT @a + 1` 走 `parseExpr`，`execSelect` 入口统一 `resolveSelectColumnVars`；新增 `w131_user_var_test.go` 五组用例；真机三节点 v1.11 回归 `PASS=200 FAIL=0 KNOWN=1 DEFECT=0`，`TC-SES-101` 由 `known_err` 升级为正经断言（跨连接必须报 `user variable not set`）。能力边界见 §1.19。
+> v2.3.0 W13-2 落地状态（2026-12-06）：`TC-REG-003`（`BLOB` 普通字符串写入）已实现并移出 KNOWN 清单——普通字符串按 UTF-8 原始字节落库，合法 hex 文本仍按 hex 解释，输出层（MySQL 文本/二进制协议、行协议、CSV、JSON、PARQUET）按原始字节还原（`blobValueFromText` / `blobTextSafe` / `Bytes` / `OutputText`）；真机三节点 v1.12 回归 `PASS=205 FAIL=0 KNOWN=0 DEFECT=0`，本节 KNOWN 清零。能力边界见 §1.4 的 W13-2 补充。
 
 > v2.2.0 W10 落地状态（2026-12-04）：`TC-REG-004`（`X''` 十六进制字面量）已实现并移出 KNOWN 清单——词法层新增独立 token `tokHexString`（校验长度为偶数、字符落在 `0-9a-fA-F`，否则报 `invalid hex literal`；未闭合报 `unterminated hex literal`），字面量层直接产出 `Kind=BLOB` 的值，因此 BLOB 列无需经过 hex 文本校验即可落字节，写入字符列时按原始字节还原（`X'414243'` → `ABC`），读取/导出仍以大写 hex 文本承载，与既有 BLOB 表示一致（边界见 §1.4）。本地用例见 `pkg/sql/reg_blob_v220_test.go`。
 > `TC-REG-003` 仍保留：本次核查确认它与既有 BLOB 口径**语义互斥**——BLOB 列现接受「合法 hex 文本」并按 hex 解码（`'0a1b'` → `0A1B`，P1 类型用例、PARQUET 导出、物化视图均依赖该口径），而 `TC-REG-003` 要求「任意普通字符串按原始字节落库」（`'bin'` → `62696E`），两者对同一字面量给出不同字节；同时既有断言要求 `'xyz'` 必须报 `invalid BLOB hex`，与「普通字符串一律当字节」直接冲突。要转正需先定口径（对齐 MySQL 原文存储 / 保留 hex 扩展），并同步改协议渲染、CSV/PARQUET 导出与 §1.4 描述，属语义变更而非语法补齐，故不在 W10 内处理。
@@ -362,15 +396,18 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 
 | 用例 ID | 现象 | 对应条目 | 处置 |
 | --- | --- | --- | --- |
-| TC-ERR-002 | 唯一索引未拦截重复值 | 6.2 | **待复核，暂不转 PASS**：套件 v1.4 实测仍报 `DEFECT`（`INSERT INTO sx_emp(id,name) VALUES(501,'alice')` 返回成功）。但 2026-12-03 手工按协议路径重放**不复现**：建 `CREATE UNIQUE INDEX` 后插入重复 `name` 均被正确拒绝（`duplicate unique key`），已覆盖空表建索引 / 带数据建索引、`ADD COLUMN INT`、`ADD COLUMN VARCHAR(n)`、`ADD`+`DROP COLUMN`、建视图与物化视图、建/删触发器前后共 6 个时点，全部 rc=1（探针 `probe_uq.sh` / `probe_alter_uq.sh` / `probe_uq2.sh` / `probe_replay.sh`）。倾向套件上下文残留或时序问题，需在独立库冷启动下专项复核；复核前不按已修复处理，也不回勾为 PASS |
+| TC-ERR-002 | 唯一索引未拦截重复值 | 6.2 | **已修复，转 PASS（v2.3.0）**：真实根因不是校验缺失，而是三条链路问题——W12（`e27baab`）修索引键编码尾部 `p` 导致的小写索引值落在扫描范围外、`nextTableID` 复用造成的残留索引键撞名；W12-FIX（`ade7640`）修事务内同 key 后写被 Delete 恒胜；W14-3（`b6b6dc1`）修 2PC 批次按 key 折叠。套件 v1.13 三节点该用例全 PASS、`DEFECT=0`。此前"套件仍报成功"的取证细节见本节末历史备注 |
 | TC-MDB-003 | 不同库可建同名表被判 FAIL | 6.1 | v2.1.2 已修复，属套件断言滞后；套件 v1.1 起转 PASS |
 | TC-MDB-004 | 新库内 `SHOW TABLES` 为空被判 FAIL | 6.1 | 同上，套件 v1.1 起转 PASS |
 | TC-DML-022 | 跨节点 `ORDER BY sal DESC LIMIT 1 OFFSET 1` 返回第二物理行 | 1.16 | v2.1.4 W6 已修复：根因为 `SortSpec` 漏传 `DECIMAL` 列 `Scale`，远端排序键解析失败后被比较函数吞错、排序退化为物理键序；现改为键预解析 + 解析失败 fail-fast（`pkg/cluster/server.go` 的 `sortRowsBySpec` / `sortKeyLess`），并用 `pkg/db/db_v214w6_decimal_orderlimit_test.go`（三 region 跨节点）与 `pkg/cluster/v214w6_sort_spec_test.go` 覆盖，口径见 §1.16；套件 v1.2 起转 PASS |
 | TC-ERR-007 | `CREATE TABLE sx_bad(c BIGINT)` 被判"应报错" | 1.12 | v2.1.4 W1 起 `BIGINT` 属合法类型别名，该断言已过期；套件 v1.2 改为以非法类型名（`FOO`）验证报错，已转 PASS |
 | — | `DROP TABLE` 后同库重建同名表，偶发 `corrupted row` / `duplicate primary key` | 1.16 / 6.2 | 测试环境观测项（2026-12-03）：脏表残留后重建会命中存储层残留数据，重启节点后恢复；套件 v1.4 已为 DDL 段加 `drop_table` 前置清理，暂按环境问题记录，若稳定复现再升级为缺陷。**W10 复核（2026-12-04）**：套件 v1.8 首次在 201 全量执行时 `FAIL=69`，失败面与上述症状完全一致；三节点逐表 `DROP TABLE IF EXISTS sx_*` 后同一二进制复跑 `FAIL=0`，确认是跨节点残留而非 W10 改动导致，处置仍为"执行前跨节点清理"，不改代码 |
-| — | 非 leader 节点写转发可见性差异：`TC-TRIG-004`、`TC-TRIG-008`、`TC-TRIG-112`（触发器副作用写入审计表后读不到）、`TC-TXN-006`、`TC-TXN-102`（事务内 read-your-writes 读到旧值） | 3 / 1.5 | 2026-12-04（套件 v1.9）复核：5 条仅在 202/203 稳定复现，同一 W11 二进制在 leader 201 全部 PASS；定性为写请求转发 leader 后、本连接读路径未观察到提交结果的一致性窗口，属集群读写可见性而非 SQL 语义缺口。暂不改套件口径、不转 KNOWN，待 §3 分布式边界专项修复（含转发后读己之写保序） |
+| — | 非 leader 节点写转发可见性差异：`TC-TRIG-004`、`TC-TRIG-008`、`TC-TRIG-112`、`TC-TXN-006`、`TC-TXN-102` | 3 / 1.5 | **已修复（v2.3.0 W14，`b6b6dc1`）**：三条根因——非 owner 节点事务内 DML 只落 `Session.pendingRemote` 导致远端 region 读不到己写、autocommit 语句内触发器跨 region 写挂在 `pendingRemote` 上导致外层 ops 被丢弃、UPDATE 非索引列时新旧索引键相同导致 `WriteBatch` 中 Delete 恒胜（改为按 key 折叠写后胜出）；套件 v1.13 在 202 / 203 上同套件全绿，五条用例均转 PASS |
 
-> 全量口径（套件 v1.4）：149 PASS + 13 KNOWN + 1 DEFECT = 163 行；（套件 v1.5，v2.2.0 W7）：157 PASS + 12 KNOWN + 1 DEFECT = 170 行；（套件 v1.6，v2.2.0 W8）：162 PASS + 11 KNOWN + 1 DEFECT = 174 行；（套件 v1.7，v2.2.0 W9）：166 PASS + 10 KNOWN + 1 DEFECT = 177 行；（套件 v1.8，v2.2.0 W10，leader 201）：182 PASS + 5 KNOWN + 1 DEFECT = 188 行；（套件 v1.9，v2.2.0 W11，leader 201）：192 PASS + 2 KNOWN + 1 DEFECT = 195 行，非 leader 202/203 同套件为 187 PASS + 5 FAIL + 2 KNOWN + 1 DEFECT = 195 行（5 条 FAIL 见 §7.6 写转发可见性差异）。其中当前剩余 2 条 KNOWN（`TC-SES-101`、`TC-REG-003`）均为真实功能缺口（语法/语义未实现）；历史 42 条 KNOWN 中 34 条已随 v2.1.3 / v2.1.4 / v2.2.0 各工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
+> 历史备注·TC-ERR-002（2026-12-03 取证，结论已被 v2.3.0 覆盖）：套件 v1.4 实测仍报 `DEFECT`（`INSERT INTO sx_emp(id,name) VALUES(501,'alice')` 返回成功），但手工按协议路径重放**不复现**——建 `CREATE UNIQUE INDEX` 后插入重复 `name` 均被正确拒绝（`duplicate unique key`），已覆盖空表建索引 / 带数据建索引、`ADD COLUMN INT`、`ADD COLUMN VARCHAR(n)`、`ADD`+`DROP COLUMN`、建视图与物化视图、建/删触发器前后共 6 个时点，全部 rc=1（探针 `probe_uq.sh` / `probe_alter_uq.sh` / `probe_uq2.sh` / `probe_replay.sh`）。当时倾向"套件上下文残留或时序问题"，v2.3.0 复核确认真实根因在索引键编码与事务内同 key 折叠（见上表）。
+> 历史备注·非 leader 写转发可见性（2026-12-04 取证，结论已被 v2.3.0 W14 覆盖）：5 条仅在 202/203 稳定复现，同一 W11 二进制在 leader 201 全部 PASS；当时定性为"写请求转发 leader 后、本连接读路径未观察到提交结果的一致性窗口，属集群读写可见性而非 SQL 语义缺口"，处置为"暂不改套件口径、不转 KNOWN，待 §3 分布式边界专项修复"。W14 复核确认为三条具体实现缺陷（`pendingRemote` 未合入远端读视图、触发器跨 region 写被丢弃、`WriteBatch` 折叠次序），非泛化的可见性窗口。
+
+> 全量口径（套件 v1.4）：149 PASS + 13 KNOWN + 1 DEFECT = 163 行；（套件 v1.5，v2.2.0 W7）：157 PASS + 12 KNOWN + 1 DEFECT = 170 行；（套件 v1.6，v2.2.0 W8）：162 PASS + 11 KNOWN + 1 DEFECT = 174 行；（套件 v1.7，v2.2.0 W9）：166 PASS + 10 KNOWN + 1 DEFECT = 177 行；（套件 v1.8，v2.2.0 W10，leader 201）：182 PASS + 5 KNOWN + 1 DEFECT = 188 行；（套件 v1.9，v2.2.0 W11，leader 201）：192 PASS + 2 KNOWN + 1 DEFECT = 195 行，非 leader 202/203 同套件为 187 PASS + 5 FAIL + 2 KNOWN + 1 DEFECT = 195 行（5 条 FAIL 见 §7.6 写转发可见性差异）。（套件 v1.10，v2.3.0 W14）：193 PASS + 2 KNOWN + 0 DEFECT = 195 行；（套件 v1.11，v2.3.0 W13-1）：200 PASS + 1 KNOWN + 0 DEFECT = 201 行；（套件 v1.12，v2.3.0 W13-2）：205 PASS + 0 KNOWN + 0 DEFECT = 205 行；（套件 v1.13，v2.3.0 W15，**三节点一致**）：268 PASS + 0 KNOWN + 0 DEFECT = 268 行，`FAIL=0`。截至 v2.3.0（套件 v1.13）**KNOWN 与 DEFECT 均已清零**，v2.2.0 W11 时残留的最后 2 条 KNOWN（`TC-SES-101`、`TC-REG-003`）已分别在 W13-1、W13-2 转 PASS；历史 42 条 KNOWN 中 42 条已全部随 v2.1.3 / v2.1.4 / v2.2.0 / v2.3.0 各工作包转 PASS，另有 9 条 DDL 属"残留表导致假 KNOWN"（失败原因是 `table already exists` 而非类型不支持），已在套件 v1.4 通过 `drop_table` 前置修正。
 
 ---
 
