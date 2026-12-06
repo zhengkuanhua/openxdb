@@ -273,6 +273,127 @@ func (e *Executor) checkRemoteReady(nodeID string) error {
 // getKVCluster 集群感知点查：定位 region 后，本地直读、远端转发。
 // 与 tx.Get 相同的错误语义（未命中返回 storage.ErrNotFound）。
 // M8 快照隔离：读路径携带 begin_ts，本地/远端均按版本过滤。
+// bufferedReadTxn 可选能力（v2.3.0 W14-1）：事务暴露本连接未提交写的
+// 查询，供跨节点读路径在转发远端 owner 之前做 read-your-writes 判定。
+// 未实现该能力的 Txn 实现按"无缓冲判定"处理（零回归）。
+type bufferedReadTxn interface {
+	BufferedLookup(key []byte) (value []byte, isDelete bool, hit bool)
+}
+
+// bufferedRangeTxn 可选能力（v2.3.0 W14-1）：范围扫描合并 read-your-writes。
+type bufferedRangeTxn interface {
+	BufferedRange(start, end []byte) []txn.BufferedOp
+}
+
+// pendingRemoteLookup 查询本会话暂存、尚未下发 PREPARE 的远端写（v2.3.0
+// W14-1）。写转发模式下事务内 DML 只把远端 region 的 ops 暂存在
+// Session.pendingRemote（COMMIT 时才下发），owner 上无任何未提交状态；
+// 本连接事务内读该 key 若按归属直接转发远端，会读回提交前的旧值。
+func (e *Executor) pendingRemoteLookup(sess *Session, key []byte) ([]byte, bool, bool) {
+	if sess == nil || len(sess.pendingRemote) == 0 {
+		return nil, false, false
+	}
+	for _, ops := range sess.pendingRemote {
+		for i := len(ops) - 1; i >= 0; i-- {
+			if bytes.Equal(ops[i].Key, key) {
+				return ops[i].Value, ops[i].Delete, true
+			}
+		}
+	}
+	return nil, false, false
+}
+
+// pendingRemoteRange 收集本会话暂存的远端写（同一 key 后写胜），只保留落在
+// 给定区间的项，供跨节点范围扫描合并未提交写。
+func (e *Executor) pendingRemoteRange(sess *Session, ranges []storage.KeyRange) []txn.BufferedOp {
+	if sess == nil || len(sess.pendingRemote) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []txn.BufferedOp
+	for _, ops := range sess.pendingRemote {
+		for i := len(ops) - 1; i >= 0; i-- {
+			op := ops[i]
+			if seen[string(op.Key)] {
+				continue
+			}
+			inRange := false
+			for _, r := range ranges {
+				if (len(r.Start) == 0 || bytes.Compare(op.Key, r.Start) >= 0) &&
+					(len(r.End) == 0 || bytes.Compare(op.Key, r.End) < 0) {
+					inRange = true
+					break
+				}
+			}
+			if !inRange {
+				continue
+			}
+			seen[string(op.Key)] = true
+			out = append(out, txn.BufferedOp{Key: op.Key, Value: op.Value, IsDelete: op.Delete})
+		}
+	}
+	return out
+}
+
+// sessBufferedLookup 本会话未提交写视图：优先取未下发的远端写暂存
+// （pendingRemote），再取本地事务缓冲（本机 region 的未提交写）。
+func (e *Executor) sessBufferedLookup(sess *Session, tx txn.Txn, key []byte) ([]byte, bool, bool) {
+	if v, isDel, hit := e.pendingRemoteLookup(sess, key); hit {
+		return v, isDel, true
+	}
+	return e.txBufferedLookup(tx, key)
+}
+
+// txBufferedLookup 查询事务缓冲中该 key 的未提交写；tx 为 nil 或实现方不
+// 提供能力时返回 hit=false。
+func (e *Executor) txBufferedLookup(tx txn.Txn, key []byte) ([]byte, bool, bool) {
+	if tx == nil {
+		return nil, false, false
+	}
+	if b, ok := tx.(bufferedReadTxn); ok {
+		return b.BufferedLookup(key)
+	}
+	return nil, false, false
+}
+
+// mergeBufferedWrites 把本事务未提交写合并进跨节点范围扫描结果（v2.3.0
+// W14-1）：远端 region 的区间扫描在 owner 上执行，看不到只存在于本事务
+// 缓冲的写，需按 key 覆盖（Put）或剔除（Delete），保证事务内读己写。
+// 本地 region 的行已含缓冲语义，重复应用同一操作结果一致（幂等）。
+func (e *Executor) mergeBufferedWrites(sess *Session, tx txn.Txn, ranges []storage.KeyRange, pairs []storage.KVPair) []storage.KVPair {
+	var ops []txn.BufferedOp
+	if br, ok := tx.(bufferedRangeTxn); ok && tx != nil {
+		for _, r := range ranges {
+			ops = append(ops, br.BufferedRange(r.Start, r.End)...)
+		}
+	}
+	// 远端写暂存后应用：同一 key 以会话级暂存的最近一次写为准。
+	ops = append(ops, e.pendingRemoteRange(sess, ranges)...)
+	if len(ops) == 0 {
+		return pairs
+	}
+	merged := make(map[string][]byte, len(pairs)+len(ops))
+	for _, kv := range pairs {
+		merged[string(kv.Key)] = kv.Value
+	}
+	for _, op := range ops {
+		k := string(op.Key)
+		if op.IsDelete {
+			delete(merged, k)
+			continue
+		}
+		merged[k] = op.Value
+	}
+	out := make([]storage.KVPair, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, storage.KVPair{Key: []byte(k), Value: v})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return bytes.Compare(innerOf(out[i].Key), innerOf(out[j].Key)) < 0
+	})
+	return out
+}
+
 func (e *Executor) getKVCluster(sess *Session, tx txn.Txn, key []byte) ([]byte, error) {
 	return e.getKVClusterMode(sess, tx, key, false)
 }
@@ -301,6 +422,17 @@ func (e *Executor) getKVClusterMode(sess *Session, tx txn.Txn, key []byte, stric
 	if e.regionLocal(rid) {
 		e.incLocal()
 		return e.getKVVisible(tx, key, bs)
+	}
+	// v2.3.0 W14-1：写转发模式下事务内 UPDATE/DELETE 只落本事务缓冲（2PC 在
+	// COMMIT 阶段才下发 owner）。此处若按归属直接转发远端，本连接会读回提交
+	// 前的旧值——非 owner 节点事务内读己写稳定失败（TC-TXN-006/102）。命中
+	// 未提交写即以缓冲为准，未命中才走远端 owner。
+	if v, isDel, hit := e.sessBufferedLookup(sess, tx, key); hit {
+		e.incLocal()
+		if isDel {
+			return nil, storage.ErrNotFound
+		}
+		return v, nil
 	}
 	// M6 读 failover：归属节点 down 时先自动重指派，再按新路由转发。
 	// NEW-6：重指派后仍无存活持有者时默认显式报错（不再静默回退本地副本），
@@ -367,6 +499,13 @@ func (e *Executor) mgetKVCluster(sess *Session, tx txn.Txn, keys [][]byte) (map[
 	}
 	var localKeys [][]byte
 	for _, key := range keys {
+		// v2.3.0 W14-1：同点查口径，本事务未提交写优先于远端读取。
+		if v, isDel, hit := e.sessBufferedLookup(sess, tx, key); hit {
+			if !isDel {
+				got[string(key)] = v
+			}
+			continue
+		}
 		rid, _ := sharding.DecodeRegionKey(key)
 		if e.regionLocal(rid) {
 			localKeys = append(localKeys, key)
@@ -467,7 +606,11 @@ func (e *Executor) scanMergedCluster(sess *Session, tx txn.Txn, ranges []storage
 	// v1.19.0：远端区间聚合开关开启时按归属节点合并单次往返（默认关闭，
 	// 关闭走下方 v1.18.0 逐区间独立 QUERY_REQ 路径，行为零回归）。
 	if e.RemoteRangeAgg() {
-		return e.scanMergedClusterAgg(sess, tx, ranges, bs)
+		pairs, aerr := e.scanMergedClusterAgg(sess, tx, ranges, bs)
+		if aerr != nil {
+			return nil, aerr
+		}
+		return e.mergeBufferedWrites(sess, tx, ranges, pairs), nil
 	}
 	var out []storage.KVPair
 	for _, r := range ranges {
@@ -526,7 +669,7 @@ func (e *Executor) scanMergedCluster(sess *Session, tx txn.Txn, ranges []storage
 	sort.SliceStable(out, func(i, j int) bool {
 		return bytes.Compare(innerOf(out[i].Key), innerOf(out[j].Key)) < 0
 	})
-	return out, nil
+	return e.mergeBufferedWrites(sess, tx, ranges, out), nil
 }
 
 // scanMergedClusterAgg 跨 region 远端区间聚合扫描（v1.19.0 remote_range_agg）：

@@ -202,6 +202,32 @@ func versionPuts(batch *storage.WriteBatch, commitTS uint64, ops []TxnOp) {
 	}
 }
 
+// collapseOps 按 key 折叠同一批 ops：后写胜出，同 key 只保留最后一次操作，
+// 各 key 保持首次出现的相对顺序（W14-3）。
+//
+// 之所以必须折叠：storage.WriteBatch 由 Puts / Deletes 两张列表构成，底层
+// xdb_write_batch 先应用全部 Puts、再应用全部 Deletes，因此同 key 同时出现在
+// 两张列表时 Delete 恒胜，与 ops 中的先后顺序无关。UPDATE 一行时会先删旧索引键、
+// 再写新索引键，若更新列不含该索引列则两把键完全相同（Delete+Put 同 key），
+// 折叠前该索引键会在参与者节点被删除，唯一约束随即漏检。
+func collapseOps(ops []TxnOp) []TxnOp {
+	if len(ops) < 2 {
+		return ops
+	}
+	pos := make(map[string]int, len(ops))
+	out := make([]TxnOp, 0, len(ops))
+	for _, op := range ops {
+		k := string(op.Key)
+		if at, ok := pos[k]; ok {
+			out[at] = op
+			continue
+		}
+		pos[k] = len(out)
+		out = append(out, op)
+	}
+	return out
+}
+
 // VersionVisible 判断 key 对 begin_ts 快照是否可见：
 //   - beginTS==0：不过滤（旧路径/物理搬迁），恒可见；
 //   - 无版本记录：可见（单机数据/旧数据零回归）；
@@ -560,6 +586,12 @@ func (s *Server) commit2pc(txID string, commitTS uint64) error {
 		}
 		ops = rec.Ops
 	}
+	// W14-3：同 key 双写折叠（后写胜出）。storage.WriteBatch 以 Puts/Deletes
+	// 两张列表落库，底层 xdb_write_batch 先应用全部 Puts 再应用全部 Deletes，
+	// 同 key 同时出现 Put 与 Delete 时 Delete 恒胜。UPDATE 重建同名索引键
+	// （旧键 Delete + 新键 Put，键相同）正是该场景，不折叠会在跨节点 2PC 提交
+	// 后丢失索引键，使唯一约束漏检（非 owner 节点 202/203 的 TC-ERR-002 FAIL）。
+	ops = collapseOps(ops)
 	batch := &storage.WriteBatch{}
 	for _, op := range ops {
 		if op.Delete {

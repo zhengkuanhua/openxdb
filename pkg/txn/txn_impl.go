@@ -541,6 +541,49 @@ func (t *txnImpl) RefreshSnapshot() error {
 	return nil
 }
 
+// BufferedLookup 返回 key 上本事务最近一次未提交写（read-your-writes 判定，
+// v2.3.0 W14-1）。不返回快照数据：hit=false 表示该 key 未被本事务写过，
+// 调用方应继续走快照/远端读。
+func (t *txnImpl) BufferedLookup(key []byte) ([]byte, bool, bool) {
+	if t.state != TxnActive {
+		return nil, false, false
+	}
+	for i := len(t.ops) - 1; i >= 0; i-- {
+		o := t.ops[i]
+		if bytes.Equal(o.key, key) {
+			return o.value, o.isDelete, true
+		}
+	}
+	return nil, false, false
+}
+
+// BufferedRange 返回 key 落在 [start,end) 的未提交写（同一 key 只取最近一次
+// 操作，v2.3.0 W14-1）。供跨节点范围扫描合并 read-your-writes：远端 region
+// 的区间扫描在 owner 上执行，看不到只存在于本事务缓冲的写。
+func (t *txnImpl) BufferedRange(start, end []byte) []BufferedOp {
+	if t.state != TxnActive {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(t.ops))
+	out := make([]BufferedOp, 0, len(t.ops))
+	for i := len(t.ops) - 1; i >= 0; i-- {
+		o := t.ops[i]
+		k := string(o.key)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		if len(start) > 0 && bytes.Compare(o.key, start) < 0 {
+			continue
+		}
+		if len(end) > 0 && bytes.Compare(o.key, end) >= 0 {
+			continue
+		}
+		out = append(out, BufferedOp{Key: o.key, Value: o.value, IsDelete: o.isDelete})
+	}
+	return out
+}
+
 func (t *txnImpl) dirtyContains(ks string) bool {
 	for i := len(t.ops) - 1; i >= 0; i-- {
 		if string(t.ops[i].key) == ks {

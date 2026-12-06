@@ -128,6 +128,32 @@ type SavepointTxn interface {
 	ReleaseSavepoint(name string) error
 }
 
+// BufferedOp 事务内未提交写的一项（BufferedReader 返回值）。
+type BufferedOp struct {
+	// Key 编码后的完整键（含 region 前缀）。
+	Key []byte
+	// Value 写入值；IsDelete 为 true 时无意义。
+	Value []byte
+	// IsDelete 该项为删除操作。
+	IsDelete bool
+}
+
+// BufferedReader 可选能力（v2.3.0 W14-1，不改动 Txn 契约）：暴露本事务
+// 未提交写的"仅缓冲视图"，供集群读路径在把读请求转发给 region owner
+// 之前判定 read-your-writes。
+//
+// 背景：写转发模式下事务内的 UPDATE/DELETE 只落本事务缓冲（2PC 在 COMMIT
+// 阶段才下发 owner）。若跨节点读路径直接按归属转发远端，本连接会读回
+// 提交前旧值——非 owner 节点上事务内读己写稳定失败（TC-TXN-006/102）。
+type BufferedReader interface {
+	// BufferedLookup 返回 key 上最近一次未提交写：value、isDelete、hit。
+	// 未命中缓冲（hit=false）时调用方仍应走快照/远端读，本方法不提供快照数据。
+	BufferedLookup(key []byte) (value []byte, isDelete bool, hit bool)
+	// BufferedRange 返回 key 落在 [start,end) 的未提交写（同一 key 只返回
+	// 最近一次操作）。空 start/end 表示该侧不设界。
+	BufferedRange(start, end []byte) []BufferedOp
+}
+
 // 标准错误。
 var (
 	ErrTxnClosed = errors.New("txn: transaction already finished")

@@ -295,6 +295,12 @@ func toClusterTxnOps(ops []kvOp) []cluster.TxnOp {
 //     abort 参与者；远端 COMMIT 失败：返回 TXN_COMMIT_UNCERTAIN（记录保留
 //     committing，重启后 RecoverCoordinated2PC 决策 commit 完成收尾）。
 func (e *Executor) exec2pcWrite(sess *Session, tx txn.Txn, ops []kvOp) error {
+	// v2.3.0 W14-2：BEFORE/AFTER 触发器体内 DML 复用会话事务，跨 region 写只落
+	// sess.pendingRemote（stagePendingExplicit），不会被本语句的局部 ops 带走；
+	// 提交前必须并入，否则触发器副作用写被静默丢弃（非 owner 节点实测复现）。
+	if staged := takeStagedRemoteOps(sess); len(staged) > 0 {
+		ops = append(ops, staged...)
+	}
 	if len(ops) == 0 {
 		return nil
 	}
@@ -569,6 +575,31 @@ func (e *Executor) stagePendingExplicit(sess *Session, local []kvOp, remote map[
 	for node, nops := range remote {
 		sess.pendingRemote[node] = append(sess.pendingRemote[node], nops...)
 	}
+}
+
+// takeStagedRemoteOps 取出并清空会话中已暂存、尚未下发 PREPARE 的远端写
+// （v2.3.0 W14-2）。仅用于 autocommit 语句提交路径（exec2pcWrite）：触发器体
+// 内 DML 复用会话事务，其远端 ops 通过 stagePendingExplicit 挂到
+// sess.pendingRemote，而外层语句只把自身局部 ops 交给 exec2pcWrite，若不并入
+// 就会被 T42 复位/resetSessionTxState 清掉，表现为触发器副作用与跨 region 写
+// 静默丢失。返回顺序保持暂存顺序（同 key 后写胜），重复归属分组由 groupOps
+// 重新按 key 计算。显式事务不走本函数，其暂存由 COMMIT 的
+// execExplicitCommit2PC 统一提交。
+func takeStagedRemoteOps(sess *Session) []kvOp {
+	if sess == nil || len(sess.pendingRemote) == 0 {
+		return nil
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if len(sess.pendingRemote) == 0 {
+		return nil
+	}
+	out := make([]kvOp, 0, len(sess.pendingRemote))
+	for _, nops := range sess.pendingRemote {
+		out = append(out, nops...)
+	}
+	sess.pendingRemote = map[string][]kvOp{}
+	return out
 }
 
 // clearPendingExplicit 清空会话显式事务 2PC 暂存（COMMIT/ROLLBACK 后调用，
