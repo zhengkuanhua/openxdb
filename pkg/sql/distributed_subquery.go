@@ -141,7 +141,7 @@ func (e *Executor) precomputeSubqueries(sess *Session, tx txn.Txn, tabs []*Table
 // buildInSubquerySet 构造 IN 子查询命中值集合。优先走路由模式（分片裁剪），
 // 条件不满足或键值类型不兼容时回退默认模式（子查询跨分片归并一次）。
 func (e *Executor) buildInSubquerySet(sess *Session, tx txn.Txn, tabs []*TableMeta, rel *Rel, c *Cond) (*inSubquerySet, error) {
-	if metaS, ok := e.inSubqueryRoutable(tabs, c.Sub); ok && len(e.regionsOf(metaS)) > 1 {
+	if metaS, ok := e.inSubqueryRoutable(sess, tx, tabs, c.Sub); ok && len(e.regionsOf(metaS)) > 1 {
 		set, err := e.evalInSubqueryRouted(sess, tx, metaS, rel, c)
 		if err != errSubqueryUnroutable {
 			return set, err
@@ -166,7 +166,7 @@ func (e *Executor) buildInSubquerySet(sess *Session, tx txn.Txn, tabs []*TableMe
 //   - 子查询为单物理表（无 FROM 子查询/JOIN/GROUP BY/ORDER BY/LIMIT/OFFSET）；
 //   - SELECT 恰为单列裸列，且列名等于子查询表主键列（可点查）；
 //   - 子查询 WHERE 无嵌套子查询（路由命中后的行级校验走 matchWhere，不支持 Sub）。
-func (e *Executor) inSubqueryRoutable(tabs []*TableMeta, sub *SelectStmt) (*TableMeta, bool) {
+func (e *Executor) inSubqueryRoutable(sess *Session, tx txn.Txn, tabs []*TableMeta, sub *SelectStmt) (*TableMeta, bool) {
 	if sub == nil || sub.From == "" || sub.Subquery != nil || len(sub.Joins) > 0 ||
 		len(sub.GroupBy) > 0 || sub.OrderBy != nil || sub.HasLimit || sub.Offset > 0 ||
 		len(sub.Columns) != 1 {
@@ -176,7 +176,7 @@ func (e *Executor) inSubqueryRoutable(tabs []*TableMeta, sub *SelectStmt) (*Tabl
 	if col.Ref != "" || col.Alias != "" || col.Agg != "" || col.Window != nil {
 		return nil, false
 	}
-	meta := findTable(tabs, sub.From)
+	meta := e.lookupTableInStmt(sess, tx, tabs, sub.From)
 	if meta == nil || meta.PK == "" || col.Name != meta.PK {
 		return nil, false
 	}

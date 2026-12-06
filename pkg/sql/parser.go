@@ -1675,6 +1675,20 @@ func (p *parser) parseRefClause(fk ForeignKey) (ForeignKey, error) {
 		return fk, err
 	}
 	fk.RefTable = rt.text
+	// W14-2：REFERENCES 支持 db.tbl 库限定（跨库外键）。未限定库名时父表按
+	// 子表所在库解析（executor 侧口径），不再跨库回退同名表。
+	if p.cur().kind == tokDot {
+		p.next()
+		seg, err := p.expect(tokIdent, "referenced table after dot")
+		if err != nil {
+			return fk, err
+		}
+		if p.cur().kind == tokDot {
+			return fk, errf("foreign key referenced table must be db.table at %d", p.cur().pos)
+		}
+		fk.RefDB = rt.text
+		fk.RefTable = seg.text
+	}
 	if _, err := p.expect(tokLParen, "("); err != nil {
 		return fk, err
 	}

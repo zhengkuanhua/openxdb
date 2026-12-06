@@ -101,7 +101,7 @@ func (e *Executor) joinRel(sess *Session, tx txn.Txn, tabs []*TableMeta, left, r
 		dbgLog("  on[%d] col=%q ref=%q op=%q rightRef=%q val=%+v rightExpr=%v", i, c.Col, c.Ref, c.Op, c.RightRef, c.Val, c.RightExpr != nil)
 	}
 	if jc.Subquery == nil && len(jc.On) > 0 {
-		meta := findTable(tabs, jc.Table)
+		meta := e.lookupTableInStmt(sess, tx, tabs, jc.Table)
 		dbgLog("  meta=%v pk=%q pkcols=%v", meta != nil, func() string {
 			if meta != nil {
 				return meta.PK

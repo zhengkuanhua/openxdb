@@ -101,8 +101,12 @@ func (CreateTableStmt) stmt() {}
 // OnDelete / OnUpdate 取值 "" / "CASCADE" / "RESTRICT" / "SET NULL"
 // （缺省即 RESTRICT，即 NO ACTION 语义）。
 type ForeignKey struct {
-	Columns    []string `json:"columns"`
-	RefTable   string   `json:"ref_table"`
+	Columns  []string `json:"columns"`
+	RefTable string   `json:"ref_table"`
+	// RefDB 父表所属库（v2.3.0 W14-2）：空表示与子表同库，兼容存量外键；
+	// 非空为 REFERENCES db.tbl 的显式跨库限定。父表解析一律按
+	// (RefDB 或子表库, RefTable) 精确寻址，不再跨库回退同名表。
+	RefDB      string   `json:"ref_db,omitempty"`
 	RefColumns []string `json:"ref_columns"`
 	OnDelete   string   `json:"on_delete,omitempty"`
 	OnUpdate   string   `json:"on_update,omitempty"`

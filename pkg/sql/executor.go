@@ -2057,20 +2057,9 @@ func (e *Executor) execDropTable(sess *Session, s *DropTableStmt) (*Result, erro
 	// M9 外键：DROP 表时外键联动清理——被删表自身的外键定义随目录移除自然消失；
 	// 若被删表作为父表被其它表引用，则联动移除这些子表上指向它的外键定义，
 	// 避免元数据悬空引用（子表数据保留，仅解除约束关系）。
-	for _, t := range tabs {
-		if t == meta {
-			continue
-		}
-		var kept []ForeignKey
-		for _, fk := range t.ForeignKeys {
-			// v2.1.2 MDB-003：仅解除同库子表上指向被删表的外键。
-			if fk.RefTable == s.Name && tableDB(t) == refDB {
-				continue
-			}
-			kept = append(kept, fk)
-		}
-		t.ForeignKeys = kept
-	}
+	// v2.3.0 W14-2：按 (父库, 父表名) 精确解绑——既覆盖其它库里用
+	// REFERENCES db.tbl 显式引用本表的外键，也不会误伤同名表的其它库外键。
+	unbindForeignKeysTo(tabs, meta)
 	// 删除表内所有行与索引键（跨 region 展开）
 	pairs, err := e.scanMerged(tx, e.rowRanges(meta))
 	if err != nil {
@@ -3766,7 +3755,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 	// v1.15.0 W2：COUNT(*)/COUNT(1) 快速路径（无 WHERE/GROUP/HAVING/ORDER/
 	// DISTINCT/JOIN/窗口/OFFSET 且事务支持 RangeCounter 时逐 region 计数求和，
 	// 避免全表物化 + 逐行计数；条件不满足一律回退原路径）。
-	if res, ok, err := e.tryCountFastPath(sess, tx, s); err != nil {
+	if res, ok, err := e.tryCountFastPath(sess, tx, s, selDB); err != nil {
 		return nil, err
 	} else if ok {
 		return res, nil
@@ -3796,7 +3785,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 	// v1.19.0 D5：递归 CTE 的定义或 FROM/JOIN 引用也强制走 Rel 路径，
 	// 使物化结果以派生表形式进入既有 JOIN/过滤/排序管线（沿用 region 路由）。
 	if hasAdvancedSelect(s) || e.hasRecursiveCTE(sess, s) {
-		return e.execSelectRel(sess, tx, s)
+		return e.execSelectRel(sess, tx, s, selDB)
 	}
 	tabs, err := loadTables(tx.Get)
 	if err != nil {
@@ -4680,7 +4669,7 @@ func (e *Executor) relFromTable(sess *Session, tx txn.Txn, tabs []*TableMeta, ta
 		}
 		return rel, nil
 	}
-	meta := findTable(tabs, table)
+	meta := e.lookupTableInStmt(sess, tx, tabs, table)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + table}
 	}
@@ -5094,7 +5083,7 @@ func evalArith(a, b Value, op string) (Value, error) {
 // 避免全表物化 + 逐行计数）。
 // 任一条件不满足（含 COUNT(列名)、COUNT(DISTINCT ...)、COUNT(NULL)、
 // 事务不支持 RangeCounter）返回 ok=false，由调用方回退原全量物化路径。
-func (e *Executor) tryCountFastPath(sess *Session, tx txn.Txn, s *SelectStmt) (*Result, bool, error) {
+func (e *Executor) tryCountFastPath(sess *Session, tx txn.Txn, s *SelectStmt, selDB string) (*Result, bool, error) {
 	if s.Subquery != nil || s.SubAlias != "" || len(s.Joins) != 0 || s.Distinct ||
 		s.Where != nil || s.Having != nil || len(s.GroupBy) != 0 || s.Offset > 0 ||
 		s.OrderBy != nil || len(s.OrderBys) != 0 || len(s.Columns) != 1 {
@@ -5114,7 +5103,7 @@ func (e *Executor) tryCountFastPath(sess *Session, tx txn.Txn, s *SelectStmt) (*
 	if err != nil {
 		return nil, false, err
 	}
-	meta := findTable(tabs, s.From)
+	meta := e.lookupTableInDB(tabs, selDB, s.From)
 	if meta == nil {
 		return nil, false, nil
 	}
@@ -5151,7 +5140,7 @@ func (e *Executor) tryCountFastPath(sess *Session, tx txn.Txn, s *SelectStmt) (*
 }
 
 // execSelectRel 增强路径主流程：FROM（表/子查询）→ JOIN → WHERE → 聚合/分组 → 排序/投影。
-func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt) (*Result, error) {
+func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt, selDB string) (*Result, error) {
 	// v2.2.0 W8：ORDER BY 中的聚合函数依赖分组求值。
 	// 无 GROUP BY 时区分两种情形：SELECT 含聚合属隐式单组（结果固定一行，
 	// 聚合排序键对定序无意义，临时剔除）；SELECT 不含聚合则明确拒绝，
@@ -5170,7 +5159,7 @@ func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt) (*Res
 	// M12-2：单物理表（无子查询/JOIN/GROUP BY）+ 裸列 ORDER BY 分页时，
 	// 走分布式排序捷径（各分片排序窗口 + coordinator 归并）；否则全量 Rel 路径。
 	if s.Subquery == nil && len(s.Joins) == 0 && len(s.GroupBy) == 0 {
-		if meta := findTable(tabs, s.From); meta != nil && e.canDistributedOrder(meta, s) {
+		if meta := e.lookupTableInDB(tabs, selDB, s.From); meta != nil && e.canDistributedOrder(meta, s) {
 			return e.execDistributedOrder(sess, tx, meta, s)
 		}
 	}
@@ -5190,7 +5179,7 @@ func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt) (*Res
 	// 允许 WHERE 含子查询：前缀只收窄候选行，子查询/其余条件仍由后续
 	// matchWhere 逐行评估（TPC-C STOCK_LEVEL 外层 s_w_id 前缀 + IN 子查询关键路径）。
 	if len(s.Joins) == 0 {
-		if meta := findTable(tabs, s.From); meta != nil {
+		if meta := e.lookupTableInDB(tabs, selDB, s.From); meta != nil {
 			// 先物化 IN 子查询（rel 为空时路由模式回退，后续 WHERE 过滤阶段再完整物化）
 			if s.Where != nil && len(s.Where.Conds) > 0 {
 				subCache, err = e.precomputeSubqueries(sess, tx, tabs, nil, s.Where)
@@ -5323,7 +5312,7 @@ func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt) (*Res
 	// 后续 WHERE 过滤保序，finishRel 免排序；DISTINCT 相邻去重亦受益。
 	// 主键前缀等值/范围（pkCondPlan）已在上方优先，此分支仅兜底无主键条件场景。
 	if rel == nil && s.Subquery == nil && len(s.Joins) == 0 && s.OrderBy != nil {
-		if m := findTable(tabs, s.From); m != nil {
+		if m := e.lookupTableInDB(tabs, selDB, s.From); m != nil {
 			if idx := orderByIndexCandidate(m, s); idx != nil {
 				rel, err = e.relFromIndexScan(sess, tx, m, alias, idx)
 				if err != nil {
@@ -5337,11 +5326,11 @@ func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt) (*Res
 		// 让 relFromScan 按需解码投影列；其余场景传 nil 走全列解码。
 		var needed []string
 		if s.Subquery == nil && len(s.Joins) == 0 {
-			if m := findTable(tabs, s.From); m != nil {
+			if m := e.lookupTableInDB(tabs, selDB, s.From); m != nil {
 				needed = e.selectNeeded(m, s)
 			}
 		}
-		rel, err = e.relFromTable(sess, tx, tabs, s.From, alias, s.Subquery, s.SubAlias, needed)
+		rel, err = e.relFromTable(sess, tx, tabs, stmtQualifiedName(sess, selDB, s.From), alias, s.Subquery, s.SubAlias, needed)
 		if err != nil {
 			return nil, err
 		}
@@ -5352,7 +5341,7 @@ func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt) (*Res
 		// 仅以列定义进入路由 JOIN（路由按区间/点查从存储扫描，避免 order_line
 		// 30 万行全表物化）；路由执行时类型不兼容回退在 joinRel 内补物化。
 		if jc.Subquery == nil && len(jc.On) > 0 {
-			if meta := findTable(tabs, jc.Table); meta != nil {
+			if meta := e.lookupTableInStmt(sess, tx, tabs, jc.Table); meta != nil {
 				if _, ok := planJoinRoute(rel, jc, meta); ok {
 					rel, err = e.joinRel(sess, tx, tabs, rel, joinRightSchema(meta, orAlias(jc.Table, jc.Alias)), jc)
 					if err != nil {
@@ -5436,7 +5425,7 @@ func (e *Executor) execSelectRel(sess *Session, tx txn.Txn, s *SelectStmt) (*Res
 	// 且 DISTINCT 可走相邻去重；验证失败保持 ordered=false 回退原排序路径。
 	obOrdered := false
 	if s.OrderBy != nil && s.Subquery == nil && len(s.Joins) == 0 {
-		if m := findTable(tabs, s.From); m != nil {
+		if m := e.lookupTableInDB(tabs, selDB, s.From); m != nil {
 			if (orderByScanCandidate(m, s) || orderByIndexCandidate(m, s) != nil) && rowsSortedByRel(rel, rel.Rows, s.OrderBy) {
 				obOrdered = true
 			}
@@ -8488,20 +8477,9 @@ func (e *Executor) execDropDatabase(sess *Session, s *DropDatabaseStmt) (*Result
 		}
 		removed++
 		dropped = append(dropped, t)
-		// M9 外键联动清理：被删表作为 RefTable 时移除引用。
-		for _, ot := range tabs {
-			if ot.Name == t.Name && tableDB(ot) == tableDB(t) {
-				continue
-			}
-			var nfk []ForeignKey
-			for _, fk := range ot.ForeignKeys {
-				if fk.RefTable == t.Name {
-					continue
-				}
-				nfk = append(nfk, fk)
-			}
-			ot.ForeignKeys = nfk
-		}
+		// M9 外键联动清理：被删表作为父表时移除引用（v2.3.0 W14-2：
+		// 按 (父库, 父表名) 精确匹配，覆盖其它库显式跨库引用的外键）。
+		unbindForeignKeysTo(tabs, t)
 		pairs, err := e.scanMerged(tx, e.rowRanges(t))
 		if err != nil {
 			return nil, err
@@ -8715,7 +8693,7 @@ func (e *Executor) execShowIndex(sess *Session, s *ShowIndexStmt) (*Result, erro
 	if err != nil {
 		return nil, err
 	}
-	meta := findTable(tabs, s.Table)
+	meta := e.lookupTableInStmt(sess, tx, tabs, s.Table)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
@@ -8747,7 +8725,7 @@ func (e *Executor) execShowCreate(sess *Session, s *ShowCreateStmt) (*Result, er
 	if err != nil {
 		return nil, err
 	}
-	meta := findTable(tabs, s.Table)
+	meta := e.lookupTableInStmt(sess, tx, tabs, s.Table)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
@@ -8801,8 +8779,13 @@ func buildCreateTableSQL(meta *TableMeta) string {
 	}
 	// 外键（约束名以列名派生，元数据未持久化命名）。
 	for _, fk := range meta.ForeignKeys {
+		// v2.3.0 W14-2：跨库外键回显 db.tbl（与 REFRENCES 输入口径一致）。
+		refName := "`" + fk.RefTable + "`"
+		if fk.RefDB != "" {
+			refName = "`" + fk.RefDB + "`.`" + fk.RefTable + "`"
+		}
 		line := "  CONSTRAINT `fk_" + strings.Join(fk.Columns, "_") + "` FOREIGN KEY (`" +
-			strings.Join(fk.Columns, "`,`") + "`) REFERENCES `" + fk.RefTable + "` (`" +
+			strings.Join(fk.Columns, "`,`") + "`) REFERENCES " + refName + " (`" +
 			strings.Join(fk.RefColumns, "`,`") + "`)"
 		if fk.OnDelete != "" {
 			line += " ON DELETE " + fk.OnDelete
@@ -9180,7 +9163,7 @@ func (e *Executor) execExplain(sess *Session, s *ExplainStmt) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	meta := findTable(tabs, s.Select.From)
+	meta := e.lookupTableInStmt(sess, tx, tabs, s.Select.From)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Select.From}
 	}
