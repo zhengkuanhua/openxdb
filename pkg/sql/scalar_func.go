@@ -618,11 +618,18 @@ func castValue(typ string, scale int, in Value) (Value, error) {
 		}
 		return decValScaled(int64(scaled), scale), nil
 	case "TEXT":
-		return StrVal(in.String()), nil
+		// v2.3.0 W13-2：BLOB 转文本按原始字节还原（二进制载荷回落大写 hex）。
+		return StrVal(in.OutputText()), nil
 	case "DATE":
 		return Value{Kind: "DATE", S: in.String()}, nil
 	case "BLOB":
-		return Value{Kind: "BLOB", S: in.String()}, nil
+		// v2.3.0 W13-2：CAST(... AS BINARY/BLOB) 一律把输入当文本取 UTF-8 字节，
+		// 不再让 "0a1b" 这类文本被当成 hex 解释（与 MySQL CAST 语义一致）；
+		// 输入本身已是 BLOB 时字节不变。
+		if in.Kind == "BLOB" {
+			return in, nil
+		}
+		return Value{Kind: "BLOB", S: encodeHex([]byte(in.String()))}, nil
 	}
 	return Value{}, errf("CAST type %q not supported", typ)
 }

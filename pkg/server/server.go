@@ -526,7 +526,8 @@ func cellText(v sql.Value) string {
 	if v.Kind == "NULL" {
 		return nullCell
 	}
-	return escapeCell(v.String())
+	// v2.3.0 W13-2：文本行协议按原始字节还原（二进制不可安全转文本时回落大写 hex）。
+	return escapeCell(v.OutputText())
 }
 
 // formatResult 将 SQL 结果渲染为文本表格 / 影响行数。

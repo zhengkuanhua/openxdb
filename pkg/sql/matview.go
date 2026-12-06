@@ -479,7 +479,8 @@ func inferMatViewColType(kinds map[string]bool) string {
 // TEXT 列接受任意标量（统一字符串化）；其余类型复用 coerceValue 的校验/转换。
 func normalizeMatViewValue(typ, name string, v Value) (Value, error) {
 	if typ == "TEXT" {
-		return StrVal(v.String()), nil
+		// v2.3.0 W13-2：BLOB 源按原始字节还原为文本（二进制回落大写 hex）。
+		return StrVal(v.OutputText()), nil
 	}
 	return coerceValue(typ, name, v)
 }

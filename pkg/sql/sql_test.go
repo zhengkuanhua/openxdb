@@ -823,8 +823,12 @@ func TestP1CreateInsertNewTypes(t *testing.T) {
 	// DATE 非法值报错
 	mustErr(t, e, "INSERT INTO emp VALUES (3, '2024-02-30', 1.0, '00', 'x')", "invalid DATE")
 	mustErr(t, e, "INSERT INTO emp VALUES (3, '24-01-01', 1.0, '00', 'x')", "invalid DATE")
-	// BLOB 非法 hex 报错
-	mustErr(t, e, "INSERT INTO emp VALUES (3, '2024-01-01', 1.0, 'xyz', 'x')", "BLOB")
+	// BLOB 普通字符串写入按原始字节落库（v2.3.0 W13-2，TC-REG-003 转正），不再报错
+	mustExec(t, e, "INSERT INTO emp VALUES (4, '2024-01-01', 1.0, 'xyz', 'x')")
+	rows4 := mustRows(t, e, "SELECT photo FROM emp WHERE id = 4")
+	if len(rows4) != 1 || rows4[0][0].Kind != "BLOB" || string(rows4[0][0].Bytes()) != "xyz" {
+		t.Fatalf("blob plain text: got %+v", rows4[0][0])
+	}
 }
 
 // P1-2 DATE 合法性：闰年与边界校验。

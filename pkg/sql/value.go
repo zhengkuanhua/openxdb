@@ -3,6 +3,7 @@ package sql
 import (
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // P1 类型系统：DATE / DECIMAL / BLOB 的值辅助函数。
@@ -13,8 +14,10 @@ import (
 //     内部以 int64 缩放表示（Value.I），展示/存储用规范化字符串（Value.S，如 "123.4500"）。
 //     超出 int64 缩放范围（约 ±9.2e14）报错；小数位超过列声明 scale 按四舍五入截断
 //     （如 1.12345 -> 1.1235，TPC-C 依赖；行协议 CSV 导入路径由 csv.go 精度校验拒绝超精度输入）。
-//   - BLOB：二进制大对象。SQL/CSV 输入输出均使用大写十六进制文本（如 "0AFF"），
-//     索引键/主键使用解码后的原始字节。
+//   - BLOB：二进制大对象。v2.3.0 W13-2（TC-REG-003）口径：写入侧普通字符串按 UTF-8
+//     原始字节落库（内部仍以大写 hex 文本承载，编码/索引键不变），只有合法 hex 文本
+//     才按 hex 解释（兼容 X''/--hex-blob/CSV 旧格式）；输出侧协议（文本/二进制）、
+//     CSV/JSON/PARQUET 按原始字节还原，二进制不可安全转文本时回落大写 hex。
 
 const (
 	decScale    = 4
@@ -420,6 +423,57 @@ func encodeHex(b []byte) string {
 	return string(out)
 }
 
+// blobValueFromText 普通字符串 → BLOB 存储值（v2.3.0 W13-2 / TC-REG-003 口径）。
+// 合法 hex 文本按 hex 解释（保持 X''、--hex-blob、CSV 旧文件语义不变），
+// 其余文本按 UTF-8 原始字节落库，读回时还原为同一串（MySQL 普通字符串写 BLOB 的语义）。
+func blobValueFromText(s string) Value {
+	if raw, err := decodeHex(strings.ToUpper(s)); err == nil {
+		return Value{Kind: "BLOB", S: encodeHex(raw)}
+	}
+	return Value{Kind: "BLOB", S: encodeHex([]byte(s))}
+}
+
+// blobTextSafe 判断字节串能否安全地按文本输出（合法 UTF-8 且不含控制字符）。
+// 二进制载荷（如 0A1B / FF00AA）不满足，输出侧回落大写 hex，避免污染文本格式。
+func blobTextSafe(b []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	if !utf8.Valid(b) {
+		return false
+	}
+	for _, r := range string(b) {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// Bytes 返回值对外输出的原始字节形态：BLOB 解码内部 hex 承载；其余类型取规范化文本字节。
+// 协议层（文本/二进制结果集）直接使用本方法，保证客户端拿到的是原始字节而非 hex 文本。
+func (v Value) Bytes() []byte {
+	if v.Kind == "BLOB" {
+		if raw, err := decodeHex(strings.ToUpper(v.S)); err == nil {
+			return raw
+		}
+	}
+	return []byte(v.String())
+}
+
+// OutputText 返回可写入文本型输出（HTTP 行协议 / CSV / JSON / PARQUET）的字符串：
+// BLOB 原始字节可安全转文本时原样输出，否则回落大写 hex；其余类型同 String()。
+func (v Value) OutputText() string {
+	if v.Kind != "BLOB" {
+		return v.String()
+	}
+	raw := v.Bytes()
+	if blobTextSafe(raw) {
+		return string(raw)
+	}
+	return strings.ToUpper(v.S)
+}
+
 // isNumericKind 判断值是否数值类（INT / DECIMAL）。
 func isNumericKind(k string) bool { return k == "INT" || k == "DECIMAL" }
 
@@ -501,11 +555,10 @@ func coerceValueScaled(typ, name string, scale int, v Value) (Value, error) {
 		case "BLOB":
 			return v, nil
 		case "TEXT":
-			raw, err := decodeHex(v.S)
-			if err != nil {
-				return Value{}, &SQLError{Msg: "invalid BLOB hex for column " + name + ": " + v.S}
-			}
-			return Value{Kind: "BLOB", S: encodeHex(raw)}, nil
+			// v2.3.0 W13-2（TC-REG-003）：普通字符串写入 BLOB 不再报 invalid BLOB hex。
+			// 合法 hex 文本按 hex 解释（X''/--hex-blob/CSV 旧文件语义不变），
+			// 其余文本按 UTF-8 原始字节落库，读回即原串，与 MySQL 普通字符串语义一致。
+			return blobValueFromText(v.S), nil
 		}
 		return Value{}, &SQLError{Msg: "type mismatch for column: " + name}
 	}
@@ -593,11 +646,8 @@ func convertColValue(v Value, newType string, scale int) Value {
 		case "BLOB":
 			return v
 		case "TEXT":
-			raw, err := decodeHex(v.S)
-			if err != nil {
-				return zeroValue("BLOB")
-			}
-			return Value{Kind: "BLOB", S: encodeHex(raw)}
+			// v2.3.0 W13-2：MODIFY COLUMN / 视图归一走同一条宽松口径，不再回退零值。
+			return blobValueFromText(v.S)
 		default:
 			return zeroValue("BLOB")
 		}
@@ -610,7 +660,7 @@ func convertColValue(v Value, newType string, scale int) Value {
 		case "DECIMAL":
 			return StrVal(v.S)
 		case "BLOB":
-			return StrVal(v.String()) // hex 文本透传
+			return StrVal(v.OutputText()) // 二进制安全时还原原始文本，否则回落大写 hex
 		default:
 			return zeroValue("TEXT")
 		}

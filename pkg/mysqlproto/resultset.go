@@ -138,7 +138,8 @@ func binaryRow(values []sql.Value) []byte {
 		if v.Kind == "NULL" {
 			continue
 		}
-		p = appendLenencBytes(p, []byte(v.String()))
+		// v2.3.0 W13-2：BLOB 二进制结果集同样按原始字节下发。
+		p = appendLenencBytes(p, v.Bytes())
 	}
 	return p
 }

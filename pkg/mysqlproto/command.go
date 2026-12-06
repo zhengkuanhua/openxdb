@@ -337,7 +337,8 @@ func (c *mysqlConn) execOneQuery(query string) error {
 					row = append(row, nil)
 					continue
 				}
-				row = append(row, []byte(v.String()))
+				// v2.3.0 W13-2：BLOB 按原始字节下发（内部 hex 承载不对外暴露）。
+				row = append(row, v.Bytes())
 			}
 			rows = append(rows, row)
 		}

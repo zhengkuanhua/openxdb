@@ -3984,14 +3984,11 @@ func (e *Executor) indexLookup(sess *Session, tx txn.Txn, meta *TableMeta, s *Se
 	if hit == nil {
 		return nil, false, nil
 	}
-	// 索引列为 BLOB 时，TEXT 字面量按 hex 解码为 BLOB 值再编码（与存储键一致）。
+	// 索引列为 BLOB 时，TEXT 字面量按 BLOB 口径归一（hex 文本解码 / 普通字符串按字节），
+	// 与存储键一致（v2.3.0 W13-2：非 hex 文本不再报错，等值查找可命中）。
 	hv := hit.Val
 	if ci := colIndex(meta, idx.Col); ci >= 0 && meta.Columns[ci].Type == "BLOB" && hv.Kind == "TEXT" {
-		raw, err := decodeHex(strings.ToUpper(hv.S))
-		if err != nil {
-			return nil, false, err
-		}
-		hv = Value{Kind: "BLOB", S: encodeHex(raw)}
+		hv = blobValueFromText(hv.S)
 	}
 	val, err := idxBytes(hv)
 	if err != nil {

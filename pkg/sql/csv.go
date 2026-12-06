@@ -165,7 +165,7 @@ func (e *Executor) execExport(sess *Session, s *ExportStmt) (*Result, error) {
 }
 
 // csvValue 值 → CSV 字段文本（P2-11：NULL 编码为 \N；字面 "\N" 转义为 "\\N"；
-// BLOB 输出大写 hex，其余用规范化字符串）。
+// BLOB 按原始字节还原为文本，二进制载荷回落大写 hex；其余用规范化字符串）。
 func csvValue(v Value) string {
 	if v.Kind == "NULL" {
 		return nullToken
@@ -174,7 +174,9 @@ func csvValue(v Value) string {
 		return escapedNullTok
 	}
 	if v.Kind == "BLOB" {
-		return strings.ToUpper(v.S)
+		// v2.3.0 W13-2：与协议层一致，导出的普通字符串列写原始文本；
+		// 0A1B/FF00AA 这类二进制仍写大写 hex（导入时按 hex 还原，往返不变形）。
+		return v.OutputText()
 	}
 	return v.String()
 }
@@ -392,11 +394,9 @@ func parseCell(typ, cell string, scale int) (Value, error) {
 		}
 		return Value{Kind: "DECIMAL", I: scaled, S: canon, DS: scale}, nil
 	case "BLOB":
-		raw, err := decodeHex(cell)
-		if err != nil {
-			return Value{}, &SQLError{Msg: "import failed: invalid BLOB hex: " + cell}
-		}
-		return Value{Kind: "BLOB", S: encodeHex(raw)}, nil
+		// v2.3.0 W13-2：合法 hex 单元格按 hex 还原（旧导出文件/--hex-blob 兼容），
+		// 其余按普通字符串的 UTF-8 字节导入，与 INSERT 'str' 口径一致。
+		return blobValueFromText(cell), nil
 	}
 	return Value{}, &SQLError{Msg: "unsupported column type: " + typ}
 }

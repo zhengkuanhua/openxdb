@@ -55,9 +55,9 @@ func TestW10BlobHexLiteralIntoText(t *testing.T) {
 	}
 }
 
-// BLOB 列的普通字符串写入仍按 hex 文本语义处理（既有行为不变）：
-// 合法 hex 文本解码落字节，非法 hex 文本报错。TC-REG-003 的“普通字符串直接当字节”
-// 与 TC-FUN/P0 既有断言（'xyz' 必须报 invalid BLOB hex）互斥，待语义口径单独决策。
+// v2.3.0 W13-2（TC-REG-003 转正）：BLOB 列的普通字符串写入不再按 hex 校验报错。
+// 口径：合法 hex 文本仍按 hex 解释（旧数据兼容），其余文本按 UTF-8 原始字节落库，
+// 读回即原串（Value.Bytes / OutputText 还原），与 MySQL 普通字符串写 BLOB 语义一致。
 func TestW10BlobPlainTextSemanticsUnchanged(t *testing.T) {
 	e := newEngine(t)
 	mustExec(t, e, "CREATE TABLE b5 (id INT, raw BLOB, PRIMARY KEY (id))")
@@ -66,5 +66,16 @@ func TestW10BlobPlainTextSemanticsUnchanged(t *testing.T) {
 	if rows[0][0].Kind != "BLOB" || rows[0][0].S != "0A1B" {
 		t.Fatalf("hex text into BLOB: got %+v, want BLOB/0A1B", rows[0][0])
 	}
-	mustErr(t, e, "INSERT INTO b5(id, raw) VALUES (2, 'xyz')", "invalid BLOB hex")
+	// 非 hex 文本（TC-REG-003 原 KNOWN）：写入成功，内部 hex 承载所有 UTF-8 字节。
+	mustExec(t, e, "INSERT INTO b5(id, raw) VALUES (2, 'xyz')")
+	rows = mustRows(t, e, "SELECT raw FROM b5 WHERE id = 2")
+	if rows[0][0].Kind != "BLOB" || rows[0][0].S != "78797A" {
+		t.Fatalf("plain text into BLOB: got %+v, want BLOB/78797A", rows[0][0])
+	}
+	if got := string(rows[0][0].Bytes()); got != "xyz" {
+		t.Fatalf("plain text bytes: got %q, want %q", got, "xyz")
+	}
+	if got := rows[0][0].OutputText(); got != "xyz" {
+		t.Fatalf("plain text output: got %q, want %q", got, "xyz")
+	}
 }

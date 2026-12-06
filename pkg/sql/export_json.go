@@ -52,7 +52,8 @@ func appendJSONValue(b []byte, v Value) []byte {
 		// 不再经 ParseFloat 近似，保留列声明小数位精度。
 		return append(b, decJSONNumber(v.S)...)
 	case "BLOB":
-		return appendJSONString(b, strings.ToUpper(v.S))
+		// v2.3.0 W13-2：BLOB 按原始字节还原为 JSON 字符串，二进制载荷回落大写 hex。
+		return appendJSONString(b, v.OutputText())
 	default:
 		return appendJSONString(b, v.S)
 	}
@@ -153,8 +154,12 @@ func (pe *parquetExporter) write(rows [][]Value) error {
 			switch v.Kind {
 			case "INT", "DECIMAL":
 				cr[ci] = export.Cell{I: v.I}
-			case "TEXT", "DATE", "BLOB":
+			case "TEXT", "DATE":
 				cr[ci] = export.Cell{S: v.String()}
+			case "BLOB":
+				// v2.3.0 W13-2：BYTE_ARRAY 写原始字节还原后的文本，二进制回落大写 hex
+				// （与 CSV/JSON/协议口径一致，保证导出再导入不失真）。
+				cr[ci] = export.Cell{S: v.OutputText()}
 			default:
 				return &SQLError{Msg: "unsupported parquet value kind: " + v.Kind}
 			}
