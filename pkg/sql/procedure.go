@@ -1855,6 +1855,7 @@ func (e *Executor) execCreateFunction(sess *Session, s *CreateFunctionStmt) (*Re
 		ModifiedAt: createdAt,
 		Returns:    s.Returns,
 		IsFunction: true,
+		Compound:   s.Compound,
 	})
 	raw, err := saveProcedures(procs)
 	if err != nil {

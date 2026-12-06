@@ -8,6 +8,7 @@ package sql
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/zhengkuanhua/openxdb/pkg/metrics"
 	"github.com/zhengkuanhua/openxdb/pkg/version"
@@ -171,4 +172,76 @@ func (e *Executor) showRoutineStatus(sess *Session, like string, hasLike bool, i
 		})
 	}
 	return res, nil
+}
+
+// execShowCreateFunction SHOW CREATE FUNCTION <name>（v2.3.0 W15-4）。
+//
+// 基于存储函数元数据（ProcedureMeta，IsFunction=true）重建 CREATE FUNCTION 文本，
+// 与 SHOW CREATE TABLE 同属 DDL 回显族，供 mysqldump / 第三方工具读取。列口径
+// 与 MySQL 8.0 一致共 6 列；sql_mode / 字符集取本引擎固定口径（与
+// SHOW FUNCTION STATUS 的字符集列同源），不伪造未持久化的特性词。
+func (e *Executor) execShowCreateFunction(sess *Session, s *ShowCreateFunctionStmt) (*Result, error) {
+	if s.Name == "" {
+		return nil, &SQLError{Msg: "function name required"}
+	}
+	tx, err := e.getTx(sess)
+	if err != nil {
+		return nil, err
+	}
+	if e.autocommit(sess) {
+		defer tx.Rollback()
+	}
+	procs, err := loadProcedures(tx.Get)
+	if err != nil {
+		return nil, err
+	}
+	meta := findProcedure(procs, s.Name)
+	// 同名的过程不算函数：MySQL 语义为“函数不存在”，此处不与过程混用。
+	if meta == nil || !meta.IsFunction {
+		return nil, &SQLError{Msg: "function does not exist: " + s.Name}
+	}
+	res := &Result{Columns: []string{
+		"Function",
+		"sql_mode",
+		"Create Function",
+		"character_set_client",
+		"collation_connection",
+		"Database Collation",
+	}}
+	res.Rows = append(res.Rows, []Value{
+		StrVal(meta.Name),
+		StrVal(""),
+		StrVal(buildCreateFunctionSQL(meta)),
+		StrVal("utf8mb4"),
+		StrVal("utf8mb4_general_ci"),
+		StrVal("utf8mb4_general_ci"),
+	})
+	return res, nil
+}
+
+// buildCreateFunctionSQL 由函数元数据重建 CREATE FUNCTION 文本（W15-4）。
+//
+// Body 存储口径：单语句体存 `RETURN <expr>` 原文；BEGIN...END 体只存 BEGIN 与
+// END 之间的内容（包裹词不入库），由 Compound 标记区分，重建时据此补回包裹词。
+func buildCreateFunctionSQL(meta *ProcedureMeta) string {
+	var b strings.Builder
+	b.WriteString("CREATE FUNCTION `" + meta.Name + "`(")
+	for i, p := range meta.Params {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString("`" + p.Name + "` " + p.Type)
+	}
+	ret := meta.Returns
+	if ret == "" {
+		ret = "INT"
+	}
+	b.WriteString(") RETURNS " + ret + "\n")
+	body := strings.TrimSpace(meta.Body)
+	if meta.Compound {
+		b.WriteString("BEGIN\n" + body + "\nEND")
+	} else {
+		b.WriteString(body)
+	}
+	return b.String()
 }

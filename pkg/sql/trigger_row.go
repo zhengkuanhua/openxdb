@@ -128,6 +128,14 @@ func (e *Executor) replaceTrigRefs(stmt Stmt, ctx *rowTRIGRefs) error {
 				}
 			}
 		}
+		// v2.3.0 W15-2：VALUES 表达式单元格中的 NEW./OLD. 一并物化。
+		for i := range s.RowExprs {
+			for _, ex := range s.RowExprs[i] {
+				if err := e.replaceTrigRefExpr(ex, ctx); err != nil {
+					return err
+				}
+			}
+		}
 		if s.Select != nil {
 			return e.replaceTrigRefSelect(s.Select, ctx)
 		}
@@ -273,6 +281,12 @@ func collectTrigRefsStmt(stmt Stmt, out *[]string) {
 		for i := range s.Rows {
 			for j := range s.Rows[i] {
 				collectTrigRefsValue(&s.Rows[i][j], out)
+			}
+		}
+		// v2.3.0 W15-2：VALUES 表达式单元格中的行引用同样纳入创建期校验。
+		for i := range s.RowExprs {
+			for _, ex := range s.RowExprs[i] {
+				collectTrigRefsExpr(ex, out)
 			}
 		}
 		collectTrigRefsSelect(s.Select, out)

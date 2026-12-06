@@ -2162,13 +2162,40 @@ func (p *parser) parseCreateTrigger() (Stmt, error) {
 	}
 	body = strings.TrimSuffix(body, ";")
 	body = strings.TrimSpace(body)
+	// v2.3.0 W15-2：单语句体 SET NEW.<col> = <expr> / SET OLD.<col> = <expr> 是触发器
+	// 行上下文赋值，通用 SET 语句只接受会话变量语义；这里规范成 BEGIN … END 复合体，
+	// 交给过程体解释器按 procSetRow 执行（与显式复合体触发器同一路径）。
+	rowSetBody := isTriggerRowSetBody(body)
+	if rowSetBody {
+		body = "BEGIN " + body + "; END"
+	}
 	// 语法语义：触发器体必须是完整 SQL 语句（稍后由执行层 Parse 复核）。
-	if _, err := Parse(body); err != nil {
-		return nil, errf("invalid trigger body at %d: %v", nameTok.pos, err)
+	if !rowSetBody {
+		if _, err := Parse(body); err != nil {
+			return nil, errf("invalid trigger body at %d: %v", nameTok.pos, err)
+		}
 	}
 	// 消耗剩余 token（body 已整体接收）
 	p.pos = len(p.toks) - 1
 	return &CreateTriggerStmt{Name: nameTok.text, Timing: timing, Event: event, Table: tableTok.text, Body: body, IfNotExists: ifNot, RowLevel: rowLevel, Follows: follows, Precedes: precedes}, nil
+}
+
+// isTriggerRowSetBody 判断单语句触发器体是否为 SET NEW.<col> = … / SET OLD.<col> = …
+// 形式（v2.3.0 W15-2）。仅识别关键字前缀，表达式合法性交给过程体解释器。
+func isTriggerRowSetBody(body string) bool {
+	s := strings.TrimSpace(body)
+	if len(s) < 5 || !strings.EqualFold(s[:3], "SET") {
+		return false
+	}
+	rest := strings.TrimLeft(s[3:], " \t\r\n")
+	up := strings.ToUpper(rest)
+	for _, prefix := range []string{"NEW", "OLD"} {
+		if strings.HasPrefix(up, prefix) {
+			tail := strings.TrimLeft(rest[len(prefix):], " \t\r\n")
+			return strings.HasPrefix(tail, ".") || strings.HasPrefix(tail, " .")
+		}
+	}
+	return false
 }
 
 // parseCreateProcedure 解析 CREATE PROCEDURE <name> [( [IN] <param> <TYPE> [, ...] )]
@@ -2379,6 +2406,8 @@ chars:
 		return nil, errf("function body required at %d", nameTok.pos)
 	}
 	if strings.EqualFold(p.cur().text, "BEGIN") {
+		// v2.3.0 W15-4：标记复合体，SHOW CREATE FUNCTION 重建时补回 BEGIN/END。
+		stmt.Compound = true
 		p.next()
 		if p.cur().kind == tokEOF {
 			return nil, errf("function body required at %d", p.cur().pos)
@@ -2792,12 +2821,29 @@ func (p *parser) parseInsertInto(replace bool) (Stmt, error) {
 				return nil, err
 			}
 			var row []Value
+			var rowExpr []*Expr
 			for {
-				v, err := p.parseValue()
-				if err != nil {
-					return nil, err
+				// v2.3.0 W15-2：VALUES 单元格先按字面量解析（保持既有路径零变化），
+				// 若字面量后紧跟运算符（NEW.v * 2）、或本就不是字面量（函数调用），
+				// 回退位置改按完整表达式解析，结果登记到 RowExprs 由执行层求值。
+				save := p.pos
+				v, verr := p.parseValue()
+				cellExpr := (*Expr)(nil)
+				if verr != nil || (p.cur().kind != tokComma && p.cur().kind != tokRParen) {
+					p.pos = save
+					ex, eerr := p.parseExpr()
+					if eerr != nil {
+						return nil, eerr
+					}
+					cellExpr = ex
+					v = Value{Kind: "NULL"}
+					if ex.Op == "" && ex.Col == "" && ex.Ref == "" && ex.Val != nil {
+						v = *ex.Val
+						cellExpr = nil
+					}
 				}
 				row = append(row, v)
+				rowExpr = append(rowExpr, cellExpr)
 				if p.cur().kind == tokComma {
 					p.next()
 					continue
@@ -2808,6 +2854,22 @@ func (p *parser) parseInsertInto(replace bool) (Stmt, error) {
 				break
 			}
 			stmt.Rows = append(stmt.Rows, row)
+			// RowExprs 只在出现过表达式时建立，并与 Rows 逐行对齐（前面纯字面量
+			// 的行补 nil 表达式行），保证执行层按行下标一一对应。
+			hasExpr := false
+			for _, ce := range rowExpr {
+				if ce != nil {
+					hasExpr = true
+					break
+				}
+			}
+			if stmt.RowExprs != nil || hasExpr {
+				for len(stmt.RowExprs) < len(stmt.Rows)-1 {
+					idx := len(stmt.RowExprs)
+					stmt.RowExprs = append(stmt.RowExprs, make([]*Expr, len(stmt.Rows[idx])))
+				}
+				stmt.RowExprs = append(stmt.RowExprs, rowExpr)
+			}
 			if p.cur().kind == tokComma {
 				p.next()
 				continue
@@ -3414,6 +3476,16 @@ func (p *parser) parseOrderByItem() (*OrderBy, error) {
 	return ob, nil
 }
 
+// isWindowFuncName 判定聚合/窗口函数名：这些函数按 MySQL 语义只允许出现在
+// SELECT 列表，其它表达式位置需显式报错（v2.3.0 W15-3 起作为位置校验的单一来源）。
+func isWindowFuncName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "COUNT", "SUM", "AVG", "MAX", "MIN", "ROW_NUMBER", "RANK", "DENSE_RANK":
+		return true
+	}
+	return false
+}
+
 // parseColumnRef 解析列引用：col | t.col，返回 (限定名, 裸列名)。
 func (p *parser) parseColumnRef() (string, string, error) {
 	tok, err := p.expect(tokIdent, "column name")
@@ -3422,8 +3494,7 @@ func (p *parser) parseColumnRef() (string, string, error) {
 	}
 	// 聚合/窗口函数只允许出现在 SELECT 列表；WHERE/GROUP BY/ORDER BY 等位置显式报错
 	if p.cur().kind == tokLParen {
-		switch strings.ToUpper(tok.text) {
-		case "COUNT", "SUM", "AVG", "MAX", "MIN", "ROW_NUMBER", "RANK", "DENSE_RANK":
+		if isWindowFuncName(tok.text) {
 			return "", "", errf("function %s() only allowed in SELECT list", tok.text)
 		}
 	}
@@ -3539,11 +3610,10 @@ func (p *parser) parseSelectColumn() (SelectColumn, error) {
 			}
 			// v1.19.0 D6：JSON 函数列交给下方通用 parseExpr 解析（Expr 承载 Fn 节点），
 			// 以便与算术表达式、别名等组合；v2.1.4 W4 起同一路径覆盖通用标量
-			// 函数族（scalar_func.go）；其余未注册函数名保持原有报错。
-			if !isJSONFuncName(upper) && !isScalarFuncName(upper) {
-				p.next()
-				return SelectColumn{}, errf("function %q not supported", first)
-			}
+			// 函数族（scalar_func.go）。v2.3.0 W15-1 起未知函数名也下放到同一条
+			// parseExpr 路径：用户定义函数登记在执行期目录（m:procedures）里，
+			// parser 侧不可见，只能由执行层区分"用户函数"与"未支持函数"
+			// （报错文本保持不变，见 evalFuncCall）。
 		}
 		// 普通列或算术表达式（T40）：parseExpr 从当前 ident 开始，
 		// 纯列引用保持既有 Ref/Col 路径（索引/点查优化），复杂表达式填 Expr。
@@ -3921,9 +3991,16 @@ func (p *parser) parseExprPrimary() (*Expr, error) {
 			if p.allowAggExpr && isAggFuncName(name) {
 				return p.parseAggFuncExpr(name)
 			}
-			if isJSONFuncName(name) || isScalarFuncName(name) {
-				return p.parseJSONFuncExpr()
+			// M10 聚合/窗口函数只允许出现在 SELECT 列表：落在 WHERE / GROUP BY
+			// 等表达式位置时，沿用 parseColumnRef 的旧报错口径，避免被 W15-1 的
+			// 通用函数调用解析吞掉后改报执行层的 not supported。
+			if isWindowFuncName(name) {
+				return nil, errf("function %s() only allowed in SELECT list", p.cur().text)
 			}
+			// v2.3.0 W15-1：ident + "(" 一律按函数调用解析（含 JSON 函数、
+			// 通用标量函数与用户定义函数）。用户函数登记在执行期目录，parser
+			// 无法预判名字合法性，未知名字由执行层报 `function %q not supported`。
+			return p.parseJSONFuncExpr()
 		}
 		ref, col, err := p.parseColumnRef()
 		if err != nil {
@@ -5034,6 +5111,25 @@ func (p *parser) parseShow() (Stmt, error) {
 			}
 		}
 		return stmt, nil
+	case "AUDITLOG":
+		// v2.3.0 W15-5：SHOW AUDITLOG [LIMIT n]——查看内存审计记录（新->旧）。
+		// AUDITLOG 不在关键字表（词法上是标识符），此处按折叠文本匹配；
+		// LIMIT 缺省返回全部内存记录（execShowAuditLog 内 n<=0 即全量）。
+		p.next()
+		stmt := &ShowAuditLogStmt{}
+		if p.cur().kind == tokKeyword && p.cur().text == "LIMIT" {
+			p.next()
+			nTok, err := p.expect(tokNumber, "limit number")
+			if err != nil {
+				return nil, err
+			}
+			n, err := strconv.Atoi(nTok.text)
+			if err != nil {
+				return nil, errf("invalid limit %q", nTok.text)
+			}
+			stmt.Limit = n
+		}
+		return stmt, nil
 	case "NODES":
 		p.next()
 		return &ShowNodesStmt{}, nil
@@ -5064,9 +5160,26 @@ func (p *parser) parseShow() (Stmt, error) {
 	case "CREATE":
 		// D7.4：SHOW CREATE TABLE <t>：重建建表语句（供 mysqldump/第三方工具）。
 		p.next()
-		// v2.2.0 W10（TC-FUN-113）：SHOW CREATE FUNCTION 不在支持范围，给出明确提示。
+		// v2.3.0 W15-4：SHOW CREATE FUNCTION <name> 由“不支持”转为已实现；
+		// v2.2.0 W10（TC-FUN-113）时期该分支给出明确不支持提示，现按名回显创建语句。
 		if strings.EqualFold(p.cur().text, "FUNCTION") {
-			return nil, errf("SHOW CREATE FUNCTION is not supported at %d (use SHOW FUNCTION STATUS)", p.cur().pos)
+			p.next()
+			nameTok, err := p.expect(tokIdent, "function name")
+			if err != nil {
+				return nil, err
+			}
+			name := nameTok.text
+			// 容忍 db.<name> 限定写法：只取函数名（函数命名空间为全局，与
+			// SHOW FUNCTION STATUS 的列口径一致）。
+			if p.cur().kind == tokDot {
+				p.next()
+				sub, err := p.expect(tokIdent, "function name")
+				if err != nil {
+					return nil, err
+				}
+				name = sub.text
+			}
+			return &ShowCreateFunctionStmt{Name: name}, nil
 		}
 		if err := p.expectKeyword("TABLE"); err != nil {
 			return nil, err

@@ -67,10 +67,17 @@ type jsonNode struct {
 }
 
 // jsonPathStep 路径单步：isIdx 为 true 时取数组下标 idx，否则取对象成员 key。
+// v2.3.0 W15-3 新增通配语义：wild 为 true 时一次匹配多个子节点（`.*` 匹配对象
+// 全部成员值，`[*]` 匹配数组全部元素，由 isIdx 区分二者）；rec 为 true 时按
+// 递归下降（`**` / `..`）匹配任意深度的节点；fromEnd 为 true 时 idx 表示自
+// 数组尾部计数的偏移（`[-1]` / `[last]`）。
 type jsonPathStep struct {
-	isIdx bool
-	idx   int
-	key   string
+	isIdx   bool
+	idx     int
+	key     string
+	wild    bool
+	rec     bool
+	fromEnd bool
 }
 
 // jsonFuncValue 求值 JSON 函数（args 为已求值的实参列表）。
@@ -532,6 +539,11 @@ func decodeJSONFromToken(dec *json.Decoder, tok json.Token) (*jsonNode, error) {
 }
 
 // parseJSONPath 解析 JSON 路径表达式：`$` 起头，后续可跟任意个 `.member` / `[index]`。
+//
+// v2.3.0 W15-3 在既有 `.member` / `[index]` 基础上补齐通配与递归下降：
+//   - `.*` / `[*]`：分别通配对象全部成员值与数组全部元素；
+//   - `**` / `..`：递归下降，匹配任意深度的节点（`$..a` 与 `$**.a` 等价）；
+//   - `[-n]` / `[last]`：自数组尾部计数的下标。
 func parseJSONPath(p string) ([]jsonPathStep, error) {
 	s := strings.TrimSpace(p)
 	if s == "" || s[0] != '$' {
@@ -540,42 +552,51 @@ func parseJSONPath(p string) ([]jsonPathStep, error) {
 	steps := make([]jsonPathStep, 0, 4)
 	i := 1
 	for i < len(s) {
-		switch s[i] {
-		case '.':
-			i++
-			if i < len(s) && s[i] == '"' {
-				i++
-				var b strings.Builder
-				closed := false
-				for i < len(s) {
-					c := s[i]
-					if c == '\\' && i+1 < len(s) {
-						b.WriteByte(s[i+1])
-						i += 2
-						continue
-					}
-					if c == '"' {
-						i++
-						closed = true
-						break
-					}
-					b.WriteByte(c)
-					i++
-				}
-				if !closed {
-					return nil, errf("unterminated quoted member name")
-				}
-				steps = append(steps, jsonPathStep{key: b.String()})
+		// 路径起始处允许直接写 `**` / `*`（`$**.a`、`$*`），与 `.**` / `.*` 等价。
+		if s[i] == '*' {
+			if i+1 < len(s) && s[i+1] == '*' {
+				i += 2
+				steps = append(steps, jsonPathStep{rec: true})
 				continue
 			}
-			start := i
-			for i < len(s) && s[i] != '.' && s[i] != '[' {
+			i++
+			steps = append(steps, jsonPathStep{wild: true})
+			continue
+		}
+		switch s[i] {
+		case '.':
+			// `..` 递归下降（与 `**` 等价），其后可直接跟成员名：`$..a`。
+			if i+1 < len(s) && s[i+1] == '.' {
+				i += 2
+				steps = append(steps, jsonPathStep{rec: true})
+				if i < len(s) && s[i] != '*' && s[i] != '[' && s[i] != '.' {
+					name, next, err := readJSONMemberName(s, i)
+					if err != nil {
+						return nil, err
+					}
+					i = next
+					steps = append(steps, jsonPathStep{key: name})
+				}
+				continue
+			}
+			i++
+			// `.**` 递归下降 / `.*` 通配对象成员值。
+			if i < len(s) && s[i] == '*' {
+				if i+1 < len(s) && s[i+1] == '*' {
+					i += 2
+					steps = append(steps, jsonPathStep{rec: true})
+					continue
+				}
 				i++
+				steps = append(steps, jsonPathStep{wild: true})
+				continue
 			}
-			if start == i {
-				return nil, errf("empty member name after '.'")
+			name, next, err := readJSONMemberName(s, i)
+			if err != nil {
+				return nil, err
 			}
-			steps = append(steps, jsonPathStep{key: s[start:i]})
+			i = next
+			steps = append(steps, jsonPathStep{key: name})
 		case '[':
 			i++
 			start := i
@@ -585,13 +606,29 @@ func parseJSONPath(p string) ([]jsonPathStep, error) {
 			if i >= len(s) {
 				return nil, errf("missing ']' in array index")
 			}
-			num := strings.TrimSpace(s[start:i])
-			n, err := strconv.Atoi(num)
-			if err != nil || n < 0 {
-				return nil, errf("invalid array index %q", num)
+			tok := strings.TrimSpace(s[start:i])
+			i++
+			if tok == "*" {
+				steps = append(steps, jsonPathStep{isIdx: true, wild: true})
+				continue
+			}
+			if strings.EqualFold(tok, "last") {
+				steps = append(steps, jsonPathStep{isIdx: true, fromEnd: true, idx: 1})
+				continue
+			}
+			n, err := strconv.Atoi(tok)
+			if err != nil {
+				return nil, errf("invalid array index %q", tok)
+			}
+			if n < 0 || (n == 0 && strings.HasPrefix(tok, "-")) {
+				// `[-1]` 表示最后一个元素；`[-0]` 无意义，按非法下标处理。
+				if n == 0 {
+					return nil, errf("invalid array index %q", tok)
+				}
+				steps = append(steps, jsonPathStep{isIdx: true, fromEnd: true, idx: -n})
+				continue
 			}
 			steps = append(steps, jsonPathStep{isIdx: true, idx: n})
-			i++
 		default:
 			return nil, errf("unexpected character %q after path step", string(s[i]))
 		}
@@ -599,36 +636,140 @@ func parseJSONPath(p string) ([]jsonPathStep, error) {
 	return steps, nil
 }
 
-// jsonGetPath 按路径取值：不存在或中途类型不符返回 nil。
-func jsonGetPath(n *jsonNode, steps []jsonPathStep) *jsonNode {
-	cur := n
-	for _, st := range steps {
-		if cur == nil {
-			return nil
-		}
-		if st.isIdx {
-			if cur.kind != "array" || st.idx >= len(cur.vals) {
-				return nil
+// readJSONMemberName 读取 `.` 之后的成员名：`"quoted member"` 形式支持转义与
+// 特殊字符，裸名一直读到 `[` 或下一个 `.` 或结尾。
+func readJSONMemberName(s string, i int) (string, int, error) {
+	if i < len(s) && s[i] == '"' {
+		i++
+		var b strings.Builder
+		closed := false
+		for i < len(s) {
+			c := s[i]
+			if c == '\\' && i+1 < len(s) {
+				b.WriteByte(s[i+1])
+				i += 2
+				continue
 			}
-			cur = cur.vals[st.idx]
-			continue
-		}
-		if cur.kind != "object" {
-			return nil
-		}
-		found := false
-		for i, k := range cur.keys {
-			if k == st.key {
-				cur = cur.vals[i]
-				found = true
+			if c == '"' {
+				i++
+				closed = true
 				break
 			}
+			b.WriteByte(c)
+			i++
 		}
-		if !found {
+		if !closed {
+			return "", i, errf("unterminated quoted member name")
+		}
+		return b.String(), i, nil
+	}
+	start := i
+	for i < len(s) && s[i] != '.' && s[i] != '[' {
+		i++
+	}
+	if start == i {
+		return "", i, errf("empty member name after '.'")
+	}
+	return s[start:i], i, nil
+}
+
+// jsonGetPath 按路径取值：不存在或中途类型不符返回 nil。
+//
+// v2.3.0 W15-3：含通配/递归下降的路径按 MySQL 口径回传匹配结果数组（即使只命中
+// 一个节点也保持数组形态）；单选路径仍返回单个节点，保持既有语义不变。
+func jsonGetPath(n *jsonNode, steps []jsonPathStep) *jsonNode {
+	hits := jsonGetPathAll(n, steps)
+	if len(hits) == 0 {
+		return nil
+	}
+	if !jsonPathMultiValued(steps) {
+		return hits[0]
+	}
+	return &jsonNode{kind: "array", vals: hits}
+}
+
+// jsonGetPathAll 按路径取全部命中节点（顺序为文档顺序的深度优先）。
+func jsonGetPathAll(n *jsonNode, steps []jsonPathStep) []*jsonNode {
+	cur := []*jsonNode{n}
+	for _, st := range steps {
+		next := make([]*jsonNode, 0, len(cur))
+		for _, c := range cur {
+			next = jsonStepAll(c, st, next)
+		}
+		cur = next
+		if len(cur) == 0 {
 			return nil
 		}
 	}
 	return cur
+}
+
+// jsonStepAll 在单个节点上应用一步路径，返回全部命中节点。
+func jsonStepAll(cur *jsonNode, st jsonPathStep, out []*jsonNode) []*jsonNode {
+	if cur == nil {
+		return out
+	}
+	switch {
+	case st.rec:
+		// 递归下降：匹配域为当前节点自身及其全部后代。
+		return jsonCollectDescendants(cur, out)
+	case st.wild && st.isIdx:
+		// `[*]`：数组全部元素。
+		if cur.kind != "array" {
+			return out
+		}
+		return append(out, cur.vals...)
+	case st.wild:
+		// `.*`：对象全部成员值。
+		if cur.kind != "object" {
+			return out
+		}
+		return append(out, cur.vals...)
+	case st.isIdx:
+		if cur.kind != "array" {
+			return out
+		}
+		idx := st.idx
+		if st.fromEnd {
+			idx = len(cur.vals) - st.idx
+		}
+		if idx < 0 || idx >= len(cur.vals) {
+			return out
+		}
+		return append(out, cur.vals[idx])
+	default:
+		if cur.kind != "object" {
+			return out
+		}
+		for i, k := range cur.keys {
+			if k == st.key {
+				return append(out, cur.vals[i])
+			}
+		}
+		return out
+	}
+}
+
+// jsonCollectDescendants 深度优先收集节点自身与其全部后代。
+func jsonCollectDescendants(n *jsonNode, out []*jsonNode) []*jsonNode {
+	if n == nil {
+		return out
+	}
+	out = append(out, n)
+	for _, v := range n.vals {
+		out = jsonCollectDescendants(v, out)
+	}
+	return out
+}
+
+// jsonPathMultiValued 判断路径是否含通配或递归下降。
+func jsonPathMultiValued(steps []jsonPathStep) bool {
+	for _, st := range steps {
+		if st.wild || st.rec {
+			return true
+		}
+	}
+	return false
 }
 
 // jsonClone 深拷贝节点（JSON_SET 写入走 copy-on-write，避免共享子树被改动）。
@@ -657,6 +798,10 @@ func jsonSetPath(n *jsonNode, steps []jsonPathStep, val *jsonNode, pathtext stri
 	}
 	st := steps[0]
 	rest := steps[1:]
+	// 通配与递归下降是多值路径，写入口径不明确（MySQL 同样拒绝），直接报错。
+	if st.wild || st.rec {
+		return nil, errf("cannot set JSON path %q: wildcard path is read-only", pathtext)
+	}
 	if st.isIdx {
 		if n.kind == "null" {
 			n = &jsonNode{kind: "array"}
@@ -665,10 +810,18 @@ func jsonSetPath(n *jsonNode, steps []jsonPathStep, val *jsonNode, pathtext stri
 			return nil, errf("cannot set JSON path %q: document element is not an array", pathtext)
 		}
 		out := jsonClone(n)
-		if st.idx > len(out.vals) {
-			return nil, errf("cannot set JSON path %q: array index %d out of range (length %d)", pathtext, st.idx, len(out.vals))
+		idx := st.idx
+		if st.fromEnd {
+			// `[-1]` / `[last]`：自尾部计数，越界按下标越界报错。
+			idx = len(out.vals) - st.idx
+			if idx < 0 {
+				return nil, errf("cannot set JSON path %q: array index -%d out of range (length %d)", pathtext, st.idx, len(out.vals))
+			}
 		}
-		if st.idx == len(out.vals) {
+		if idx > len(out.vals) {
+			return nil, errf("cannot set JSON path %q: array index %d out of range (length %d)", pathtext, idx, len(out.vals))
+		}
+		if idx == len(out.vals) {
 			child, err := jsonSetPath(nil, rest, val, pathtext)
 			if err != nil {
 				return nil, err
@@ -676,11 +829,11 @@ func jsonSetPath(n *jsonNode, steps []jsonPathStep, val *jsonNode, pathtext stri
 			out.vals = append(out.vals, child)
 			return out, nil
 		}
-		child, err := jsonSetPath(out.vals[st.idx], rest, val, pathtext)
+		child, err := jsonSetPath(out.vals[idx], rest, val, pathtext)
 		if err != nil {
 			return nil, err
 		}
-		out.vals[st.idx] = child
+		out.vals[idx] = child
 		return out, nil
 	}
 	if n.kind == "null" {

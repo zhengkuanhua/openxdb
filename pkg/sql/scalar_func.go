@@ -98,7 +98,16 @@ func evalFuncCall(fn string, args []Value, argIsJSON []bool) (Value, error) {
 	if v, ok, err := scalarFuncValue(fn, args); ok || err != nil {
 		return v, err
 	}
-	return jsonFuncValue(fn, args, argIsJSON)
+	// v2.3.0 W15-1：用户定义函数（CREATE FUNCTION 登记在 m:procedures）在
+	// 表达式中的调用，见 user_func.go。内建函数优先，未命中内建才回落目录。
+	if v, ok, err := evalUserFuncValue(fn, args); ok || err != nil {
+		return v, err
+	}
+	if isJSONFuncName(strings.ToUpper(fn)) {
+		return jsonFuncValue(fn, args, argIsJSON)
+	}
+	// 既非内建标量/JSON 函数、也不在函数目录：保持 v2.1.4 W4 之前的报错文本。
+	return Value{}, errf("function %q not supported", fn)
 }
 
 // scalarFuncValue 求值非 JSON 标量函数。

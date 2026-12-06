@@ -84,8 +84,12 @@ func TestW10ShowFunctionStatus(t *testing.T) {
 		t.Fatalf("SHOW PROCEDURES: want 1 row, got %d", len(rows))
 	}
 
-	// SHOW CREATE FUNCTION 不在支持范围。
-	mustErr(t, e, "SHOW CREATE FUNCTION sx_f_a", "not supported")
+	// v2.3.0 W15-4：SHOW CREATE FUNCTION 已接入，旧“not supported”口径作废，
+	// 改校验重建结果（详细口径见 w15_show_test.go TestW15ShowCreateFunction）。
+	cfRes := mustExec(t, e, "SHOW CREATE FUNCTION sx_f_a")
+	if len(cfRes.Rows) != 1 || cfRes.Rows[0][0].String() != "sx_f_a" {
+		t.Fatalf("SHOW CREATE FUNCTION sx_f_a: unexpected result %+v", cfRes.Rows)
+	}
 }
 
 func TestW10FunctionProcedureNameConflict(t *testing.T) {

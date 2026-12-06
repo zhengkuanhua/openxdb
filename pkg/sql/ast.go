@@ -271,9 +271,13 @@ type InsertStmt struct {
 	Table   string
 	Columns []string // 空 = 全部列按定义序
 	Rows    [][]Value
-	OnDup   *OnDuplicateUpdate // M10：ON DUPLICATE KEY UPDATE 赋值项
-	Replace bool               // M10：REPLACE INTO 语义
-	Select  *SelectStmt        // T42：INSERT INTO ... SELECT 源（非空时忽略 Rows）
+	// RowExprs 与 Rows 同形对齐的表达式行（v2.3.0 W15-2）：RowExprs[i][j] 非 nil
+	// 表示该单元格是算术/函数表达式，执行层求值后覆盖 Rows[i][j]；nil 走原字面量
+	// 路径。为 nil 或元素为 nil 时行为与 W15-2 之前完全一致。
+	RowExprs [][]*Expr
+	OnDup    *OnDuplicateUpdate // M10：ON DUPLICATE KEY UPDATE 赋值项
+	Replace  bool               // M10：REPLACE INTO 语义
+	Select   *SelectStmt        // T42：INSERT INTO ... SELECT 源（非空时忽略 Rows）
 	// viewWrite 可更新视图写重写标记（v1.19.0 A1）：非 nil 表示本语句对象
 	// 已由 rewriteUpdatableViewDML 处理过，再次进入直接复用首次结论；
 	// 不参与解析、比较与输出。
@@ -603,6 +607,10 @@ type ProcedureMeta struct {
 	// 存量条目该两字段为空，等价于存储过程。
 	Returns    string `json:"returns,omitempty"`
 	IsFunction bool   `json:"is_function,omitempty"`
+	// Compound 为 v2.3.0 W15-4 新增：创建时函数体是否为 BEGIN...END 复合体。
+	// Body 只存 BEGIN 与 END 之间的内容（包裹词不入库），SHOW CREATE FUNCTION
+	// 重建时凭本字段决定是否补回 BEGIN/END；存量条目为 false（按单语句体重建）。
+	Compound bool `json:"compound,omitempty"`
 }
 
 // CreateProcedureStmt CREATE PROCEDURE <name> [( [IN] <param> <TYPE> [, ...] )]
@@ -636,6 +644,9 @@ type CreateFunctionStmt struct {
 	Returns     string
 	Body        string
 	IfNotExists bool
+	// Compound 标记函数体原文是否为 BEGIN...END 复合体（v2.3.0 W15-4），
+	// 供 SHOW CREATE FUNCTION 重建时补回包裹词。
+	Compound bool
 }
 
 func (CreateFunctionStmt) stmt() {}
@@ -657,6 +668,15 @@ type ShowFunctionStatusStmt struct {
 }
 
 func (ShowFunctionStatusStmt) stmt() {}
+
+// ShowCreateFunctionStmt SHOW CREATE FUNCTION <name>（v2.3.0 W15-4）：
+// 基于存储函数元数据（ProcedureMeta，IsFunction=true）重建 CREATE FUNCTION 文本，
+// 供 mysqldump / 第三方工具读取。与 SHOW CREATE TABLE 同属 DDL 回显族。
+type ShowCreateFunctionStmt struct {
+	Name string
+}
+
+func (ShowCreateFunctionStmt) stmt() {}
 
 // CallStmt CALL <name> [( <expr> [, <expr> ...] )]（M15-3 / P0-2）。
 // Args 为实参表达式列表（支持字面量、@var 引用及算术表达式，如 CALL p(@n - 1)），

@@ -419,6 +419,9 @@ func NewExecutor(tm txn.TxnManager) *Executor {
 	e.pipelineFlush.Store(true)
 	e.snapshotLockExternal.Store(true)
 	e.sessionLockSplit.Store(true)
+	// v2.3.0 W15-1：登记本执行器的用户函数目录读取器，使表达式求值期可以
+	// 调用 CREATE FUNCTION 定义的函数（见 user_func.go）。
+	e.installUserFuncLookup()
 	return e
 }
 
@@ -1079,6 +1082,12 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 	case *ShowFunctionStatusStmt:
 		// v2.2.0 W10（TC-FUN-113）：SHOW FUNCTION STATUS。
 		return e.execShowFunctionStatus(sess, s)
+	case *ShowCreateFunctionStmt:
+		// v2.3.0 W15-4：SHOW CREATE FUNCTION <name>。
+		return e.execShowCreateFunction(sess, s)
+	case *ShowAuditLogStmt:
+		// v2.3.0 W15-5：SHOW AUDITLOG [LIMIT n]（M17-1 审计，parser 接入前仅有 AST）。
+		return e.execShowAuditLog(sess, s)
 	case *CallStmt:
 		return e.execCall(sess, s)
 	case *CreateUserStmt:
@@ -2835,6 +2844,54 @@ func (e *Executor) execAlterTable(sess *Session, s *AlterTableStmt) (*Result, er
 
 // ---- DML ----
 
+// applyInsertRowExprs 对 INSERT ... VALUES 中登记为表达式的单元格求值，把结果写回
+// Rows 对应槽位（v2.3.0 W15-2）。表达式按无行上下文求值，因此只允许字面量、
+// NEW./OLD. 行引用（已由触发器替换阶段物化为字面量）与标量函数调用；出现裸列
+// 引用时报错，避免拿 nil 行做列取值。
+func (e *Executor) applyInsertRowExprs(s *InsertStmt) error {
+	if len(s.RowExprs) == 0 {
+		return nil
+	}
+	for i := range s.RowExprs {
+		if i >= len(s.Rows) {
+			break
+		}
+		for j, ex := range s.RowExprs[i] {
+			if ex == nil || j >= len(s.Rows[i]) {
+				continue
+			}
+			if err := checkNoColumnRef(ex); err != nil {
+				return err
+			}
+			v, err := evalExprForRow(nil, nil, ex)
+			if err != nil {
+				return err
+			}
+			s.Rows[i][j] = v
+		}
+	}
+	return nil
+}
+
+// checkNoColumnRef 校验表达式树中不含裸列引用（无行上下文求值的前置条件）。
+func checkNoColumnRef(ex *Expr) error {
+	if ex == nil {
+		return nil
+	}
+	if ex.Fn == "" && ex.Op == "" && ex.Val == nil && ex.Col != "" {
+		return &SQLError{Msg: "column " + qualifiedName(ex.Ref, ex.Col) + " is not allowed in VALUES expression"}
+	}
+	for _, a := range ex.Args {
+		if err := checkNoColumnRef(a); err != nil {
+			return err
+		}
+	}
+	if err := checkNoColumnRef(ex.Left); err != nil {
+		return err
+	}
+	return checkNoColumnRef(ex.Right)
+}
+
 func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 	// P0 HA：写入 fencing 检查（陈旧主 epoch 被拒；开关关闭时放行）。
 	if err := e.writeFenceCheck(); err != nil {
@@ -2846,6 +2903,10 @@ func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 	// M18-C：information_schema 为只读虚拟目录，禁止 INSERT。
 	if isInfoSchemaName(s.Table) {
 		return nil, &SQLError{Msg: "cannot insert into information_schema"}
+	}
+	// v2.3.0 W15-2：VALUES 表达式单元格先求值覆盖字面量槽位，后续行处理逻辑不变。
+	if err := e.applyInsertRowExprs(s); err != nil {
+		return nil, err
 	}
 	auto := e.autocommit(sess)
 	// v1.8.0 同事务原子性：autocommit 下若该表该事件存在触发器，临时提升

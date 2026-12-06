@@ -252,10 +252,14 @@ func TestJSONInvalidInput(t *testing.T) {
 	e := newEngine(t)
 	mustErr(t, e, "SELECT JSON_EXTRACT('{bad}', '$.a')", "invalid JSON text")
 	mustErr(t, e, "SELECT JSON_EXTRACT('{\"a\": 1}', 'a.b')", "invalid JSON path")
-	mustErr(t, e, "SELECT JSON_EXTRACT('{\"a\": 1}', '$..a')", "empty member name")
+	// v2.3.0 W15-3：`$..a` 由"空成员名报错"升格为递归下降语义，改断言命中值。
+	jsonWantText(t, e, "SELECT JSON_EXTRACT('{\"a\": 1}', '$..a')", "[1]")
 	mustErr(t, e, "SELECT JSON_EXTRACT('{\"a\": 1}', '$.a[')", "missing ']'")
 	mustErr(t, e, "SELECT JSON_EXTRACT('{\"a\": 1}', '$.\"a')", "unterminated quoted member")
-	mustErr(t, e, "SELECT JSON_LENGTH('[1]', '$[-1]')", "invalid array index")
+	// v2.3.0 W15-3：负下标升格为自尾部计数语义。
+	if rows := mustRows(t, e, "SELECT JSON_LENGTH('[1]', '$[-1]')"); rows[0][0].I != 1 {
+		t.Fatalf("JSON_LENGTH('$[-1]') 期望 1，实际 %+v", rows[0][0])
+	}
 	mustErr(t, e, "SELECT JSON_SET('{bad}', '$.a', 1)", "invalid JSON text")
 	// 路径实参必须是字符串。
 	mustErr(t, e, "SELECT JSON_EXTRACT('{\"a\": 1}', 5)", "path expression must be a string")
