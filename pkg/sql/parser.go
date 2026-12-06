@@ -239,8 +239,19 @@ func (p *parser) parseSet() (Stmt, error) {
 		}
 		switch p.cur().kind {
 		case tokNumber:
-			n, _ := strconv.ParseInt(p.cur().text, 10, 64)
-			s.VarVal = IntVal(n)
+			// W13-1：数字字面量按 MySQL 口径取值——整数存 INT，带小数点/指数的
+			// 存 DECIMAL（此前 ParseInt 失败会静默写入 0，SET @d=1.5 读出为 0）。
+			txt := userVarNumberText(p.cur().text)
+			if n, perr := strconv.ParseInt(txt, 10, 64); perr == nil {
+				s.VarVal = IntVal(n)
+			} else {
+				sc := userVarDecimalScale(txt)
+				scaled, _, derr := parseDecimalScaled(txt, sc)
+				if derr != nil {
+					return nil, errf("invalid numeric value %q for user variable at %d", txt, p.cur().pos)
+				}
+				s.VarVal = decValScaled(scaled, sc)
+			}
 			p.next()
 		case tokString:
 			s.VarVal = StrVal(p.cur().text)
@@ -3420,16 +3431,32 @@ func qualifiedName(ref, col string) string {
 	return ref + "." + col
 }
 
+// isAtomUserVar 判断表达式是否为"纯用户变量原子"（SELECT @a 这种，
+// 无运算符、无函数调用），用于投影列保留 Var 直取路径。
+func isAtomUserVar(x *Expr) bool {
+	return x != nil && x.Op == "" && x.Fn == "" && x.Left == nil && x.Right == nil &&
+		x.Val != nil && x.Val.Kind == "VAR"
+}
+
 func (p *parser) parseSelectColumn() (SelectColumn, error) {
 	if p.cur().kind == tokStar {
 		p.next()
 		return SelectColumn{Raw: "*", Name: "*"}, nil
 	}
-	// M18-C：SELECT @var 用户变量（无 FROM 时求值）
+	// W13-1：SELECT @var 及以用户变量为原子参与算术表达式的列
+	//（SELECT @a / SELECT @a+1 / SELECT @a*2）。纯变量保持 Var 直取路径
+	//（evalSelect 常量投影直读会话值），复合表达式交给通用 parseExpr 填 Expr。
 	if p.cur().kind == tokVar {
-		v := p.cur().text
-		p.next()
-		sc := SelectColumn{Raw: v, Var: v, Name: v}
+		expr, err := p.parseExpr()
+		if err != nil {
+			return SelectColumn{}, err
+		}
+		sc := SelectColumn{Raw: expr.Raw, Name: expr.Raw}
+		if isAtomUserVar(expr) {
+			sc.Var = expr.Val.S
+		} else {
+			sc.Expr = expr
+		}
 		if err := p.parseSelectAlias(&sc); err != nil {
 			return SelectColumn{}, err
 		}

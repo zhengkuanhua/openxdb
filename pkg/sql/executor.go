@@ -3540,7 +3540,7 @@ func (e *Executor) resolveWhereVars(sess *Session, w *Where) error {
 	for i := range w.Conds {
 		c := &w.Conds[i]
 		if c.Val.Kind == "VAR" {
-			v, ok := sess.userVars[c.Val.S]
+			v, ok := sess.userVars[userVarKey(c.Val.S)]
 			if !ok {
 				return &SQLError{Msg: "user variable not set: " + c.Val.S}
 			}
@@ -3551,7 +3551,7 @@ func (e *Executor) resolveWhereVars(sess *Session, w *Where) error {
 				b := &c.LeftCase.Branches[j]
 				for k := range b.Conds.Conds {
 					if b.Conds.Conds[k].Val.Kind == "VAR" {
-						v, ok := sess.userVars[b.Conds.Conds[k].Val.S]
+						v, ok := sess.userVars[userVarKey(b.Conds.Conds[k].Val.S)]
 						if !ok {
 							return &SQLError{Msg: "user variable not set: " + b.Conds.Conds[k].Val.S}
 						}
@@ -3559,6 +3559,51 @@ func (e *Executor) resolveWhereVars(sess *Session, w *Where) error {
 					}
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// resolveExprVars 递归把表达式中的 @var 原子替换为会话当前值（W13-1）。
+// 覆盖运算节点（Op/Left/Right）与函数实参（Fn/Args）；变量未设置时报错，
+// 与 resolveWhereVars 同一口径。替换只改本次语句的 AST（解析产物按语句
+// 独立），不回流到其他连接，故不影响会话隔离。
+func (e *Executor) resolveExprVars(sess *Session, x *Expr) error {
+	if x == nil {
+		return nil
+	}
+	if x.Val != nil && x.Val.Kind == "VAR" {
+		name := x.Val.S
+		v, ok := sess.userVars[userVarKey(name)]
+		if !ok {
+			return &SQLError{Msg: "user variable not set: " + name}
+		}
+		x.Val = &v
+	}
+	if err := e.resolveExprVars(sess, x.Left); err != nil {
+		return err
+	}
+	if err := e.resolveExprVars(sess, x.Right); err != nil {
+		return err
+	}
+	for _, a := range x.Args {
+		if err := e.resolveExprVars(sess, a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resolveSelectColumnVars 在投影前替换列表达式中的用户变量（W13-1）：
+// SELECT @a+1 / SELECT k+@n FROM t 这类复合表达式依赖该替换才能求值；
+// 纯变量列走 SelectColumn.Var 直取路径，无需替换。
+func (e *Executor) resolveSelectColumnVars(sess *Session, s *SelectStmt) error {
+	for i := range s.Columns {
+		if s.Columns[i].Expr == nil {
+			continue
+		}
+		if err := e.resolveExprVars(sess, s.Columns[i].Expr); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -3594,6 +3639,11 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 	if len(s.Unions) > 0 {
 		return e.execUnionSelect(sess, s)
 	}
+	// W13-1：投影表达式中的用户变量先按会话值替换（SELECT @a+1、SELECT k+@n FROM t），
+	// 纯变量列由下方 sc.Var 分支直取会话 map，未设置时报 user variable not set。
+	if err := e.resolveSelectColumnVars(sess, s); err != nil {
+		return nil, err
+	}
 	// 无 FROM 常量投影：SELECT 1 / SELECT 'x' / SELECT 1+2 / SELECT @var（M18-C / T45）。
 	// 兼容 mysql CLI 的 SELECT 1、Connector/J 连接探测等无表查询。
 	// 注意：FROM 为子查询时 s.From 为空但 s.Subquery 非空，必须走正常执行路径。
@@ -3612,7 +3662,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 			case sc.Var != "":
 				// M18-C：用户变量取值（未设置报错）。
 				var ok bool
-				v, ok = sess.userVars[sc.Var]
+				v, ok = sess.userVars[userVarKey(sc.Var)]
 				if !ok {
 					return nil, &SQLError{Msg: "user variable not set: " + sc.Var}
 				}
@@ -8901,7 +8951,9 @@ func (e *Executor) execShowSlowSummary(topN int) (*Result, error) {
 func (e *Executor) execSet(sess *Session, s *SetStmt) (*Result, error) {
 	// M18-C：SET @var = value 用户变量赋值（会话级）。
 	if s.Var != "" {
-		sess.userVars[s.Var] = s.VarVal
+		// W13-1：用户变量名大小写不敏感，统一按归一化键存取（会话内隔离）。
+		key := userVarKey(s.Var)
+		sess.userVars[key] = s.VarVal
 		return &Result{Columns: []string{"variable", "value"}}, nil
 	}
 	// P2-13：SET [SESSION] TRANSACTION ISOLATION LEVEL <level>。
@@ -9042,7 +9094,7 @@ func (e *Executor) expandPrepared(sess *Session, sqlText string, args []string) 
 // resolvePreparedArg 解析单个 EXECUTE 参数：@var 查会话用户变量；数字/字符串字面量原样。
 func (e *Executor) resolvePreparedArg(sess *Session, arg string) (string, error) {
 	if strings.HasPrefix(arg, "@") {
-		v, ok := sess.userVars[arg]
+		v, ok := sess.userVars[userVarKey(arg)]
 		if !ok {
 			return "", &SQLError{Msg: "user variable not set: " + arg}
 		}

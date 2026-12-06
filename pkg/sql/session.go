@@ -1,10 +1,56 @@
 package sql
 
 import (
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/zhengkuanhua/openxdb/pkg/txn"
 )
+
+// userVarKey 归一化用户变量名作为会话内 map 键（v2.3.0 W13-1）。
+// MySQL 语义：用户变量名大小写不敏感（@@lower_case_table_names 无关），
+// SET @A=1 之后 SELECT @a 可见；同时统一补齐 "@" 前缀，兼容少数不带
+// 前缀的内部调用点。会话隔离由 userVars 挂在 Session 上天然保证：每个
+// TCP 连接一个 Session，互不可见。
+func userVarKey(name string) string {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return n
+	}
+	if !strings.HasPrefix(n, "@") {
+		n = "@" + n
+	}
+	return strings.ToLower(n)
+}
+
+// userVarNumberText 把带指数的数字字面量规整为普通十进制文本
+// （1e3 → 1000，1.5e-2 → 0.015）；非指数形态原样返回。
+func userVarNumberText(txt string) string {
+	if !strings.ContainsAny(txt, "eE") {
+		return txt
+	}
+	f, err := strconv.ParseFloat(txt, 64)
+	if err != nil {
+		return txt
+	}
+	return strconv.FormatFloat(f, 'f', -1, 64)
+}
+
+// userVarDecimalScale 取数字字面量的小数位，作为 DECIMAL 用户变量的 scale
+// （SET @d=1.5 → scale 1；无小数点时回退默认 decScale）。
+func userVarDecimalScale(txt string) int {
+	txt = userVarNumberText(txt)
+	dot := strings.IndexByte(txt, '.')
+	if dot < 0 {
+		return decScale
+	}
+	n := len(txt) - dot - 1
+	if n <= 0 || n > maxDecScale {
+		return decScale
+	}
+	return n
+}
 
 // Session 会话对象：承载会话级显式事务状态与快照版本。
 //
