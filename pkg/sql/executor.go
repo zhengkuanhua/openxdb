@@ -1049,6 +1049,9 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 		return e.execDropView(sess, s)
 	case *ShowViewsStmt:
 		return e.execShowViews(sess)
+	case *RepairViewOwnerStmt:
+		// v2.4.0 W16-3：存量视图/物化视图库归属迁移。
+		return e.execRepairViewOwner(sess, s)
 	case *CreateMatViewStmt:
 		return e.execCreateMatView(sess, s)
 	case *RefreshMatViewStmt:
@@ -8248,6 +8251,90 @@ func (e *Executor) execShowViews(sess *Session) (*Result, error) {
 		})
 	}
 	return res, nil
+}
+
+// execRepairViewOwner 执行 REPAIR VIEW OWNER [TO] <db>（v2.4.0 W16-3）：
+// 把 v2.4.0 之前写入、视图目录中缺少库归属（ViewMeta.DB / MatViewMeta.DB
+// 为空，运行期按 default 归属）的存量条目一次性迁移到指定库。
+//
+// 迁移与冲突判定在 repairViewOwner 中完成（先全检后改动），这里只负责加载
+// 目录、校验目标库、落盘与事务提交。
+func (e *Executor) execRepairViewOwner(sess *Session, s *RepairViewOwnerStmt) (*Result, error) {
+	if s == nil || strings.TrimSpace(s.DB) == "" {
+		return nil, &SQLError{Msg: "REPAIR VIEW OWNER requires a database name"}
+	}
+	target := strings.TrimSpace(s.DB)
+	tx, err := e.getTx(sess)
+	if err != nil {
+		return nil, err
+	}
+	auto := e.autocommit(sess)
+	if auto {
+		defer tx.Rollback()
+	}
+	dbs, err := loadDatabases(tx.Get)
+	if err != nil {
+		return nil, err
+	}
+	if target != defaultDB && !findDatabase(dbs, target) {
+		return nil, &SQLError{Msg: "unknown database: " + target}
+	}
+	views, err := loadViews(tx.Get)
+	if err != nil {
+		return nil, err
+	}
+	mvs, err := loadMatViews(tx.Get)
+	if err != nil {
+		return nil, err
+	}
+	tabs, err := loadTables(tx.Get)
+	if err != nil {
+		return nil, err
+	}
+	repairedViews, repairedMVs, repairedShadow, err := repairViewOwner(views, mvs, tabs, target)
+	if err != nil {
+		return nil, err
+	}
+	if repairedViews > 0 {
+		raw, err := saveViews(views)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Put(viewsKey, raw); err != nil {
+			return nil, err
+		}
+	}
+	if repairedMVs > 0 {
+		raw, err := saveMatViews(mvs)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Put(matViewsKey, raw); err != nil {
+			return nil, err
+		}
+	}
+	if repairedShadow > 0 {
+		raw, err := saveTables(tabs)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Put(metaKey, raw); err != nil {
+			return nil, err
+		}
+	}
+	if auto {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	return &Result{
+		Columns: []string{"repaired_views", "repaired_matviews", "repaired_shadow_tables"},
+		Rows: [][]Value{{
+			IntVal(int64(repairedViews)),
+			IntVal(int64(repairedMVs)),
+			IntVal(int64(repairedShadow)),
+		}},
+	}, nil
 }
 
 // expandViews 将 SELECT 中 FROM / JOIN 引用的视图展开为定义（子查询）。

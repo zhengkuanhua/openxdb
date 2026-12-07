@@ -519,6 +519,18 @@ type ShowViewsStmt struct{}
 
 func (ShowViewsStmt) stmt() {}
 
+// RepairViewOwnerStmt REPAIR VIEW OWNER [TO] <db>（v2.4.0 W16-3）。
+//
+// 把 v2.4.0 之前创建、视图目录中没有库归属字段（DB 为空，运行时按 default
+// 库归属）的视图与物化视图一次性迁移到指定库：视图与物化视图条目补上 DB，
+// 物化视图的影子表同步改归属，避免刷新时按新库定位不到影子表。
+// 冲突（目标库已有同名视图/物化视图/表）时整体失败、不做任何修改。
+type RepairViewOwnerStmt struct {
+	DB string
+}
+
+func (RepairViewOwnerStmt) stmt() {}
+
 // CreateMatViewStmt CREATE MATERIALIZED VIEW <name> AS <SELECT>（M15 物化视图）。
 // 物化视图本质是一张"影子表"：定义以 SelectStmt 持久化于 m:matviews，
 // SELECT 直接读同名影子表，REFRESH 全量重算写回。

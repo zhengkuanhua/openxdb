@@ -108,6 +108,10 @@ func (p *parser) parseStmt() (Stmt, error) {
 		case strings.EqualFold(p.cur().text, "START"):
 			// v2.2.0 W10（TC-TXN-101）：START TRANSACTION 同样未注册进关键字表。
 			return p.parseStartTransaction()
+		case strings.EqualFold(p.cur().text, "REPAIR"):
+			// v2.4.0 W16-3：REPAIR VIEW OWNER 未注册进关键字表（避免与列名/
+			// 表名冲突），按标识符文本分派。
+			return p.parseRepair()
 		}
 	}
 	if p.cur().kind != tokKeyword {
@@ -188,6 +192,36 @@ func (p *parser) parseStmt() (Stmt, error) {
 		return p.parseRevoke()
 	}
 	return nil, errf("unsupported statement %q at %d", p.cur().text, p.cur().pos)
+}
+
+// parseRepair 解析维护类语句（v2.4.0 W16-3）：
+//
+//	REPAIR VIEW OWNER [TO|FOR|IN] <db>   存量视图/物化视图库归属迁移
+//
+// 库名省略 TO/FOR/IN 时直接书写；库名允许关键字形式（expectName），
+// 例如 db 名为 user。REPAIR 未注册进关键字表，由 parseStmt 按标识符分派。
+func (p *parser) parseRepair() (Stmt, error) {
+	p.next() // 消费 REPAIR
+	if !p.acceptWord("VIEW") {
+		return nil, errf("expected VIEW after REPAIR at %d, got %q", p.cur().pos, p.cur().text)
+	}
+	if !p.acceptWord("OWNER") {
+		return nil, errf("expected OWNER after REPAIR VIEW at %d, got %q", p.cur().pos, p.cur().text)
+	}
+	for _, w := range []string{"TO", "FOR", "IN"} {
+		if p.acceptWord(w) {
+			break
+		}
+	}
+	nameTok, err := p.expectName("database name")
+	if err != nil {
+		return nil, err
+	}
+	db := strings.TrimSpace(nameTok.text)
+	if db == "" || strings.Contains(db, ".") {
+		return nil, errf("expected database name at %d, got %q", nameTok.pos, nameTok.text)
+	}
+	return &RepairViewOwnerStmt{DB: db}, nil
 }
 
 // parseStartTransaction 解析 START TRANSACTION [READ WRITE | READ ONLY]（v2.2.0 W10 / TC-TXN-101）。

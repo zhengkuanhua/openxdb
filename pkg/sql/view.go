@@ -235,3 +235,63 @@ func viewSummary(s *SelectStmt) string {
 	}
 	return out
 }
+
+// repairViewOwner 把缺少库归属的存量视图 / 物化视图条目归属到 target 库
+// （v2.4.0 W16-3 升级路径，供 REPAIR VIEW OWNER 使用）。
+//
+// 只处理 DB 为空的条目——v2.4.0 之前写入的目录没有库字段，运行期一律按
+// default 归属；显式带库归属的条目不动，因此该操作幂等。物化视图的影子表
+// （与物化视图同名、原属 default 的表）同步迁移，否则刷新时按新库定位影子表
+// 会失败。
+//
+// 所有冲突检查先于任何修改：目标库已有同名视图 / 物化视图 / 表即整体失败，
+// 不会留下半迁移状态。调用方负责持锁、落盘与事务提交。
+func repairViewOwner(views []*ViewMeta, mvs []*MatViewMeta, tabs []*TableMeta, target string) (int, int, int, error) {
+	if strings.TrimSpace(target) == "" {
+		return 0, 0, 0, &SQLError{Msg: "REPAIR VIEW OWNER requires a database name"}
+	}
+	// 冲突预检。
+	for _, v := range views {
+		if v == nil || v.DB != "" {
+			continue
+		}
+		if findViewInDB(views, target, v.Name) != nil {
+			return 0, 0, 0, &SQLError{Msg: "repair view owner conflict: view " + v.Name + " already exists in database " + target}
+		}
+	}
+	for _, m := range mvs {
+		if m == nil || m.DB != "" {
+			continue
+		}
+		for _, other := range mvs {
+			if other != nil && other.Name == m.Name && mvDBOf(other) == target {
+				return 0, 0, 0, &SQLError{Msg: "repair view owner conflict: materialized view " + m.Name + " already exists in database " + target}
+			}
+		}
+		if findTableInDB(tabs, target, m.Name) != nil {
+			return 0, 0, 0, &SQLError{Msg: "repair view owner conflict: table " + m.Name + " already exists in database " + target}
+		}
+	}
+	repairedViews, repairedMVs, repairedShadow := 0, 0, 0
+	for _, v := range views {
+		if v == nil || v.DB != "" {
+			continue
+		}
+		v.DB = target
+		repairedViews++
+	}
+	for _, m := range mvs {
+		if m == nil || m.DB != "" {
+			continue
+		}
+		m.DB = target
+		repairedMVs++
+		// 存量影子表同样无库归属（按 default 归属），按 (default, 名) 精确
+		// 定位，避免误迁移其他库里同名的普通表。
+		if shadow := findTableInDB(tabs, defaultDB, m.Name); shadow != nil {
+			shadow.DB = target
+			repairedShadow++
+		}
+	}
+	return repairedViews, repairedMVs, repairedShadow, nil
+}
