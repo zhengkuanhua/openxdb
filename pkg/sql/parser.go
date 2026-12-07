@@ -1101,13 +1101,29 @@ func (p *parser) parseCreate() (Stmt, error) {
 		return nil, err
 	}
 	// v2.2.0 W10（TC-VIEW-101）：CREATE OR REPLACE VIEW。OR REPLACE 是 MySQL 视图语法，
-	// 仅视图支持，本分支限定紧随 VIEW；其余对象出现 OR REPLACE 直接报语法错误。
+	// v2.4.0 W17-1 起同时支持 CREATE OR REPLACE FUNCTION（同名覆盖）；其余对象出现
+	// OR REPLACE 直接报语法错误。
 	if strings.EqualFold(p.cur().text, "OR") && p.pos+1 < len(p.toks) &&
 		strings.EqualFold(p.toks[p.pos+1].text, "REPLACE") {
 		p.next() // OR
 		p.next() // REPLACE
+		if strings.EqualFold(p.cur().text, "FUNCTION") {
+			st, err := p.parseCreateFunction()
+			if err != nil {
+				return nil, err
+			}
+			cf, ok := st.(*CreateFunctionStmt)
+			if !ok {
+				return nil, errf("expected CREATE FUNCTION after OR REPLACE at %d", p.cur().pos)
+			}
+			if cf.IfNotExists {
+				return nil, errf("IF NOT EXISTS is not allowed together with OR REPLACE at %d", p.cur().pos)
+			}
+			cf.OrReplace = true
+			return cf, nil
+		}
 		if !strings.EqualFold(p.cur().text, "VIEW") {
-			return nil, errf("expected VIEW after OR REPLACE at %d, got %q", p.cur().pos, p.cur().text)
+			return nil, errf("expected VIEW or FUNCTION after OR REPLACE at %d, got %q", p.cur().pos, p.cur().text)
 		}
 		st, err := p.parseCreateView()
 		if err != nil {

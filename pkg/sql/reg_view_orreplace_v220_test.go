@@ -38,8 +38,8 @@ func TestW10CreateOrReplaceView(t *testing.T) {
 	mustErr(t, e, "CREATE OR REPLACE VIEW IF NOT EXISTS v1 AS SELECT id FROM users", "IF NOT EXISTS is not allowed")
 
 	// 非视图对象不支持 OR REPLACE。
-	mustErr(t, e, "CREATE OR REPLACE TABLE t9 (id INT)", "expected VIEW after OR REPLACE")
-	mustErr(t, e, "CREATE OR REPLACE MATERIALIZED VIEW mv9 AS SELECT id FROM users", "expected VIEW after OR REPLACE")
+	mustErr(t, e, "CREATE OR REPLACE TABLE t9 (id INT)", "expected VIEW or FUNCTION after OR REPLACE")
+	mustErr(t, e, "CREATE OR REPLACE MATERIALIZED VIEW mv9 AS SELECT id FROM users", "expected VIEW or FUNCTION after OR REPLACE")
 }
 
 func TestW10CreateOrReplaceViewKeepsDependents(t *testing.T) {

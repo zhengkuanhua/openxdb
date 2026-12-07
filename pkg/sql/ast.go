@@ -663,6 +663,9 @@ type CreateFunctionStmt struct {
 	// Compound 标记函数体原文是否为 BEGIN...END 复合体（v2.3.0 W15-4），
 	// 供 SHOW CREATE FUNCTION 重建时补回包裹词。
 	Compound bool
+	// OrReplace 标记 CREATE OR REPLACE FUNCTION（v2.4.0 W17-1）：同名函数已存在
+	// 时整体覆盖定义，不存在则等同普通创建；与 IfNotExists 互斥。
+	OrReplace bool
 }
 
 func (CreateFunctionStmt) stmt() {}

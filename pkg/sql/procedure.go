@@ -1837,26 +1837,40 @@ func (e *Executor) execCreateFunction(sess *Session, s *CreateFunctionStmt) (*Re
 	if err != nil {
 		return nil, err
 	}
+	// v2.4.0 W17-1：CREATE OR REPLACE FUNCTION 命中同名函数时就地覆盖定义，
+	// 保留 CreatedAt 只更新 ModifiedAt；同名过程仍视为冲突（跨类型不可覆盖）。
+	var replaceTarget *ProcedureMeta
 	if existing := findProcedure(procs, s.Name); existing != nil {
 		if !existing.IsFunction {
 			return nil, &SQLError{Msg: "name already used by a procedure: " + s.Name}
 		}
-		if s.IfNotExists {
-			return &Result{}, nil
+		if !s.OrReplace {
+			if s.IfNotExists {
+				return &Result{}, nil
+			}
+			return nil, &SQLError{Msg: "function already exists: " + s.Name}
 		}
-		return nil, &SQLError{Msg: "function already exists: " + s.Name}
+		replaceTarget = existing
 	}
 	createdAt := time.Now().UTC().Format("2006-01-02 15:04:05")
-	procs = append(procs, &ProcedureMeta{
-		Name:       s.Name,
-		Params:     s.Params,
-		Body:       s.Body,
-		CreatedAt:  createdAt,
-		ModifiedAt: createdAt,
-		Returns:    s.Returns,
-		IsFunction: true,
-		Compound:   s.Compound,
-	})
+	if replaceTarget != nil {
+		replaceTarget.Params = s.Params
+		replaceTarget.Returns = s.Returns
+		replaceTarget.Body = s.Body
+		replaceTarget.Compound = s.Compound
+		replaceTarget.ModifiedAt = createdAt
+	} else {
+		procs = append(procs, &ProcedureMeta{
+			Name:       s.Name,
+			Params:     s.Params,
+			Body:       s.Body,
+			CreatedAt:  createdAt,
+			ModifiedAt: createdAt,
+			Returns:    s.Returns,
+			IsFunction: true,
+			Compound:   s.Compound,
+		})
+	}
 	raw, err := saveProcedures(procs)
 	if err != nil {
 		return nil, err
