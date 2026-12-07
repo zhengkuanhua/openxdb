@@ -9,7 +9,10 @@ OpenXDB 版本变更记录。
 - **W16-1 视图定义绑定创建库**：`SelectStmt` 新增运行时字段 `DB`（`json:"-"`，不参与序列化）；视图展开出的子查询携带视图创建库，定义内未限定表引用按视图库解析，不再回落到查询会话当前库——跨库 `SELECT ... FROM otherdb.v` 读到的就是 otherdb 的基表数据。`expandViews` 增加基准库参数（取 FROM 限定名解析后的归属库），FROM / JOIN / 子查询三条展开路径统一。
 - **W16-1 可更新视图写回按库定位基表**：`buildViewUpdatable` 增加基准库参数，写路径支持 `db.view`；新增 `viewBaseQualified`，基表与视图不同库时自动补库前缀，避免写回落到会话当前库的同名表。
 - **W16-1 物化视图与裸名调用清理**：`collectMatViewDeps` / `simpleMatViewInfoOf` 增加基准库参数，依赖与 Simple 判定按 `(库, 表)` 解析，影子表按库查找；`trigger.go`、`csv.go`、`ddl_describe.go`、`sharding.go`、`mysqldump_import.go`、`backup.go` 中残留的裸名 `findTable` 全部改为 `lookupTableInStmt` / `findTableInDB`。
-- **遗留边界**：物化视图 `Deps` / `DepMVs` 与 dirty 键仍存裸名（跨库同名基表会多刷新，正确性不受影响）；`ViewMeta.DB` 为空的存量视图按 `default` 库归属，非 default 库的早期视图升级后需重建。详见 `KNOWN_LIMITATIONS.md §1.20`。
+- **W16-2 物化视图依赖与变更键按 `(库, 表)` 记录**：`MatViewMeta` 新增 `DB` 字段（物化视图及影子表所属库）；`Deps` 元素统一为规范键 `库.表名`，dirty 键由 `m:mv_dirty:<裸名>` 改为 `m:mv_dirty:<库>.<表名>`。`mvDepKey` / `mvDepParts` / `mvDepCanonical` 负责键的生成与归一，`loadMVDirty` / `loadMVDirtyByKey` / `recordMVDirtyKeys` / `markMVDirtyOverflow` / `maybeCompactMVDirty` / `buildMVDependencySet` / `tableTrackedByMVs` 全部改为按 `(库, 表)` 读写；`execInsert` / `execUpdate` / `execDelete` / `DROP TABLE` / `ALTER TABLE` 的跟踪与标记调用补上已解析的 `refDB`。跨库同名基表从此各自维护独立变更集，a 库的写入不再驱动 b 库的物化视图刷新，也不会让增量重算读错行集。
+- **W16-2 物化视图定义保留库限定名（缺陷修复）**：此前 `execSelect` 会把 `FROM db.t` 就地剥成裸名（按解析出的库执行），创建与刷新时直接执行原 AST 会使持久化定义只剩裸名——`CREATE MATERIALIZED VIEW mv AS SELECT ... FROM db_a.t` 被记成 mv 所在库的 `t`，依赖收集与全量重算都会串库。现创建初始快照与刷新重算均用 `cloneSelect` 的克隆体执行，原始定义（含显式库前缀）完整保留。
+- **W16-2 存量数据兼容**：`default` 库的旧裸名 dirty 键（`m:mv_dirty:<表名>`）在读取时回退兼容，写入时自动迁移并清理；非 default 库的表只认新键。`ViewMeta.DB` / `MatViewMeta.DB` 为空的存量条目按 `default` 库归属，非 default 库的早期视图与物化视图升级后需重建。
+- **遗留边界**：`MatViewMeta.DepMVs` 仍存裸名（物化视图名称空间全局唯一，暂无歧义）；跨库同名物化视图的 `REFRESH` 仍按裸名定位（见 `KNOWN_LIMITATIONS.md §1.20`）。
 - **验证**：新增 `pkg/sql/view_dbaddr_v240_test.go`（跨库同名视图共存 / OR REPLACE 与 DROP 按库 / 限定库基表依赖 / 可更新视图跨库写回）；`go build ./...` 通过，`go test ./...` 全绿。
 
 ## v2.3.0 (2026-12-06)

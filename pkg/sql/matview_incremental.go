@@ -25,9 +25,42 @@ var mvGlobalVerKey = []byte("m:mv_ver")
 // 变更日志体积（行级增量只保证"大表小变更"场景收益）。
 const mvDirtyRowsCap = 512
 
+// mvDirtyPrefix 变更跟踪键前缀。
+const mvDirtyPrefix = "m:mv_dirty:"
+
 // mvDirtyKey 返回某基表的变更跟踪键。
-func mvDirtyKey(tbl string) []byte {
-	return []byte("m:mv_dirty:" + tbl)
+func mvDirtyKey(db, tbl string) []byte {
+	return []byte(mvDirtyPrefix + mvDepKey(db, tbl))
+}
+
+// mvDirtyLegacyKey v2.3.0 及更早版本的裸名变更键（仅 default 库表使用过）。
+func mvDirtyLegacyKey(tbl string) []byte {
+	return []byte(mvDirtyPrefix + tbl)
+}
+
+// mvDepKey 依赖项规范键 "库.表名"；库为空按 default 库归一。
+// v2.4.0 W16-2：Deps 与 dirty 键统一带库前缀，跨库同名基表各自维护独立
+// 变更集，不再因同名而互相污染（此前裸名键会让 a.t 的变更驱动物化
+// 视图刷新 b.t）。
+func mvDepKey(db, tbl string) string {
+	if db == "" {
+		db = defaultDB
+	}
+	return db + "." + tbl
+}
+
+// mvDepParts 拆分依赖项规范键；无库前缀的旧格式按 default 库归属。
+func mvDepParts(key string) (db, tbl string) {
+	if i := strings.IndexByte(key, '.'); i >= 0 {
+		return key[:i], key[i+1:]
+	}
+	return defaultDB, key
+}
+
+// mvDepCanonical 归一依赖项写法（兼容存量裸名条目）。
+func mvDepCanonical(dep string) string {
+	db, tbl := mvDepParts(dep)
+	return mvDepKey(db, tbl)
 }
 
 // mvDirty 某基表的待刷新变更记录。
@@ -44,13 +77,24 @@ type mvDirty struct {
 }
 
 // loadMVDirty 读取某基表变更记录（无记录视为空）。
-func loadMVDirty(get func(key []byte) ([]byte, error), tbl string) (*mvDirty, error) {
-	raw, err := get(mvDirtyKey(tbl))
+// v2.4.0 W16-2：按 (库, 表) 读；default 库表在命中不到新键时回退读旧裸名键，
+// 保证升级前遗留的变更集不会丢失（写入侧 record/overflow 会迁移并清理旧键）。
+func loadMVDirty(get func(key []byte) ([]byte, error), db, tbl string) (*mvDirty, error) {
+	raw, err := get(mvDirtyKey(db, tbl))
 	if err != nil {
-		if err == storage.ErrNotFound {
+		if err != storage.ErrNotFound {
+			return nil, err
+		}
+		if db != "" && db != defaultDB {
 			return &mvDirty{}, nil
 		}
-		return nil, err
+		raw, err = get(mvDirtyLegacyKey(tbl))
+		if err != nil {
+			if err == storage.ErrNotFound {
+				return &mvDirty{}, nil
+			}
+			return nil, err
+		}
 	}
 	if len(raw) == 0 {
 		return &mvDirty{}, nil
@@ -60,6 +104,27 @@ func loadMVDirty(get func(key []byte) ([]byte, error), tbl string) (*mvDirty, er
 		return nil, &SQLError{Msg: "corrupted materialized view change log"}
 	}
 	return &d, nil
+}
+
+// loadMVDirtyByKey 按依赖项规范键读取变更记录。
+func loadMVDirtyByKey(get func(key []byte) ([]byte, error), key string) (*mvDirty, error) {
+	db, tbl := mvDepParts(key)
+	return loadMVDirty(get, db, tbl)
+}
+
+// dropMVDirtyLegacy 清理 default 库表的旧裸名变更键（迁移到带库前缀键之后）。
+// 其它库的表从未写过旧键，无需处理。
+func dropMVDirtyLegacy(tx txn.Txn, db, tbl string) error {
+	if db != "" && db != defaultDB {
+		return nil
+	}
+	if _, err := tx.Get(mvDirtyLegacyKey(tbl)); err != nil {
+		if err == storage.ErrNotFound {
+			return nil
+		}
+		return err
+	}
+	return tx.Delete(mvDirtyLegacyKey(tbl))
 }
 
 // currentMVVersion 读全局变更版本（无记录视为 0）。
@@ -83,11 +148,11 @@ func currentMVVersion(get func(key []byte) ([]byte, error)) (uint64, error) {
 
 // recordMVDirtyKeys 把本语句受影响行的主键集合合并进该基表 dirty 记录，
 // 并推进全局版本。dirty 与 DML 同事务（调用方传同一 tx，随提交原子落盘）。
-func (e *Executor) recordMVDirtyKeys(tx txn.Txn, tbl string, pks [][]byte) error {
+func (e *Executor) recordMVDirtyKeys(tx txn.Txn, db, tbl string, pks [][]byte) error {
 	if len(pks) == 0 {
 		return nil
 	}
-	cur, err := loadMVDirty(tx.Get, tbl)
+	cur, err := loadMVDirty(tx.Get, db, tbl)
 	if err != nil {
 		return err
 	}
@@ -117,7 +182,10 @@ func (e *Executor) recordMVDirtyKeys(tx txn.Txn, tbl string, pks [][]byte) error
 	if err != nil {
 		return err
 	}
-	if err := tx.Put(mvDirtyKey(tbl), raw); err != nil {
+	if err := tx.Put(mvDirtyKey(db, tbl), raw); err != nil {
+		return err
+	}
+	if err := dropMVDirtyLegacy(tx, db, tbl); err != nil {
 		return err
 	}
 	rawV, err := json.Marshal(ver)
@@ -129,8 +197,8 @@ func (e *Executor) recordMVDirtyKeys(tx txn.Txn, tbl string, pks [][]byte) error
 
 // markMVDirtyOverflow 基表发生结构变更（ALTER/DROP）时强制所有依赖它的
 // 物化视图全量刷新（行级增量无法应对列结构变化）。
-func (e *Executor) markMVDirtyOverflow(tx txn.Txn, tbl string) error {
-	cur, err := loadMVDirty(tx.Get, tbl)
+func (e *Executor) markMVDirtyOverflow(tx txn.Txn, db, tbl string) error {
+	cur, err := loadMVDirty(tx.Get, db, tbl)
 	if err != nil {
 		return err
 	}
@@ -146,7 +214,10 @@ func (e *Executor) markMVDirtyOverflow(tx txn.Txn, tbl string) error {
 	if err != nil {
 		return err
 	}
-	if err := tx.Put(mvDirtyKey(tbl), raw); err != nil {
+	if err := tx.Put(mvDirtyKey(db, tbl), raw); err != nil {
+		return err
+	}
+	if err := dropMVDirtyLegacy(tx, db, tbl); err != nil {
 		return err
 	}
 	rawV, err := json.Marshal(ver)
@@ -160,14 +231,17 @@ func (e *Executor) markMVDirtyOverflow(tx txn.Txn, tbl string) error {
 // 若所有依赖它的物化视图均已消费到 dirty.Ver，则清空 Rows 释放空间
 // （Ver 保留，后续变更继续累计；已消费集合重复消费幂等）。
 func (e *Executor) maybeCompactMVDirty(tx txn.Txn, mvs []*MatViewMeta) error {
+	// v2.4.0 W16-2：依赖项按 "库.表名" 规范键聚合，压缩只作用于该键自己的
+	// 变更集，跨库同名基表互不影响。
 	depSet := map[string]bool{}
 	for _, m := range mvs {
 		for _, d := range m.Deps {
-			depSet[d] = true
+			depSet[mvDepCanonical(d)] = true
 		}
 	}
-	for tbl := range depSet {
-		d, err := loadMVDirty(tx.Get, tbl)
+	for key := range depSet {
+		db, tbl := mvDepParts(key)
+		d, err := loadMVDirty(tx.Get, db, tbl)
 		if err != nil {
 			return err
 		}
@@ -180,7 +254,7 @@ func (e *Executor) maybeCompactMVDirty(tx txn.Txn, mvs []*MatViewMeta) error {
 				continue
 			}
 			for _, dep := range m.Deps {
-				if dep == tbl {
+				if mvDepCanonical(dep) == key {
 					consumed = false
 					break
 				}
@@ -195,7 +269,7 @@ func (e *Executor) maybeCompactMVDirty(tx txn.Txn, mvs []*MatViewMeta) error {
 			if err != nil {
 				return err
 			}
-			if err := tx.Put(mvDirtyKey(tbl), raw); err != nil {
+			if err := tx.Put(mvDirtyKey(db, tbl), raw); err != nil {
 				return err
 			}
 		}
@@ -212,7 +286,7 @@ func (e *Executor) buildMVDependencySet(mvs []*MatViewMeta) {
 	set := map[string]bool{}
 	for _, m := range mvs {
 		for _, d := range m.Deps {
-			set[d] = true
+			set[mvDepCanonical(d)] = true
 		}
 	}
 	e.mvDepSet = set
@@ -220,9 +294,10 @@ func (e *Executor) buildMVDependencySet(mvs []*MatViewMeta) {
 
 // tableTrackedByMVs 判断基表是否被至少一个物化视图依赖。缓存未构建时
 // 惰性从目录加载（进程启动后首次 DML 触发），构建后随 create/drop 失效重建。
-func (e *Executor) tableTrackedByMVs(tx txn.Txn, tbl string) (bool, error) {
+func (e *Executor) tableTrackedByMVs(tx txn.Txn, db, tbl string) (bool, error) {
+	key := mvDepKey(db, tbl)
 	e.mvDepMu.RLock()
-	ok := e.mvDepSet != nil && e.mvDepSet[tbl]
+	ok := e.mvDepSet != nil && e.mvDepSet[key]
 	built := e.mvDepSet != nil
 	e.mvDepMu.RUnlock()
 	if ok || built {
@@ -234,7 +309,7 @@ func (e *Executor) tableTrackedByMVs(tx txn.Txn, tbl string) (bool, error) {
 	}
 	e.buildMVDependencySet(mvs)
 	e.mvDepMu.RLock()
-	ok = e.mvDepSet[tbl]
+	ok = e.mvDepSet[key]
 	e.mvDepMu.RUnlock()
 	return ok, nil
 }
@@ -255,8 +330,9 @@ func collectMatViewDeps(s *SelectStmt, db string, tabs []*TableMeta, views []*Vi
 		if n == "" {
 			return
 		}
-		// v2.4.0 W16-1：引用名按库解析，未限定库名按当前基准库 baseDB；
-		// deps 仍存裸名（dirty 键口径不变，跨库同名基表见 W16-2 待办）。
+		// v2.4.0 W16-1：引用名按库解析，未限定库名按当前基准库 baseDB。
+		// v2.4.0 W16-2：deps 存 "库.表名" 规范键（此前存裸名，跨库同名基表
+		// 共用一份变更集/依赖缓存，DML 会驱动错误的物化视图刷新）。
 		ndb, obj := splitDBNames(nil, n)
 		if !strings.Contains(n, ".") {
 			ndb = baseDB
@@ -264,11 +340,12 @@ func collectMatViewDeps(s *SelectStmt, db string, tabs []*TableMeta, views []*Vi
 		if obj == "" {
 			return
 		}
-		key := ndb + "." + obj
+		key := mvDepKey(ndb, obj)
 		if visiting[key] {
 			return
 		}
 		if findMatView(mvs, obj) != nil {
+			// DepMVs 仍按裸名记录：物化视图名称空间全局唯一（无库维度）。
 			if !seenM[obj] {
 				seenM[obj] = true
 				depMVs = append(depMVs, obj)
@@ -276,9 +353,9 @@ func collectMatViewDeps(s *SelectStmt, db string, tabs []*TableMeta, views []*Vi
 			return
 		}
 		if findTableInDB(tabs, ndb, obj) != nil {
-			if !seenD[obj] {
-				seenD[obj] = true
-				deps = append(deps, obj)
+			if !seenD[key] {
+				seenD[key] = true
+				deps = append(deps, key)
 			}
 			return
 		}
@@ -484,7 +561,9 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	// 2) 失效检测：依赖侧最新版本 = max(基表 dirty.Ver, 依赖 MV 刷新后 Version)。
 	maxVer := mv.Version
 	for _, dep := range mv.Deps {
-		d, err := loadMVDirty(tx.Get, dep)
+		// v2.4.0 W16-2：dep 为 "库.表名" 规范键，按该键读自己的变更集
+		//（存量裸名条目由 loadMVDirtyByKey 按 default 库归一）。
+		d, err := loadMVDirtyByKey(tx.Get, dep)
 		if err != nil {
 			return 0, err
 		}
@@ -500,7 +579,10 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	if maxVer <= mv.Version {
 		return affected, nil // 幂等：依赖侧无新变更，跳过
 	}
-	shadow := findTableInDB(tabs, sessDefaultDB(sess), mv.Name)
+	shadow := findTableInDB(tabs, mvDBOf(mv), mv.Name)
+	if shadow == nil && mv.ShadowID != 0 {
+		shadow = findTableByID(tabs, mv.ShadowID)
+	}
 	if shadow == nil {
 		return 0, &SQLError{Msg: "materialized view shadow table missing: " + name}
 	}
@@ -508,7 +590,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	//    唯一依赖基表 dirty 无 Overflow 且有可重算变更键。
 	var dirty *mvDirty
 	if mv.Simple && !concurrently && len(mv.Deps) == 1 {
-		d, err := loadMVDirty(tx.Get, mv.Deps[0])
+		d, err := loadMVDirtyByKey(tx.Get, mv.Deps[0])
 		if err != nil {
 			return 0, err
 		}
@@ -517,7 +599,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 		}
 	}
 	if dirty != nil {
-		info, ierr := simpleMatViewInfoOf(mv.Select, sessDefaultDB(sess), tabs, mvs, views)
+		info, ierr := simpleMatViewInfoOf(mv.Select, mvDBOf(mv), tabs, mvs, views)
 		if ierr != nil {
 			return 0, ierr
 		}
@@ -549,7 +631,14 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	sess.mu.Lock()
 	sess.forcedTx = tx
 	sess.mu.Unlock()
-	res, err := e.execSelect(sess, mv.Select)
+	// 定义克隆体执行：execSelect 会把 FROM 的库限定名就地剥成裸名，直接执行
+	// 原 AST 会污染内存定义（下方 simpleMatViewInfoOf 与后续失效判定都按原始
+	// 定义解析库，见 v2.4.0 W16-2）。
+	refreshSel, serr := cloneSelect(mv.Select)
+	if serr != nil {
+		return 0, serr
+	}
+	res, err := e.execSelect(sess, refreshSel)
 	sess.mu.Lock()
 	sess.forcedTx = nil
 	sess.mu.Unlock()
@@ -567,7 +656,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	if matViewSchemaChanged(shadow, defs) {
 		pkType := "INT"
 		if mv.Simple {
-			info, ierr := simpleMatViewInfoOf(mv.Select, sessDefaultDB(sess), tabs, mvs, views)
+			info, ierr := simpleMatViewInfoOf(mv.Select, mvDBOf(mv), tabs, mvs, views)
 			if ierr != nil {
 				return 0, ierr
 			}
@@ -586,7 +675,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	}
 	var n int
 	if mv.Simple {
-		info, ierr := simpleMatViewInfoOf(mv.Select, sessDefaultDB(sess), tabs, mvs, views)
+		info, ierr := simpleMatViewInfoOf(mv.Select, mvDBOf(mv), tabs, mvs, views)
 		if ierr != nil {
 			return 0, ierr
 		}
@@ -611,7 +700,8 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	}
 	// 消费结构变更：清 Overflow（全量刷新已覆盖结构变化）。
 	for _, dep := range mv.Deps {
-		d, err := loadMVDirty(tx.Get, dep)
+		depDB, depTbl := mvDepParts(dep)
+		d, err := loadMVDirty(tx.Get, depDB, depTbl)
 		if err != nil {
 			return 0, err
 		}
@@ -621,7 +711,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 			if err != nil {
 				return 0, err
 			}
-			if err := tx.Put(mvDirtyKey(dep), raw); err != nil {
+			if err := tx.Put(mvDirtyKey(depDB, depTbl), raw); err != nil {
 				return 0, err
 			}
 		}

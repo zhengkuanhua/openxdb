@@ -2157,7 +2157,7 @@ func (e *Executor) execDropTable(sess *Session, s *DropTableStmt) (*Result, erro
 	}
 	// v1.9.0：表 DROP 属结构变更，无法用变更键集合表示，标记依赖该表的
 	// 物化视图全部失效（下次 REFRESH 走全量路径）；与 DROP 同事务原子落盘。
-	if err := e.markMVDirtyOverflow(tx, s.Name); err != nil {
+	if err := e.markMVDirtyOverflow(tx, refDB, s.Name); err != nil {
 		return nil, err
 	}
 	if auto {
@@ -2558,7 +2558,7 @@ func (e *Executor) execAlterTable(sess *Session, s *AlterTableStmt) (*Result, er
 	}
 	// v1.9.0：ALTER 属结构变更，变更键无法表达，标记依赖该表的物化视图
 	// 全量失效（与 ALTER 同事务原子落盘；回滚时一并回滚）。
-	if err := e.markMVDirtyOverflow(tx, s.Table); err != nil {
+	if err := e.markMVDirtyOverflow(tx, refDB, s.Table); err != nil {
 		return nil, err
 	}
 	affected := 0
@@ -2965,7 +2965,7 @@ func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 	// v1.9.0 物化视图变更跟踪：表被 MV 依赖时逐行收集受影响行主键，
 	// 语句成功后合并进 dirty 日志（同事务原子落盘）；无依赖时零开销。
 	var dirtyPks [][]byte
-	tracked, terr := e.tableTrackedByMVs(tx, s.Table)
+	tracked, terr := e.tableTrackedByMVs(tx, refDB, s.Table)
 	if terr != nil {
 		return nil, terr
 	}
@@ -3087,7 +3087,7 @@ func (e *Executor) execInsert(sess *Session, s *InsertStmt) (*Result, error) {
 	// v1.9.0：记录物化视图变更键（同事务原子落盘；触发器等体写入的后续
 	// DML 会各自记录自己的依赖表，无需在此展开）。
 	if tracked && len(dirtyPks) > 0 {
-		if err := e.recordMVDirtyKeys(tx, s.Table, dirtyPks); err != nil {
+		if err := e.recordMVDirtyKeys(tx, refDB, s.Table, dirtyPks); err != nil {
 			return nil, err
 		}
 	}
@@ -6879,7 +6879,7 @@ func (e *Executor) execUpdate(sess *Session, s *UpdateStmt) (*Result, error) {
 	// v1.9.0 物化视图变更跟踪：表被 MV 依赖时逐行收集受影响行主键
 	//（主键变化时新旧键都失效），语句成功后合并进 dirty 日志。
 	var dirtyPks [][]byte
-	tracked, terr := e.tableTrackedByMVs(tx, s.Table)
+	tracked, terr := e.tableTrackedByMVs(tx, refDB, s.Table)
 	if terr != nil {
 		return nil, terr
 	}
@@ -7009,7 +7009,7 @@ func (e *Executor) execUpdate(sess *Session, s *UpdateStmt) (*Result, error) {
 	}
 	// v1.9.0：记录物化视图变更键（同事务原子落盘）。
 	if tracked && len(dirtyPks) > 0 {
-		if err := e.recordMVDirtyKeys(tx, s.Table, dirtyPks); err != nil {
+		if err := e.recordMVDirtyKeys(tx, refDB, s.Table, dirtyPks); err != nil {
 			return nil, err
 		}
 	}
@@ -7121,7 +7121,7 @@ func (e *Executor) execDelete(sess *Session, s *DeleteStmt) (*Result, error) {
 	// v1.9.0 物化视图变更跟踪：表被 MV 依赖时逐行收集受影响行主键，
 	// 语句成功后合并进 dirty 日志。
 	var dirtyPks [][]byte
-	tracked, terr := e.tableTrackedByMVs(tx, s.Table)
+	tracked, terr := e.tableTrackedByMVs(tx, refDB, s.Table)
 	if terr != nil {
 		return nil, terr
 	}
@@ -7174,7 +7174,7 @@ func (e *Executor) execDelete(sess *Session, s *DeleteStmt) (*Result, error) {
 	}
 	// v1.9.0：记录物化视图变更键（同事务原子落盘）。
 	if tracked && len(dirtyPks) > 0 {
-		if err := e.recordMVDirtyKeys(tx, s.Table, dirtyPks); err != nil {
+		if err := e.recordMVDirtyKeys(tx, refDB, s.Table, dirtyPks); err != nil {
 			return nil, err
 		}
 	}

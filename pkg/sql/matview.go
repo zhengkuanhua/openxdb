@@ -12,14 +12,22 @@ import (
 // 定义以 SelectStmt JSON 持久化；物化视图的 SELECT 直接读同名影子表，
 // 不走虚拟视图展开（m:views），因此与虚拟视图互不干扰。
 // v1.9.0 增量刷新扩展字段（旧目录反序列化为零值，向后兼容）：
-//   - Deps：直接依赖的基表名（虚拟视图引用已递归展开为基表/物化视图）；
+//   - Deps：直接依赖的基表规范键 "库.表名"（虚拟视图引用已递归展开为基表/物化视图）；
 //   - DepMVs：直接依赖的物化视图名（依赖链刷新顺序与失效传播用）；
 //   - Version：上次刷新消费的变更版本号（无新变更时 REFRESH 幂等跳过）；
 //   - Simple：定义是否为"直接投影"（单基表纯列引用，可走行级增量 apply）。
+//
+// v2.4.0 W16-2：
+//   - DB：物化视图（含其影子表）所属库，空 = default（兼容存量目录）；
+//   - Deps 元素改为 "库.表名" 规范键，跨库同名基表各自维护独立变更集；
+//     存量裸名条目由 mvDepCanonical 按 default 库归一，读取路径不受影响。
+//   - DepMVs 仍为裸名：物化视图名称空间当前全局唯一（无库维度），
+//     相关库级命名空间迁移留待后续版本。
 type MatViewMeta struct {
 	Name     string      `json:"name"`
 	Select   *SelectStmt `json:"select"`
 	ShadowID uint64      `json:"shadow_id"`
+	DB       string      `json:"db,omitempty"`
 	Deps     []string    `json:"deps,omitempty"`
 	DepMVs   []string    `json:"dep_mvs,omitempty"`
 	Version  uint64      `json:"version,omitempty"`
@@ -64,6 +72,29 @@ func findMatView(mvs []*MatViewMeta, name string) *MatViewMeta {
 		}
 	}
 	return nil
+}
+
+// findTableByID 按表 ID 精确查找（影子表 ID 全局唯一，跨库同名时用于兜底）。
+func findTableByID(tabs []*TableMeta, id uint64) *TableMeta {
+	if id == 0 {
+		return nil
+	}
+	for _, t := range tabs {
+		if t.ID == id {
+			return t
+		}
+	}
+	return nil
+}
+
+// mvDBOf 物化视图（含影子表）归属库；空 = default（兼容 v2.3.0 及更早目录）。
+// v2.4.0 W16-2：影子表按物化视图所属库定位，刷新/删除不再依赖会话当前库，
+// 避免切库后 REFRESH 在错误的库里找不到影子表。
+func mvDBOf(m *MatViewMeta) string {
+	if m == nil || m.DB == "" {
+		return defaultDB
+	}
+	return m.DB
 }
 
 // visibleColumns 返回表对外可见列（过滤物化视图影子表内部隐藏列 __mv_*）。
@@ -187,7 +218,16 @@ func (e *Executor) execCreateMatView(sess *Session, s *CreateMatViewStmt) (*Resu
 		}()
 		tx = sess.curTx
 	}
-	res, err := e.execSelect(sess, s.Select)
+	// v2.4.0 W16-2：初始快照用定义克隆体执行。execSelect 会把 FROM 上的库
+	// 限定名就地剥成裸名（按解析出的库执行），若直接执行原 AST，定义持久化
+	// 时就只剩裸名，依赖收集与后续全量刷新会把跨库源表错误绑定到物化视图
+	// 所属库（`CREATE MATERIALIZED VIEW mv AS SELECT ... FROM db_a.t` 被记成
+	// mv 所在库的 t）。
+	execSel, cerr := cloneSelect(s.Select)
+	if cerr != nil {
+		return nil, cerr
+	}
+	res, err := e.execSelect(sess, execSel)
 	if err != nil {
 		return nil, err
 	}
@@ -220,9 +260,12 @@ func (e *Executor) execCreateMatView(sess *Session, s *CreateMatViewStmt) (*Resu
 	if iderr != nil {
 		return nil, iderr
 	}
+	// v2.4.0 W16-2：影子表登记在物化视图的创建库，与普通表同库；(库, 名) 才是
+	// 唯一键，因此跨库可各自拥有同名物化视图影子表而不互相覆盖。
 	shadow := &TableMeta{
 		ID:      shadowID,
 		Name:    s.Name,
+		DB:      mdb,
 		Columns: append(defs, ColumnDef{Name: mvHiddenPK, Type: pkType}),
 		PK:      mvHiddenPK,
 	}
@@ -243,7 +286,7 @@ func (e *Executor) execCreateMatView(sess *Session, s *CreateMatViewStmt) (*Resu
 	if err != nil {
 		return nil, err
 	}
-	mvs = append(mvs, &MatViewMeta{Name: s.Name, Select: s.Select, ShadowID: shadow.ID, Deps: deps, DepMVs: depMVs, Version: ver, Simple: info != nil})
+	mvs = append(mvs, &MatViewMeta{Name: s.Name, Select: s.Select, ShadowID: shadow.ID, DB: mdb, Deps: deps, DepMVs: depMVs, Version: ver, Simple: info != nil})
 	e.buildMVDependencySet(mvs)
 	raw, err = saveMatViews(mvs)
 	if err != nil {
@@ -349,17 +392,26 @@ func (e *Executor) execDropMatView(sess *Session, s *DropMatViewStmt) (*Result, 
 			}
 		}
 	}
-	// v2.4.0 W16-1：影子表按物化视图所属库查找（未限定按会话当前库）。
-	shadow := findTableInDB(tabs, sessDefaultDB(sess), s.Name)
+	// v2.4.0 W16-2：影子表按物化视图自身归属库定位（不再取会话当前库），
+	// 并优先按 ShadowID 精确匹配，跨库同名物化视图不会互相误删影子表。
+	shadow := findTableInDB(tabs, mvDBOf(mv), s.Name)
+	if shadow == nil {
+		for _, t := range tabs {
+			if t.ID == mv.ShadowID {
+				shadow = t
+				break
+			}
+		}
+	}
 	if shadow != nil {
 		if err := e.clearMatViewRows(sess, tx, shadow); err != nil {
 			return nil, err
 		}
 	}
-	// 从表目录移除影子表。
+	// 从表目录移除影子表：按 ID 精确剔除（裸名匹配会误删其它库的同名表）。
 	out := tabs[:0]
 	for _, t := range tabs {
-		if t.Name != s.Name {
+		if t.ID != mv.ShadowID {
 			out = append(out, t)
 		}
 	}
