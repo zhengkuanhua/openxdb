@@ -51,3 +51,10 @@ backup_*.mtables.bin
 .tmp-jdbc-classes/
 *.pyc
 __pycache__/
+
+# 阶段性开发计划与临时产物（v2.4.1 文档口径清理）
+# 仅忽略根目录与 docs/ 下按版本命名的临时计划；季度计划 docs/DEV_PLAN_2026Q*.md 与 docs/archive/ 不入此列
+/DEV_PLAN_*.md
+docs/DEV_PLAN_v*.md
+*.diff
+temp_*.txt

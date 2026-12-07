@@ -9,7 +9,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/zhengkuanhua/openxdb)](https://github.com/zhengkuanhua/openxdb)
 [![GitHub issues](https://img.shields.io/github/issues/zhengkuanhua/openxdb)](https://github.com/zhengkuanhua/openxdb)
 
-OpenXDB 是从零自研的单机/分布式关系型数据库内核（Go + RocksDB），定位于学习与工程实践并重的开源数据库项目。内核自底向上实现了基于 RocksDB（cgo）的存储引擎、追加式 WAL、快照隔离事务与带二级索引的 SQL 子集，并在此基础上完整交付复制、分片、多节点集群、分布式 2PC 写、HA 故障转移、分布式事务（TSO + 分布式快照隔离）、备份恢复与 PITR、客户端驱动（JDBC/Python）、运维工具链、认证权限（审计 + RBAC）与生态导出（JSON/Parquet）等能力，当前版本 **v2.1.2**（2026-12-02；承接 v2.0.9，**v2.1.1 未单独发版、内容并入本版**，tag 与双远端推送核验在发版收尾流程中执行，版本明细见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）。
+OpenXDB 是从零自研的单机/分布式关系型数据库内核（Go + RocksDB），定位于学习与工程实践并重的开源数据库项目。内核自底向上实现了基于 RocksDB（cgo）的存储引擎、追加式 WAL、快照隔离事务与带二级索引的 SQL 子集，并在此基础上完整交付复制、分片、多节点集群、分布式 2PC 写、HA 故障转移、分布式事务（TSO + 分布式快照隔离）、备份恢复与 PITR、客户端驱动（JDBC/Python）、运维工具链、认证权限（审计 + RBAC）与生态导出（JSON/Parquet）等能力，当前版本 **v2.4.0**（2026-12-07 发布；tag `v2.4.0` → 提交 `6b74912`，已同步 origin 与 gitee 双远端，握手串与 `select version()` 同源输出 `8.0.36-OpenXDB v2.4.0`，版本明细见 [CHANGELOG.md](CHANGELOG.md)；v2.1.2 及更早版本的发布说明另见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）。
 
 ## 快速开始
 
@@ -199,7 +199,7 @@ Protocol / CLI (REPL · TCP server · JDBC/Python 驱动 · MySQL wire protocol 
 - **产品手册（中文）**: [docs/product_manual_zh.md](docs/product_manual_zh.md)
 - **产品手册（英文）**: [docs/product_manual_en.md](docs/product_manual_en.md)
 - **变更记录**: [CHANGELOG.md](CHANGELOG.md)
-- **发布说明**: [RELEASE_NOTES.md](RELEASE_NOTES.md)
+- **发布说明**: [RELEASE_NOTES.md](RELEASE_NOTES.md)（覆盖 v2.1.2 及更早版本；v2.2.0 起的逐版明细以变更记录为准）
 - **已知限制**: [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)
 - **Linux 7.x 部署文档（单机/分布式/主从复制）**: [docs/deployment/](docs/deployment/)（[单机](docs/deployment/linux_single_node.md) · [分布式](docs/deployment/linux_distributed.md) · [主从复制](docs/deployment/linux_replication.md)）
 - **设计文档**: [docs/](docs/)（T1–T42 / M 系列 / E 系列）
@@ -270,7 +270,7 @@ Protocol / CLI (REPL · TCP server · JDBC/Python 驱动 · MySQL wire protocol 
 
 **v2.1.0（2026-12-01，tag `v2.1.0` 已创建并推送双远端；MySQL 工具链兼容收口与部署侧能力补齐）**：承接 v2.0.9，收敛真机三机（201/202/203）长期运行暴露的韧性缺口与客户端兼容缺口——**韧性侧**：H1 TSO 租约兜底与失效切换、H2 复制轨断点自愈、H4 慢查询视图、H5 会话信息标量函数（`DATABASE()` / `SCHEMA()` / `USER()` / `CURRENT_USER()` / `SESSION_USER()` / `SYSTEM_USER()`）、H6 备份保留轮转、H7 跨机读写一致性、H8 故障注入用例；**兼容侧**：D1 库目录纳入全局 catalog 跨节点同步与离线追赶、D2 `SHOW TABLES` 按会话当前库过滤、D3 `SHOW VARIABLES [LIKE]`、D5 `SHOW TABLES [FROM|IN <db>]`（未知库按 MySQL 语义报 `database not exists`）。版本串三机一致为 `8.0.36-OpenXDB v2.1.0`。
 
-**v2.1.2（2026-12-02；v2.1.1 未单独发版，内容并入本版一并交付）**：承接 v2.1.0，只收敛 D1-R 真机复验暴露的两项 catalog 一致性缺口，**不加新功能**，不改 D1/D2/D3/D5 已发布行为与 `ha_quorum` 默认值——① **D1-R 周期 catalog 全局对齐（原 v2.1.1 内容）**：新增 `pkg/sql/catalog_align.go`，按 `OPENXDB_CATALOG_ALIGN_INTERVAL`（默认 60s，`0` 关闭）周期性执行「先重放积压 DDL 广播，再把本地库目录单向补齐到各在线远端节点」，把节点短重启（停机短于心跳超时、不产生 `DOWN` 事件）造成的缺库窗口从"等下一次 UP 事件"压到分钟级；② **D1-R-1 删除墓碑与权威裁决（删除后不复活）**：新增 `pkg/sql/db_tombstone.go`，`m:db_tombstones`（库名 → `{Name, DroppedAt, Node}`）与 `m:db_created_at`（建库时刻）记录删除与建库事实，`DefaultDBTombstoneTTL`=24h；删库与写墓碑同事务提交，远端 create 命中墓碑（建库时刻 ≤ 删除时刻，或建库时刻未知）一律拒绝 apply 并回推 `drop_database`，本地对齐推送前同样按墓碑过滤——`DROP DATABASE` 不再被落后节点推回；③ **D1-R-2 入向目录拉取**：`CATALOG_PULL` 请求载荷增加库名集合摘要 `Digest`、回执增加 `Digest` / `DigestMatch`，两端摘要一致时只回命中、不回全量条目（稳定态零条目传输），对齐顺序固定为「先出向后入向」，缺库节点自身也能主动补齐本节点缺口（不再只能等健康节点下次 tick）。两项协议字段均向后兼容，旧节点不识别新字段时退化为原全量语义。细节见 `CHANGELOG.md` Unreleased 段，修复后残留边界见 `KNOWN_LIMITATIONS.md` §3.13。
+**v2.1.2（2026-12-02；v2.1.1 未单独发版，内容并入本版一并交付）**：承接 v2.1.0，只收敛 D1-R 真机复验暴露的两项 catalog 一致性缺口，**不加新功能**，不改 D1/D2/D3/D5 已发布行为与 `ha_quorum` 默认值——① **D1-R 周期 catalog 全局对齐（原 v2.1.1 内容）**：新增 `pkg/sql/catalog_align.go`，按 `OPENXDB_CATALOG_ALIGN_INTERVAL`（默认 60s，`0` 关闭）周期性执行「先重放积压 DDL 广播，再把本地库目录单向补齐到各在线远端节点」，把节点短重启（停机短于心跳超时、不产生 `DOWN` 事件）造成的缺库窗口从"等下一次 UP 事件"压到分钟级；② **D1-R-1 删除墓碑与权威裁决（删除后不复活）**：新增 `pkg/sql/db_tombstone.go`，`m:db_tombstones`（库名 → `{Name, DroppedAt, Node}`）与 `m:db_created_at`（建库时刻）记录删除与建库事实，`DefaultDBTombstoneTTL`=24h；删库与写墓碑同事务提交，远端 create 命中墓碑（建库时刻 ≤ 删除时刻，或建库时刻未知）一律拒绝 apply 并回推 `drop_database`，本地对齐推送前同样按墓碑过滤——`DROP DATABASE` 不再被落后节点推回；③ **D1-R-2 入向目录拉取**：`CATALOG_PULL` 请求载荷增加库名集合摘要 `Digest`、回执增加 `Digest` / `DigestMatch`，两端摘要一致时只回命中、不回全量条目（稳定态零条目传输），对齐顺序固定为「先出向后入向」，缺库节点自身也能主动补齐本节点缺口（不再只能等健康节点下次 tick）。两项协议字段均向后兼容，旧节点不识别新字段时退化为原全量语义。细节见 `CHANGELOG.md` 的 v2.1.2 段，修复后残留边界见 `KNOWN_LIMITATIONS.md` §3.13。
 
 **v2.1.3（2026-12-02 落地）**：**SQL 表达式与列级约束补齐** —— ① W2 列级约束：`AUTO_INCREMENT`、`UNIQUE`、`DEFAULT` 支持写在列定义内（`id INT AUTO_INCREMENT PRIMARY KEY`、`name TEXT UNIQUE`、`ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP`），自动隐式填充与列级唯一索引随建表/`ALTER` 同步落到 `information_schema` 与 `SHOW CREATE TABLE`；② W3 `WHERE` 条件表达式树：`WHERE` 由扁平 AND 列表升级为条件树，支持 `NOT` / `AND` / `OR` 任意嵌套与优先级（`NOT` > `AND` > `OR`）、三值逻辑、比较运算与列间比较，视图 `CHECK OPTION` 与优化器回退路径同步适配（口径见 KNOWN §1.10）；③ W3 跟进：`HAVING` 与 `CASE WHEN` 分支条件复用同一条件树（`parseCondTree` / `havingMatchWhere`），并显式记录 `HAVING` / `CASE WHEN` 中 `NOT` 为二值取反的差异。
 
