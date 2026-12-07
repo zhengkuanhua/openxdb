@@ -48,9 +48,9 @@ func TestW153JsonPathWildcard(t *testing.T) {
 func TestW153JsonPathWildcardSetAndErrors(t *testing.T) {
 	e := newEngine(t)
 
-	// 通配/递归是只读路径，JSON_SET 拒绝写入。
-	mustErr(t, e, "SELECT JSON_SET('{\"a\": 1}', '$.*', 2)", "wildcard path is read-only")
-	mustErr(t, e, "SELECT JSON_SET('{\"a\": 1}', '$..a', 2)", "wildcard path is read-only")
+	// 通配/递归路径自 v2.4.0 W17-3 起可写入（命中集合逐个替换，详见 json_wildcard_write_v240_test.go）。
+	jsonWantText(t, e, "SELECT JSON_SET('{\"a\": 1}', '$.*', 2)", "{\"a\": 2}")
+	jsonWantText(t, e, "SELECT JSON_SET('{\"a\": 1}', '$..a', 2)", "{\"a\": 2}")
 	// `[-1]` 可写入尾部元素。
 	jsonWantText(t, e, "SELECT JSON_SET('[1, 2, 3]', '$[-1]', 9)", "[1, 2, 9]")
 	// 自尾部越界按数组下标越界报错。

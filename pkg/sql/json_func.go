@@ -328,6 +328,20 @@ func jsonSetFunc(args []Value, isJSON func(int) bool) (Value, error) {
 		}
 		pathtext := args[i].S
 		val := jsonNodeOfValue(args[i+1], isJSON(i+1))
+		if jsonPathMultiValued(steps) {
+			// v2.4.0 W17-3：通配/递归路径写入。先展开为全部具体路径，再逐条落地。
+			paths, err := jsonExpandWritePaths(root, steps, pathtext)
+			if err != nil {
+				return Value{}, err
+			}
+			for _, p := range paths {
+				root, err = jsonSetPath(root, p, jsonClone(val), pathtext)
+				if err != nil {
+					return Value{}, err
+				}
+			}
+			continue
+		}
 		root, err = jsonSetPath(root, steps, val, pathtext)
 		if err != nil {
 			return Value{}, err
@@ -788,7 +802,135 @@ func jsonClone(n *jsonNode) *jsonNode {
 	return c
 }
 
+// jsonWildcardWriteBudget 通配写路径展开的候选上限：`$**` 在嵌套文档上会展开成
+// 大量具体路径，超过上限直接报错，避免组合爆炸拖住执行线程。
+const jsonWildcardWriteBudget = 4096
+
+// jsonWriteCand 通配展开的中间态：node 为当前定位节点，path 为从根到该定位的具体路径
+// （不含通配步骤）。展开阶段只做「匹配」，因此落到这里的每个确定步骤都必然已存在。
+type jsonWriteCand struct {
+	node *jsonNode
+	path []jsonPathStep
+}
+
+// jsonAppendStep 复制路径并追加一步（避免 append 共享底层数组造成串扰）。
+func jsonAppendStep(path []jsonPathStep, st jsonPathStep) []jsonPathStep {
+	out := make([]jsonPathStep, len(path)+1)
+	copy(out, path)
+	out[len(path)] = st
+	return out
+}
+
+// jsonCollectDescendantPaths 深度优先收集候选自身与其全部后代的具体路径。
+func jsonCollectDescendantPaths(c jsonWriteCand, out []jsonWriteCand) []jsonWriteCand {
+	out = append(out, c)
+	if c.node == nil {
+		return out
+	}
+	switch c.node.kind {
+	case "object":
+		for i, k := range c.node.keys {
+			out = jsonCollectDescendantPaths(jsonWriteCand{
+				node: c.node.vals[i],
+				path: jsonAppendStep(c.path, jsonPathStep{key: k}),
+			}, out)
+		}
+	case "array":
+		for i := range c.node.vals {
+			out = jsonCollectDescendantPaths(jsonWriteCand{
+				node: c.node.vals[i],
+				path: jsonAppendStep(c.path, jsonPathStep{isIdx: true, idx: i}),
+			}, out)
+		}
+	}
+	return out
+}
+
+// jsonExpandWritePaths 把含通配（`.*` / `[*]`）或递归下降（`**` / `..`）的路径展开为全部
+// 具体路径，供 JSON_SET 逐条写入。
+//
+// v2.4.0 W17-3：W15-3 起通配路径只读（写入直接报 `wildcard path is read-only`），本项解除
+// 该限制——展开后逐条按「命中即替换」落地，命中集合为空时文档原样返回、不报错。展开出的
+// 空路径表示通配命中文档根（等价整体替换），此时拒绝写入：整体替换后其余路径会指向失效位置，
+// 语义不可预测。
+func jsonExpandWritePaths(n *jsonNode, steps []jsonPathStep, pathtext string) ([][]jsonPathStep, error) {
+	cands := []jsonWriteCand{{node: n}}
+	for _, st := range steps {
+		next := make([]jsonWriteCand, 0, len(cands))
+		for _, c := range cands {
+			switch {
+			case st.rec:
+				next = jsonCollectDescendantPaths(c, next)
+			case st.wild && st.isIdx:
+				if c.node == nil || c.node.kind != "array" {
+					continue
+				}
+				for i := range c.node.vals {
+					next = append(next, jsonWriteCand{
+						node: c.node.vals[i],
+						path: jsonAppendStep(c.path, jsonPathStep{isIdx: true, idx: i}),
+					})
+				}
+			case st.wild:
+				if c.node == nil || c.node.kind != "object" {
+					continue
+				}
+				for i, k := range c.node.keys {
+					next = append(next, jsonWriteCand{
+						node: c.node.vals[i],
+						path: jsonAppendStep(c.path, jsonPathStep{key: k}),
+					})
+				}
+			case st.isIdx:
+				if c.node == nil || c.node.kind != "array" {
+					continue
+				}
+				idx := st.idx
+				if st.fromEnd {
+					idx = len(c.node.vals) - st.idx
+				}
+				if idx < 0 || idx >= len(c.node.vals) {
+					continue
+				}
+				next = append(next, jsonWriteCand{
+					node: c.node.vals[idx],
+					path: jsonAppendStep(c.path, st),
+				})
+			default:
+				if c.node == nil || c.node.kind != "object" {
+					continue
+				}
+				for i, k := range c.node.keys {
+					if k == st.key {
+						next = append(next, jsonWriteCand{
+							node: c.node.vals[i],
+							path: jsonAppendStep(c.path, jsonPathStep{key: k}),
+						})
+						break
+					}
+				}
+			}
+			if len(next) > jsonWildcardWriteBudget {
+				return nil, errf("cannot set JSON path %q: wildcard path matches too many elements (limit %d)", pathtext, jsonWildcardWriteBudget)
+			}
+		}
+		cands = next
+		if len(cands) == 0 {
+			return nil, nil
+		}
+	}
+	paths := make([][]jsonPathStep, 0, len(cands))
+	for _, c := range cands {
+		if len(c.path) == 0 {
+			return nil, errf("cannot set JSON path %q: wildcard path matches the document root", pathtext)
+		}
+		paths = append(paths, c.path)
+	}
+	return paths, nil
+}
+
 // jsonSetPath 按路径写入值并返回新根节点（路径不存在时创建，标量处写入报错）。
+// 通配/递归路径由 jsonExpandWritePaths 在入口展开，本函数只处理具体路径。
 func jsonSetPath(n *jsonNode, steps []jsonPathStep, val *jsonNode, pathtext string) (*jsonNode, error) {
 	if len(steps) == 0 {
 		return val, nil
