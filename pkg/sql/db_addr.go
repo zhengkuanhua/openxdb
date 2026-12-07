@@ -75,3 +75,12 @@ func stmtQualifiedName(sess *Session, db, tbl string) string {
 	}
 	return db + "." + tbl
 }
+
+// sessDefaultDB 返回会话当前库（未 USE 时回落 defaultDB）；供按库寻址的
+// 视图/物化视图路径在没有 sess 或 sess 为空时取解析基准库。
+func sessDefaultDB(sess *Session) string {
+	if sess != nil && sess.CurrentDB != "" {
+		return sess.CurrentDB
+	}
+	return defaultDB
+}

@@ -1970,6 +1970,16 @@ func (p *parser) parseCreateView() (Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	// v2.4.0 W16-1：CREATE VIEW db.view 支持库限定名（执行层按 (库, 名) 寻址）。
+	viewName := nameTok.text
+	if p.cur().kind == tokDot {
+		p.next()
+		seg, err := p.expectName("view name after dot")
+		if err != nil {
+			return nil, err
+		}
+		viewName += "." + seg.text
+	}
 	if p.cur().kind != tokKeyword || p.cur().text != "AS" {
 		return nil, errf("expected AS at %d, got %q", p.cur().pos, p.cur().text)
 	}
@@ -2010,7 +2020,7 @@ func (p *parser) parseCreateView() (Stmt, error) {
 			return nil, errf("expected WITH before CHECK OPTION at %d", tok.pos)
 		}
 	}
-	return &CreateViewStmt{Name: nameTok.text, Select: sel, IfNotExists: ifNot, CheckOption: checkOpt}, nil
+	return &CreateViewStmt{Name: viewName, Select: sel, IfNotExists: ifNot, CheckOption: checkOpt}, nil
 }
 
 // parseDropView DROP VIEW [IF EXISTS] <name>。
@@ -2033,6 +2043,15 @@ func (p *parser) parseDropView() (Stmt, error) {
 		return nil, err
 	}
 	s.Name = nameTok.text
+	// v2.4.0 W16-1：DROP VIEW db.view 支持库限定名。
+	if p.cur().kind == tokDot {
+		p.next()
+		seg, err := p.expectName("view name after dot")
+		if err != nil {
+			return nil, err
+		}
+		s.Name += "." + seg.text
+	}
 	return s, nil
 }
 

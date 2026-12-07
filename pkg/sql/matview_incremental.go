@@ -247,39 +247,53 @@ func (e *Executor) tableTrackedByMVs(tx txn.Txn, tbl string) (bool, error) {
 //   - 引用其它物化视图 → depMVs（依赖链刷新顺序与失效传播用）。
 //
 // 引用名在创建时已校验存在，此处仅防御性忽略未知名。
-func collectMatViewDeps(s *SelectStmt, tabs []*TableMeta, views []*ViewMeta, mvs []*MatViewMeta) (deps, depMVs []string) {
+func collectMatViewDeps(s *SelectStmt, db string, tabs []*TableMeta, views []*ViewMeta, mvs []*MatViewMeta) (deps, depMVs []string) {
 	seenD := map[string]bool{}
 	seenM := map[string]bool{}
-	var walk func(n string, visiting map[string]bool)
-	walk = func(n string, visiting map[string]bool) {
-		if n == "" || visiting[n] {
+	var walk func(n string, baseDB string, visiting map[string]bool)
+	walk = func(n string, baseDB string, visiting map[string]bool) {
+		if n == "" {
 			return
 		}
-		if findMatView(mvs, n) != nil {
-			if !seenM[n] {
-				seenM[n] = true
-				depMVs = append(depMVs, n)
+		// v2.4.0 W16-1：引用名按库解析，未限定库名按当前基准库 baseDB；
+		// deps 仍存裸名（dirty 键口径不变，跨库同名基表见 W16-2 待办）。
+		ndb, obj := splitDBNames(nil, n)
+		if !strings.Contains(n, ".") {
+			ndb = baseDB
+		}
+		if obj == "" {
+			return
+		}
+		key := ndb + "." + obj
+		if visiting[key] {
+			return
+		}
+		if findMatView(mvs, obj) != nil {
+			if !seenM[obj] {
+				seenM[obj] = true
+				depMVs = append(depMVs, obj)
 			}
 			return
 		}
-		if findTable(tabs, n) != nil {
-			if !seenD[n] {
-				seenD[n] = true
-				deps = append(deps, n)
+		if findTableInDB(tabs, ndb, obj) != nil {
+			if !seenD[obj] {
+				seenD[obj] = true
+				deps = append(deps, obj)
 			}
 			return
 		}
-		if v := findView(views, n); v != nil {
-			visiting[n] = true
+		if v := findViewInDB(views, ndb, obj); v != nil {
+			// 视图定义内部未限定引用按视图自身库解析。
+			visiting[key] = true
 			for _, r := range viewRefNames(v.Select) {
-				walk(r, visiting)
+				walk(r, viewDBOf(v), visiting)
 			}
-			delete(visiting, n)
+			delete(visiting, key)
 			return
 		}
 	}
 	for _, r := range viewRefNames(s) {
-		walk(r, map[string]bool{})
+		walk(r, db, map[string]bool{})
 	}
 	return deps, depMVs
 }
@@ -299,7 +313,7 @@ type simpleMatViewInfo struct {
 //   - 投影包含主键列（增量重算时以主键值定位影子表行键）。
 //
 // 不满足时返回 nil（走全量刷新，语义不变）。
-func simpleMatViewInfoOf(s *SelectStmt, tabs []*TableMeta, mvs []*MatViewMeta, views []*ViewMeta) (*simpleMatViewInfo, error) {
+func simpleMatViewInfoOf(s *SelectStmt, db string, tabs []*TableMeta, mvs []*MatViewMeta, views []*ViewMeta) (*simpleMatViewInfo, error) {
 	if s == nil || s.From == "" || s.Subquery != nil || len(s.Joins) > 0 || len(s.CTEs) > 0 {
 		return nil, nil
 	}
@@ -308,10 +322,18 @@ func simpleMatViewInfoOf(s *SelectStmt, tabs []*TableMeta, mvs []*MatViewMeta, v
 		return nil, nil
 	}
 	// FROM 必须是真实基表：物化视图影子表（findTable 命中）与虚拟视图排除。
-	if findMatView(mvs, s.From) != nil || findView(views, s.From) != nil {
+	// v2.4.0 W16-1：按 (库, 裸名) 解析，未限定库名按定义所属库。
+	baseDB, baseName := splitDBNames(nil, s.From)
+	if !strings.Contains(s.From, ".") {
+		baseDB = db
+	}
+	if baseName == "" {
 		return nil, nil
 	}
-	meta := findTable(tabs, s.From)
+	if findMatView(mvs, baseName) != nil || findViewInDB(views, baseDB, baseName) != nil {
+		return nil, nil
+	}
+	meta := findTableInDB(tabs, baseDB, baseName)
 	if meta == nil || meta.PK == "" || len(meta.PKCols) > 0 {
 		return nil, nil
 	}
@@ -478,7 +500,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	if maxVer <= mv.Version {
 		return affected, nil // 幂等：依赖侧无新变更，跳过
 	}
-	shadow := findTable(tabs, mv.Name)
+	shadow := findTableInDB(tabs, sessDefaultDB(sess), mv.Name)
 	if shadow == nil {
 		return 0, &SQLError{Msg: "materialized view shadow table missing: " + name}
 	}
@@ -495,7 +517,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 		}
 	}
 	if dirty != nil {
-		info, ierr := simpleMatViewInfoOf(mv.Select, tabs, mvs, views)
+		info, ierr := simpleMatViewInfoOf(mv.Select, sessDefaultDB(sess), tabs, mvs, views)
 		if ierr != nil {
 			return 0, ierr
 		}
@@ -545,7 +567,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	if matViewSchemaChanged(shadow, defs) {
 		pkType := "INT"
 		if mv.Simple {
-			info, ierr := simpleMatViewInfoOf(mv.Select, tabs, mvs, views)
+			info, ierr := simpleMatViewInfoOf(mv.Select, sessDefaultDB(sess), tabs, mvs, views)
 			if ierr != nil {
 				return 0, ierr
 			}
@@ -564,7 +586,7 @@ func (e *Executor) refreshMatViewRec(sess *Session, tx txn.Txn, mvs []*MatViewMe
 	}
 	var n int
 	if mv.Simple {
-		info, ierr := simpleMatViewInfoOf(mv.Select, tabs, mvs, views)
+		info, ierr := simpleMatViewInfoOf(mv.Select, sessDefaultDB(sess), tabs, mvs, views)
 		if ierr != nil {
 			return 0, ierr
 		}

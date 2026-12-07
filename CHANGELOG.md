@@ -4,6 +4,14 @@ OpenXDB 版本变更记录。
 
 > 版本线说明：历史版本以仓库 README Status 行、docs/ 设计文档头部标注与 git 提交记录为准。早期部分中间 -alpha 版本未单独打标（git 与文档均无显式版本号），按里程碑区间归纳，版本号不做臆造。
 
+## v2.4.0 (开发中)
+- **W16-1 视图/物化视图按库寻址**：`ViewMeta` 新增 `DB` 字段，视图命名空间由全局改为 `(库, 视图名)`——不同库可建同名视图，`CREATE VIEW` / `CREATE OR REPLACE VIEW` 判重、`DROP VIEW`、`SHOW VIEWS`、循环引用检测与依赖校验全部按库匹配；`CREATE VIEW db.view` / `DROP VIEW db.view` 支持点号限定名（`parser.go`）。删除裸名 `findView`，改为 `viewDBOf` / `findViewInDB` / `findViewInStmt` / `splitDBNames`。
+- **W16-1 视图定义绑定创建库**：`SelectStmt` 新增运行时字段 `DB`（`json:"-"`，不参与序列化）；视图展开出的子查询携带视图创建库，定义内未限定表引用按视图库解析，不再回落到查询会话当前库——跨库 `SELECT ... FROM otherdb.v` 读到的就是 otherdb 的基表数据。`expandViews` 增加基准库参数（取 FROM 限定名解析后的归属库），FROM / JOIN / 子查询三条展开路径统一。
+- **W16-1 可更新视图写回按库定位基表**：`buildViewUpdatable` 增加基准库参数，写路径支持 `db.view`；新增 `viewBaseQualified`，基表与视图不同库时自动补库前缀，避免写回落到会话当前库的同名表。
+- **W16-1 物化视图与裸名调用清理**：`collectMatViewDeps` / `simpleMatViewInfoOf` 增加基准库参数，依赖与 Simple 判定按 `(库, 表)` 解析，影子表按库查找；`trigger.go`、`csv.go`、`ddl_describe.go`、`sharding.go`、`mysqldump_import.go`、`backup.go` 中残留的裸名 `findTable` 全部改为 `lookupTableInStmt` / `findTableInDB`。
+- **遗留边界**：物化视图 `Deps` / `DepMVs` 与 dirty 键仍存裸名（跨库同名基表会多刷新，正确性不受影响）；`ViewMeta.DB` 为空的存量视图按 `default` 库归属，非 default 库的早期视图升级后需重建。详见 `KNOWN_LIMITATIONS.md §1.20`。
+- **验证**：新增 `pkg/sql/view_dbaddr_v240_test.go`（跨库同名视图共存 / OR REPLACE 与 DROP 按库 / 限定库基表依赖 / 可更新视图跨库写回）；`go build ./...` 通过，`go test ./...` 全绿。
+
 ## v2.3.0 (2026-12-06)
 
 > 本段对应本地提交 `6e23734`（W15 收尾）与发版文档提交（本提交），tag `v2.3.0` 指向本提交，且已推送 gitee 与 GitHub 双远端。真机出口：套件 v1.13 在三节点（192.168.100.201/202/203）串行全量 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`。

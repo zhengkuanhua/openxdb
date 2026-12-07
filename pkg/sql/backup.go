@@ -294,7 +294,8 @@ func (e *Executor) restoreCore(path string, toLSN uint64, hasToLSN bool) (*resto
 		return nil, &SQLError{Msg: "restore failed: read current tables: " + err.Error()}
 	}
 	for _, bt := range bakTabs {
-		old := findTable(curTabs, bt.Name)
+		// v2.4.0 W16-1：备份元数据带 DB，按 (库, 表) 定位目标库同名表。
+		old := findTableInDB(curTabs, bt.DB, bt.Name)
 		if old == nil {
 			continue
 		}

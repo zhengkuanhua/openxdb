@@ -39,7 +39,7 @@ func (e *Executor) execDescribe(sess *Session, s *DescribeStmt) (*Result, error)
 	if err != nil {
 		return nil, err
 	}
-	meta := findTable(tabs, s.Table)
+	meta := e.lookupTableInStmt(sess, tx, tabs, s.Table)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}

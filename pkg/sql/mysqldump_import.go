@@ -122,7 +122,7 @@ func (e *Executor) execImportDump(sess *Session, s *ImportStmt) (*Result, error)
 		if err != nil {
 			return nil, err
 		}
-		meta := findTable(tabs, t.Name)
+		meta := e.lookupTableInStmt(sess, tx, tabs, t.Name)
 		if meta == nil {
 			if s.NoCreateInfo && s.IgnoreErrors {
 				bad++
@@ -418,7 +418,7 @@ func (e *Executor) importDumpTableRows(ws *Session, t *mysqldump.Table, batch in
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	meta := findTable(tabs, t.Name)
+	meta := e.lookupTableInStmt(ws, tx, tabs, t.Name)
 	if meta == nil {
 		return 0, 0, 0, 0, &SQLError{Msg: "table not exists after create: " + t.Name}
 	}
@@ -503,7 +503,7 @@ func (e *Executor) importDumpTableRows(ws *Session, t *mysqldump.Table, batch in
 			if err != nil {
 				return inserted, skipped, bad, batches, err
 			}
-			meta = findTable(tabs, t.Name)
+			meta = e.lookupTableInStmt(ws, tx, tabs, t.Name)
 			if meta == nil {
 				return inserted, skipped, bad, batches, &SQLError{Msg: "table not exists after batch: " + t.Name}
 			}

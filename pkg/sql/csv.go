@@ -256,7 +256,7 @@ func (e *Executor) execImport(sess *Session, s *ImportStmt) (*Result, error) {
 			_ = nt.Rollback()
 			return err
 		}
-		nmeta := findTable(ntabs, s.Table)
+		nmeta := e.lookupTableInStmt(sess, nt, ntabs, s.Table)
 		if nmeta == nil {
 			_ = nt.Rollback()
 			return &SQLError{Msg: "table not exists: " + s.Table}

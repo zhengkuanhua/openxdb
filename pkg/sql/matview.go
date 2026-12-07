@@ -144,10 +144,15 @@ func (e *Executor) execCreateMatView(sess *Session, s *CreateMatViewStmt) (*Resu
 		}
 		return nil, &SQLError{Msg: "materialized view already exists: " + s.Name}
 	}
-	if findTable(tabs, s.Name) != nil {
+	// v2.4.0 W16-1：物化视图定义里的引用名按库解析，未限定库名按会话当前库。
+	mdb := defaultDB
+	if sess != nil && sess.CurrentDB != "" {
+		mdb = sess.CurrentDB
+	}
+	if findTableInDB(tabs, mdb, s.Name) != nil {
 		return nil, &SQLError{Msg: "materialized view name conflicts with table: " + s.Name}
 	}
-	if findView(views, s.Name) != nil {
+	if findViewInDB(views, mdb, s.Name) != nil {
 		return nil, &SQLError{Msg: "materialized view name conflicts with view: " + s.Name}
 	}
 	// 循环引用防护：定义不能直接引用自身（间接环因创建顺序 DAG 约束无法形成）。
@@ -158,7 +163,14 @@ func (e *Executor) execCreateMatView(sess *Session, s *CreateMatViewStmt) (*Resu
 	}
 	// 定义引用的表 / 虚拟视图 / 物化视图必须已存在。
 	for _, n := range viewRefNames(s.Select) {
-		if findTable(tabs, n) == nil && findView(views, n) == nil && findMatView(mvs, n) == nil {
+		ndb, obj := splitDBNames(nil, n)
+		if !strings.Contains(n, ".") {
+			ndb = mdb
+		}
+		if obj == "" {
+			continue
+		}
+		if findTableInDB(tabs, ndb, obj) == nil && findViewInDB(views, ndb, obj) == nil && findMatView(mvs, obj) == nil {
 			return nil, &SQLError{Msg: "table not exists: " + n}
 		}
 	}
@@ -190,8 +202,8 @@ func (e *Executor) execCreateMatView(sess *Session, s *CreateMatViewStmt) (*Resu
 	// v1.9.0：解析定义依赖（基表 deps + 物化视图 depMVs，虚拟视图引用递归展开）
 	// 与 Simple 行级增量判定；Version 初始化为当前全局变更版本（创建即最新，
 	// 后续无新变更时 REFRESH 幂等跳过）。
-	deps, depMVs := collectMatViewDeps(s.Select, tabs, views, mvs)
-	info, err := simpleMatViewInfoOf(s.Select, tabs, mvs, views)
+	deps, depMVs := collectMatViewDeps(s.Select, mdb, tabs, views, mvs)
+	info, err := simpleMatViewInfoOf(s.Select, mdb, tabs, mvs, views)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +349,8 @@ func (e *Executor) execDropMatView(sess *Session, s *DropMatViewStmt) (*Result, 
 			}
 		}
 	}
-	shadow := findTable(tabs, s.Name)
+	// v2.4.0 W16-1：影子表按物化视图所属库查找（未限定按会话当前库）。
+	shadow := findTableInDB(tabs, sessDefaultDB(sess), s.Name)
 	if shadow != nil {
 		if err := e.clearMatViewRows(sess, tx, shadow); err != nil {
 			return nil, err

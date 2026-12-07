@@ -124,18 +124,18 @@ func (e *Executor) execCreateTrigger(sess *Session, s *CreateTriggerStmt) (*Resu
 	if err != nil {
 		return nil, err
 	}
-	if findTable(tabs, s.Table) == nil {
+	if e.lookupTableInStmt(sess, tx, tabs, s.Table) == nil {
 		return nil, &SQLError{Msg: "table not exists: " + s.Table}
 	}
 	// 单语句体：体表存在性 + UPDATE SET 列预校验（复合块体在执行期复检）。
 	if !isBlock {
 		bodyTable := triggerBodyTable(bodyStmt)
-		if findTable(tabs, bodyTable) == nil {
+		if e.lookupTableInStmt(sess, tx, tabs, bodyTable) == nil {
 			return nil, &SQLError{Msg: "table not exists: " + bodyTable}
 		}
 		// 轻量预校验：UPDATE 体引用的 SET 列必须存在于体表中（执行期仍会复检）。
 		if u, ok := bodyStmt.(*UpdateStmt); ok {
-			bm := findTable(tabs, bodyTable)
+			bm := e.lookupTableInStmt(sess, tx, tabs, bodyTable)
 			for _, set := range u.Sets {
 				if colIndex(bm, set.Col) < 0 {
 					return nil, &SQLError{Msg: "unknown column: " + set.Col}
@@ -148,7 +148,7 @@ func (e *Executor) execCreateTrigger(sess *Session, s *CreateTriggerStmt) (*Resu
 	// v1.19.0 D3：复合块体按文本扫描收集引用（collectTriggerBodyRowRefs），
 	// 单语句沿用原有 AST 收集，行为不变。
 	if s.RowLevel {
-		src := findTable(tabs, s.Table)
+		src := e.lookupTableInStmt(sess, tx, tabs, s.Table)
 		for _, r := range collectTriggerBodyRowRefs(s.Body, bodyStmt) {
 			if len(r) < 5 {
 				return nil, &SQLError{Msg: "invalid trigger row reference: " + r}

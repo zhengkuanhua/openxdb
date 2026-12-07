@@ -418,6 +418,10 @@ type SelectStmt struct {
 	// 左结合求值。空切片表示不是集合运算语句。书写在最后一段之后的 ORDER BY /
 	// LIMIT / OFFSET 由 parser 提升到本语句（MySQL 语义：作用于整个结果集）。
 	Unions []UnionArm
+	// DB v2.4.0 W16-1：本语句的基准库（仅运行时使用，不参与序列化）。
+	// 视图展开出的子查询填写视图创建库，使定义内未限定表引用绑定视图库，
+	// 而不是查询会话当前库；空串表示按会话当前库解析。
+	DB string `json:"-"`
 }
 
 // UnionArm 集合运算的一段（v2.2.0 W7）。

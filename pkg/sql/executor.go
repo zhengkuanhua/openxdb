@@ -3793,16 +3793,27 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 	if sess.CurrentDB != "" {
 		selDB = sess.CurrentDB
 	}
+	// v2.4.0 W16-1：视图展开出的子查询携带视图创建库，定义内未限定表引用
+	// 按视图库解析，避免跨库读视图时回落到查询会话当前库。
+	if s.DB != "" {
+		selDB = s.DB
+	}
 	if strings.Contains(s.From, "."+infoSchemaPrefix) {
 		// 兼容 default.information_schema.tables 等带库前缀的信息表写法：剥去库前缀。
 		s.From = s.From[strings.Index(s.From, "."+infoSchemaPrefix)+1:]
 	} else if !isInfoSchemaName(s.From) {
 		var tbl string
 		var rerr error
-		selDB, tbl, rerr = e.resolveTableDB(sess, tx, s.From)
+		rDB, rTbl, rerr := e.resolveTableDB(sess, tx, s.From)
 		if rerr != nil {
 			return nil, rerr
 		}
+		// v2.4.0 W16-1：视图展开出的子查询绑定视图库，未限定的 FROM 不被
+		// 查询会话当前库覆盖（限定名仍以显式库为准）。
+		if s.DB == "" || strings.Contains(s.From, ".") {
+			selDB = rDB
+		}
+		tbl = rTbl
 		s.From = tbl
 	}
 	// M18-A：information_schema 虚拟表（只读目录视图），拦截在 CTE/视图展开之前。
@@ -3839,7 +3850,7 @@ func (e *Executor) execSelect(sess *Session, s *SelectStmt) (res *Result, err er
 	}
 	// M9 视图：执行前将 FROM/JOIN 中引用的视图展开为其定义（子查询），
 	// 展开过程带栈式循环引用防护。
-	if err := e.expandViews(tx, s); err != nil {
+	if err := e.expandViews(sess, tx, s, selDB); err != nil {
 		return nil, err
 	}
 	// P0 增强路径：JOIN / GROUP BY / FROM 子查询 / BETWEEN / IN / 限定列引用；
@@ -8041,10 +8052,16 @@ func (e *Executor) execCreateView(sess *Session, s *CreateViewStmt) (*Result, er
 	if err != nil {
 		return nil, err
 	}
-	if findTable(tabs, s.Name) != nil {
+	// v2.4.0 W16-1 视图按库寻址：CREATE VIEW 支持 db.tbl 限定名，
+	// 表名冲突、重名、依赖引用均在目标库内判定，不再跨库串名。
+	vdb, vname := splitDBNames(sess, s.Name)
+	if vname == "" {
+		return nil, &SQLError{Msg: "invalid view name: " + s.Name}
+	}
+	if findTableInDB(tabs, vdb, vname) != nil {
 		return nil, &SQLError{Msg: "view name conflicts with table: " + s.Name}
 	}
-	if findView(views, s.Name) != nil {
+	if findViewInDB(views, vdb, vname) != nil {
 		// T41：CREATE VIEW IF NOT EXISTS——视图已存在时静默跳过
 		if s.IfNotExists {
 			return &Result{}, nil
@@ -8055,7 +8072,7 @@ func (e *Executor) execCreateView(sess *Session, s *CreateViewStmt) (*Result, er
 			return nil, &SQLError{Msg: "view already exists: " + s.Name}
 		}
 		for i, v := range views {
-			if v.Name == s.Name {
+			if v.Name == vname && viewDBOf(v) == vdb {
 				replaceIdx = i
 				break
 			}
@@ -8066,19 +8083,27 @@ func (e *Executor) execCreateView(sess *Session, s *CreateViewStmt) (*Result, er
 	}
 	// 循环引用静态防护：直接引用自身或经已有视图链间接引用自身均拒绝
 	// （先于存在性检查，保证自引用报循环错误而非 table not exists）
-	if err := checkViewCycle(views, s.Name, s.Select); err != nil {
+	if err := checkViewCycle(views, vdb, vname, s.Select); err != nil {
 		return nil, err
 	}
-	// 定义引用的每个名字必须是真实表或已存在视图
+	// 定义引用的每个名字必须是真实表或已存在视图：未限定库名按视图自身库解析，
+	// 限定名（db.tbl）按显式库解析且不跨库回退。
 	for _, n := range viewRefNames(s.Select) {
-		if findTable(tabs, n) == nil && findView(views, n) == nil {
+		ndb, obj := splitDBNames(nil, n)
+		if obj == "" {
+			return nil, &SQLError{Msg: "invalid table name: " + n}
+		}
+		if !strings.Contains(n, ".") {
+			ndb = vdb
+		}
+		if findTableInDB(tabs, ndb, obj) == nil && findViewInDB(views, ndb, obj) == nil {
 			return nil, &SQLError{Msg: "table not exists: " + n}
 		}
 	}
 	// v1.19.0 A1：CREATE VIEW 时静态判定可更新性，把「视图列名 → 基表列名」
 	// 映射或不可更新原因随视图元数据一并持久化（见 updatable_view.go）。
-	vw := &ViewMeta{Name: s.Name, Select: s.Select}
-	if plan, reason := buildViewUpdatable(tabs, views, s.Select); plan != nil {
+	vw := &ViewMeta{Name: vname, DB: vdb, Select: s.Select}
+	if plan, reason := buildViewUpdatable(tabs, views, vdb, s.Select); plan != nil {
 		vw.Updatable = true
 		vw.BaseTable = plan.Base
 		vw.ColumnMap = plan.ColMap
@@ -8088,7 +8113,7 @@ func (e *Executor) execCreateView(sess *Session, s *CreateViewStmt) (*Result, er
 		// UPDATE 经视图写入时对新行求值（见 updatable_view.go viewCheckRow）。
 		// 本实现基表必为真实表（不支持视图套视图），故 LOCAL 与 CASCADED 等价。
 		if s.CheckOption != "" {
-			base := findTable(tabs, plan.Base)
+			base := findTableInDB(tabs, vdb, plan.Base)
 			if base == nil {
 				return nil, &SQLError{Msg: "table not exists: " + plan.Base}
 			}
@@ -8143,28 +8168,39 @@ func (e *Executor) execDropView(sess *Session, s *DropViewStmt) (*Result, error)
 	if err != nil {
 		return nil, err
 	}
-	if findView(views, s.Name) == nil {
+	// v2.4.0 W16-1：DROP VIEW 按 (库, 裸名) 定位，支持 db.tbl 限定名。
+	ddb, dname := splitDBNames(sess, s.Name)
+	if dname == "" {
+		return nil, &SQLError{Msg: "invalid view name: " + s.Name}
+	}
+	if findViewInDB(views, ddb, dname) == nil {
 		if s.IfExists {
 			return &Result{}, nil
 		}
 		return nil, &SQLError{Msg: "view not exists: " + s.Name}
 	}
-	// 被其它视图引用时禁止删除，避免悬空引用
+	// 被其它视图引用时禁止删除，避免悬空引用：引用判定按引用方所在库解析，
+	// 跨库同名视图不会被误判为依赖。
 	for _, v := range views {
-		if v.Name == s.Name {
+		if v.Name == dname && viewDBOf(v) == ddb {
 			continue
 		}
 		for _, n := range viewRefNames(v.Select) {
-			if n == s.Name {
+			ndb, obj := splitDBNames(nil, n)
+			if !strings.Contains(n, ".") {
+				ndb = viewDBOf(v)
+			}
+			if obj == dname && ndb == ddb {
 				return nil, &SQLError{Msg: "cannot drop view " + s.Name + ": referenced by view " + v.Name}
 			}
 		}
 	}
 	var kept []*ViewMeta
 	for _, v := range views {
-		if v.Name != s.Name {
-			kept = append(kept, v)
+		if v.Name == dname && viewDBOf(v) == ddb {
+			continue
 		}
+		kept = append(kept, v)
 	}
 	raw, err := saveViews(kept)
 	if err != nil {
@@ -8195,8 +8231,17 @@ func (e *Executor) execShowViews(sess *Session) (*Result, error) {
 		return nil, err
 	}
 	res := &Result{Columns: []string{"view", "definition"}}
+	// v2.4.0 W16-1：SHOW VIEWS 只列当前库的视图（MySQL 语义），
+	// 跨库同名视图不再互相遮蔽。
+	curDB := defaultDB
+	if sess != nil && sess.CurrentDB != "" {
+		curDB = sess.CurrentDB
+	}
 	sort.Slice(views, func(i, j int) bool { return views[i].Name < views[j].Name })
 	for _, v := range views {
+		if viewDBOf(v) != curDB {
+			continue
+		}
 		res.Rows = append(res.Rows, []Value{
 			StrVal(v.Name),
 			StrVal(viewSummary(v.Select)),
@@ -8295,7 +8340,7 @@ func cyclicCTE(stack []string, name string) bool {
 	return false
 }
 
-func (e *Executor) expandViews(tx txn.Txn, s *SelectStmt) error {
+func (e *Executor) expandViews(sess *Session, tx txn.Txn, s *SelectStmt, baseDB string) error {
 	if s == nil {
 		return nil
 	}
@@ -8303,54 +8348,79 @@ func (e *Executor) expandViews(tx txn.Txn, s *SelectStmt) error {
 	if err != nil {
 		return err
 	}
-	return e.expandViewsInner(views, s, nil)
+	// v2.4.0 W16-1：展开基准库由调用方传入（FROM 限定名解析后的归属库），
+	// 未限定库名的视图引用按此解析，避免跨库读视图回落到会话当前库。
+	db := baseDB
+	if db == "" {
+		db = defaultDB
+	}
+	return e.expandViewsInner(views, db, s, nil)
 }
 
-func (e *Executor) expandViewsInner(views []*ViewMeta, s *SelectStmt, stack []string) error {
+func (e *Executor) expandViewsInner(views []*ViewMeta, db string, s *SelectStmt, stack []string) error {
 	if s == nil {
 		return nil
 	}
+	// resolveView 把语句中的引用名解析到 (库, 视图元数据)：未限定库名按当前
+	// 基准库，限定名按显式库，均不跨库回退同名视图。
+	resolveView := func(name string) (*ViewMeta, string) {
+		vdb, obj := splitDBNames(nil, name)
+		if !strings.Contains(name, ".") {
+			vdb = db
+		}
+		if obj == "" {
+			return nil, vdb
+		}
+		return findViewInDB(views, vdb, obj), vdb
+	}
 	if s.From != "" {
-		if v := findView(views, s.From); v != nil {
-			if cyclicView(stack, v.Name) {
+		if v, vdb := resolveView(s.From); v != nil {
+			if cyclicView(stack, vdb+"."+v.Name) {
 				return &SQLError{Msg: "cyclic view reference: " + v.Name}
 			}
 			sub, err := cloneSelect(v.Select)
 			if err != nil {
 				return err
 			}
+			sub.DB = viewDBOf(v)
 			s.Subquery = sub
 			s.SubAlias = s.From
 			s.From = ""
-			if err := e.expandViewsInner(views, sub, append(stack, v.Name)); err != nil {
+			if err := e.expandViewsInner(views, viewDBOf(v), sub, append(stack, vdb+"."+v.Name)); err != nil {
 				return err
 			}
 		}
 	}
 	if s.Subquery != nil {
-		if err := e.expandViewsInner(views, s.Subquery, stack); err != nil {
+		// 视图展开出的子查询已带视图库，继续展开时以该库为基准。
+		subDB := db
+		if s.Subquery.DB != "" {
+			subDB = s.Subquery.DB
+		}
+		if err := e.expandViewsInner(views, subDB, s.Subquery, stack); err != nil {
 			return err
 		}
 	}
 	for i := range s.Joins {
 		jc := &s.Joins[i]
 		if jc.Subquery == nil && jc.Table != "" {
-			if v := findView(views, jc.Table); v != nil {
-				if cyclicView(stack, v.Name) {
+			if v, vdb := resolveView(jc.Table); v != nil {
+				if cyclicView(stack, vdb+"."+v.Name) {
 					return &SQLError{Msg: "cyclic view reference: " + v.Name}
 				}
 				sub, err := cloneSelect(v.Select)
 				if err != nil {
 					return err
 				}
+				sub.DB = viewDBOf(v)
 				jc.Subquery = sub
 				jc.Table = ""
-				if err := e.expandViewsInner(views, sub, append(stack, v.Name)); err != nil {
+				if err := e.expandViewsInner(views, viewDBOf(v), sub, append(stack, vdb+"."+v.Name)); err != nil {
 					return err
 				}
 			}
 		} else if jc.Subquery != nil {
-			if err := e.expandViewsInner(views, jc.Subquery, stack); err != nil {
+			if err := e.expandViewsInner(views, db, jc.Subquery, stack); err != nil {
 				return err
 			}
 		}

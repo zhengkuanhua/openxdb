@@ -244,7 +244,7 @@ func (e *Executor) SplitTable(name string, boundaries [][]byte) error {
 	if err != nil {
 		return err
 	}
-	meta := findTable(tabs, name)
+	meta := e.lookupTableInStmt(e.globalSess, tx, tabs, name)
 	if meta == nil {
 		return &SQLError{Msg: "table not exists: " + name}
 	}
@@ -386,7 +386,7 @@ func (e *Executor) ListRegions(name string) ([]sharding.RegionInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	meta := findTable(tabs, name)
+	meta := e.lookupTableInStmt(e.globalSess, tx, tabs, name)
 	if meta == nil {
 		return nil, &SQLError{Msg: "table not exists: " + name}
 	}
@@ -410,7 +410,7 @@ func (e *Executor) LocateRegion(name string, pk []byte) (storage.ID, error) {
 	if err != nil {
 		return 0, err
 	}
-	meta := findTable(tabs, name)
+	meta := e.lookupTableInStmt(e.globalSess, tx, tabs, name)
 	if meta == nil {
 		return 0, &SQLError{Msg: "table not exists: " + name}
 	}

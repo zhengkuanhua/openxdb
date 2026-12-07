@@ -43,6 +43,25 @@ type viewWritePlan struct {
 	Order  []string          // 视图列顺序（元素为视图列名）
 }
 
+// viewBaseQualified 把持久化的基表名补全为「可再解析」的写目标名：
+// 已带库前缀时原样返回；视图所属库与会话当前库不同时补视图库前缀，
+// 避免视图跨库引用时重写后的写目标落到当前库（v2.4.0 W16-1 按库寻址）。
+func viewBaseQualified(sess *Session, v *ViewMeta) string {
+	base := v.BaseTable
+	if base == "" || strings.Contains(base, ".") {
+		return base
+	}
+	cur := defaultDB
+	if sess != nil && sess.CurrentDB != "" {
+		cur = sess.CurrentDB
+	}
+	vdb := viewDBOf(v)
+	if vdb == cur {
+		return base
+	}
+	return vdb + "." + base
+}
+
 // viewColumnName 视图列名口径：AS 别名优先，其次裸列名，最后输出列名。
 // 别名优先使 SELECT id AS uid 的视图列名为 uid，与 MySQL 语义一致。
 func viewColumnName(c SelectColumn) string {
@@ -62,7 +81,7 @@ func viewColumnName(c SelectColumn) string {
 // 可更新条件：单表 FROM、无 CTE / DISTINCT / JOIN / FROM 子查询 / GROUP BY /
 // HAVING / 聚合 / 窗口函数 / LIMIT / OFFSET，且投影列为可逆裸列引用
 // （允许 t.col 与 AS 别名）；SELECT * 按基表列序展开为恒等映射。
-func buildViewUpdatable(tabs []*TableMeta, views []*ViewMeta, sel *SelectStmt) (*viewWritePlan, string) {
+func buildViewUpdatable(tabs []*TableMeta, views []*ViewMeta, db string, sel *SelectStmt) (*viewWritePlan, string) {
 	if sel == nil {
 		return nil, "definition is empty"
 	}
@@ -87,9 +106,17 @@ func buildViewUpdatable(tabs []*TableMeta, views []*ViewMeta, sel *SelectStmt) (
 		return nil, "no base table in definition"
 	}
 	// 基表必须是真实表：视图套视图（多层可更新视图）本阶段不支持。
-	meta := findTable(tabs, sel.From)
+	// v2.4.0 W16-1：基表按 (库, 裸名) 查找，未限定库名按视图自身库解析。
+	baseDB, baseName := splitDBNames(nil, sel.From)
+	if !strings.Contains(sel.From, ".") {
+		baseDB = db
+	}
+	if baseName == "" {
+		return nil, "invalid base table name: " + sel.From
+	}
+	meta := findTableInDB(tabs, baseDB, baseName)
 	if meta == nil {
-		if findView(views, sel.From) != nil {
+		if findViewInDB(views, baseDB, baseName) != nil {
 			return nil, "base object is a view: " + sel.From
 		}
 		return nil, "base table not found: " + sel.From
@@ -215,15 +242,15 @@ func (e *Executor) rewriteUpdatableViewDMLOnce(sess *Session, stmt Stmt) error {
 	default:
 		return nil
 	}
-	if name == "" || strings.Contains(name, ".") {
-		// 带库前缀的表名沿用既有 DB 解析路径，不按视图重写。
+	if name == "" {
 		return nil
 	}
 	views, err := e.viewCatalogForWrite(sess)
 	if err != nil {
 		return err
 	}
-	v := findView(views, name)
+	// v2.4.0 W16-1：写入目标按 (库, 裸名) 解析，支持 db.view 限定名。
+	v := findViewInStmt(sess, views, name)
 	if v == nil {
 		return nil
 	}
@@ -240,7 +267,7 @@ func (e *Executor) rewriteUpdatableViewDMLOnce(sess *Session, stmt Stmt) error {
 		}
 		return &SQLError{Msg: "view " + name + " is not updatable: " + reason}
 	}
-	plan := &viewWritePlan{Base: v.BaseTable, ColMap: v.ColumnMap, Order: v.ColumnOrder}
+	plan := &viewWritePlan{Base: viewBaseQualified(sess, v), ColMap: v.ColumnMap, Order: v.ColumnOrder}
 	switch s := stmt.(type) {
 	case *InsertStmt:
 		if err := rewriteInsertToView(s, name, plan); err != nil {

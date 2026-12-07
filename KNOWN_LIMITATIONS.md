@@ -148,8 +148,9 @@
 ### 1.20 按库寻址残留（跨库同名对象）
 
 - **已覆盖（v2.3.0 W14-2 起）**：`SELECT` 主路径与派生查询路径（排序 / 分布式 JOIN / 半连接 / 子查询路由）统一按 `(库, 表)` 寻址（`pkg/sql/db_addr.go`）；`SHOW INDEX` / `SHOW CREATE TABLE` / `EXPLAIN` 同步按库解析；外键新增 `RefDB` 字段，支持 `REFERENCES db.tbl`，`DROP TABLE` / `DROP DATABASE` 会联动解绑跨库外键（`unbindForeignKeysTo`）。
-- **仍存在的边界**：`ViewMeta` 没有库字段，视图仍是**全局名空间**——不同库不能建同名视图，`CREATE VIEW` 判重与 `DROP VIEW` 也按全局名匹配；`trigger.go`、`matview*.go`、`csv.go`、`mysqldump_import.go`、`sharding.go` 中仍有以裸表名调用 `findTable` 的路径，在「会话库与表所属库不一致且库内无同名表」的组合下仍可能命中他库同名表。
-- **建议**：多库场景下为同名表显式加库前缀（`db.tbl`）并避免跨库同名视图；涉及触发器 / 物化视图 / CSV 导入 / 逻辑分片的功能，保持会话库与目标表所属库一致。
+- **已覆盖（v2.4.0 W16-1 起，视图/物化视图与剩余裸名调用）**：`ViewMeta` 新增 `DB` 字段，视图按 `(库, 视图名)` 寻址——不同库可建同名视图，`CREATE VIEW` / `OR REPLACE` 判重、`DROP VIEW`、`SHOW VIEWS`、循环引用检测与依赖校验全部按库匹配，`CREATE VIEW` / `DROP VIEW` 支持 `db.view` 限定名。视图展开出的子查询携带视图创建库（`SelectStmt.DB`），定义内未限定表引用绑定视图库而非查询会话当前库，因此跨库读视图不再串用同会话库同名表；可更新视图写回按视图所属库定位基表（`viewBaseQualified`）。`trigger.go`、`matview*.go`、`csv.go`、`mysqldump_import.go`、`sharding.go`、`ddl_describe.go`、`backup.go` 中残留的裸名 `findTable` 调用已改为 `lookupTableInStmt` / `findTableInDB`，WHERE 条件里显式 `db.tbl` 与 `USE db` 两条路径一致按库解析。回归见 `pkg/sql/view_dbaddr_v240_test.go`。
+- **仍存在的边界**：物化视图依赖清单（`MatViewMeta.Deps` / `DepMVs`）与 dirty 键仍存**裸名**，跨库存在同名基表时增量刷新可能把两库表的写入都记为同一依赖（正确性不受影响——刷新重算整个物化视图，只是多刷新）；视图目录中 `DB` 为空的存量条目按 `default` 库归属，历史库（非 default）中早期创建的视图升级后需要重建或手工补库归属。
+- **建议**：多库场景下为同名对象显式加库前缀（`db.tbl` / `db.view`）；升级到 v2.4.0 后，若历史非 default 库中存在 v2.4.0 之前创建的视图，按 `SHOW VIEWS` 核对归属并重建一次。
 
 ## 2. 性能边界
 
