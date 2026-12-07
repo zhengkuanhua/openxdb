@@ -385,6 +385,15 @@ type procIterate struct {
 
 func (procIterate) procStmt() {}
 
+// procReturn RETURN <expr>：存储函数返回表达式结果（v2.4.0 W17-2）。
+//
+// 只在函数体解析路径使用：过程体保持既有口径（RETURN 不属过程语法）。
+// expr 为 RETURN 后的表达式 token（不以分号收尾）；执行期由 procRunner.retFn
+// 按当前局部变量环境求值，然后沿 run 层逐级上抛结束函数体。
+type procReturn struct{ expr []token }
+
+func (procReturn) procStmt() {}
+
 // ===== P1-3：游标（DECLARE CURSOR / OPEN / FETCH / CLOSE）=====
 
 // procCursorDecl DECLARE <name> CURSOR FOR <SELECT ...>;（游标声明，P1-3）。
@@ -436,6 +445,8 @@ type procParser struct {
 	loopDepth int // 当前解析嵌套的循环层数（校验 EXIT/LEAVE 位置）
 	// v1.19.0：当前嵌套的 BEGIN ... END 块层数（块内允许 EXIT/LEAVE，仅结束本块）。
 	blockDepth int
+	// v2.4.0 W17-2：当前解析的是存储函数体（允许 RETURN <expr>）。
+	funcBody bool
 }
 
 func (p *procParser) eof() bool { return p.pos >= len(p.toks) }
@@ -522,11 +533,22 @@ func (p *procParser) collectUntil(stopSemicolon bool, extra ...string) ([]token,
 
 // parseProcedureBody 把过程体（BEGIN ... END 之间文本）解析为语句树。
 func parseProcedureBody(body string) ([]procStmt, error) {
+	return parseBodyText(body, false)
+}
+
+// parseFunctionBody 把存储函数体文本解析为语句树（v2.4.0 W17-2）。
+// 与过程体的差异只有一处：允许 RETURN <expr> 语句（过程体保持原口径）。
+func parseFunctionBody(body string) ([]procStmt, error) {
+	return parseBodyText(body, true)
+}
+
+// parseBodyText 过程体/函数体共用的解析入口（funcBody 决定 RETURN 是否合法）。
+func parseBodyText(body string, funcBody bool) ([]procStmt, error) {
 	toks, err := lex(body)
 	if err != nil {
 		return nil, err
 	}
-	p := &procParser{toks: toks}
+	p := &procParser{toks: toks, funcBody: funcBody}
 	stmts, err := p.parseSeq(nil)
 	if err != nil {
 		return nil, err
@@ -588,6 +610,13 @@ func (p *procParser) parseOneStmt(stops map[string]bool) (procStmt, error) {
 		return p.parseDeclare()
 	case "SET":
 		return p.parseSet()
+	case "RETURN":
+		// v2.4.0 W17-2：函数体 RETURN <expr> 走专用节点；过程体仍按普通 SQL
+		// 处理（保持原有"过程体不支持 RETURN"的报错口径）。
+		if p.funcBody {
+			return p.parseReturn()
+		}
+		return p.parseSQL(stops)
 	case "EXIT", "LEAVE":
 		return p.parseExit()
 	case "ITERATE", "CONTINUE":
@@ -1276,6 +1305,22 @@ func (p *procParser) parseSet() (procStmt, error) {
 		p.next()
 	}
 	return procSet{name: name, expr: expr, bare: bare}, nil
+}
+
+// parseReturn 解析函数体 RETURN <expr>;（v2.4.0 W17-2）。
+func (p *procParser) parseReturn() (procStmt, error) {
+	p.next() // RETURN
+	expr, err := p.collectUntil(true)
+	if err != nil {
+		return nil, err
+	}
+	if len(expr) == 0 {
+		return nil, &SQLError{Msg: "RETURN requires an expression in function body"}
+	}
+	if p.kw() == ";" {
+		p.next()
+	}
+	return procReturn{expr: expr}, nil
 }
 
 // parseExit 解析 EXIT [WHEN <cond>] / LEAVE [WHEN <cond>]。
@@ -2256,6 +2301,31 @@ type procRunner struct {
 	bareVars map[string]bool
 	// colNames 为库内所有表列名（小写）缓存，用于裸标识符的列名优先判定。
 	colNames map[string]bool
+
+	// v2.4.0 W17-2：存储函数在表达式上下文执行复合体函数体时的返回通道。
+	// retFn 非 nil 表示当前执行体属于函数（RETURN 合法），负责把 RETURN 后的
+	// 表达式文本按当前局部变量环境求值；retVal/returned 记录返回结果与是否已返回，
+	// 由 run 层逐级上抛（嵌套块不会吞掉 RETURN）。
+	// 过程体路径不装配 retFn，RETURN 在过程体内仍按非法语句报错。
+	retFn    func(exprSrc string, env map[string]Value) (Value, error)
+	retVal   Value
+	returned bool
+
+	// loopBudget > 0 时限制单层循环剩余迭代次数；仅函数体在表达式上下文执行时
+	// 注入（避免死循环把请求卡死），过程体路径为 0，循环行为完全不变。
+	loopBudget int
+}
+
+// spendLoopBudget 消耗一次循环迭代预算；loopBudget<=0 表示不限制。
+func (r *procRunner) spendLoopBudget() error {
+	if r.loopBudget <= 0 {
+		return nil
+	}
+	r.loopBudget--
+	if r.loopBudget == 0 {
+		return errf("function body loop exceeded %d iterations in expression context", maxLoopIterations)
+	}
+	return nil
 }
 
 // procHandlerState 处理器运行期状态（decl 为声明，active 标记正在执行避免自捕获）。
@@ -2285,6 +2355,11 @@ func (r *procRunner) run(stmts []procStmt) (bool, error) {
 		exited, err := r.runStmtGuarded(s)
 		if err != nil {
 			return false, err
+		}
+		// v2.4.0 W17-2：函数体 RETURN 一旦置位即结束整个函数体，
+		// 后续语句不再执行（EXIT 语义仍只作用于循环/块）。
+		if r.returned {
+			return true, nil
 		}
 		if exited {
 			return true, nil
@@ -2518,9 +2593,15 @@ func (r *procRunner) runStmt(s procStmt) (bool, error) {
 		return false, nil
 	case procLoop:
 		for {
+			if err := r.spendLoopBudget(); err != nil {
+				return false, err
+			}
 			exited, err := r.run(st.body)
 			if err != nil {
 				return false, err
+			}
+			if r.returned {
+				return true, nil
 			}
 			if exited {
 				if r.iterate {
@@ -2532,6 +2613,9 @@ func (r *procRunner) runStmt(s procStmt) (bool, error) {
 		}
 	case procWhile:
 		for {
+			if err := r.spendLoopBudget(); err != nil {
+				return false, err
+			}
 			ok, err := evalProcCond(st.cond, r.env)
 			if err != nil {
 				return false, err
@@ -2542,6 +2626,9 @@ func (r *procRunner) runStmt(s procStmt) (bool, error) {
 			exited, err := r.run(st.body)
 			if err != nil {
 				return false, err
+			}
+			if r.returned {
+				return true, nil
 			}
 			if exited {
 				if r.iterate {
@@ -2567,10 +2654,16 @@ func (r *procRunner) runStmt(s procStmt) (bool, error) {
 		}
 		key := strings.ToLower(st.name)
 		for i := from; i <= to; i++ {
+			if err := r.spendLoopBudget(); err != nil {
+				return false, err
+			}
 			r.env[key] = IntVal(i)
 			exited, err := r.run(st.body)
 			if err != nil {
 				return false, err
+			}
+			if r.returned {
+				return true, nil
 			}
 			if exited {
 				if r.iterate {
@@ -2617,6 +2710,18 @@ func (r *procRunner) runStmt(s procStmt) (bool, error) {
 			return r.run(st.elseBody)
 		}
 		return false, nil
+	case procReturn:
+		// v2.4.0 W17-2：函数体 RETURN <expr>，求值后由 run 层上抛结束函数体。
+		if r.retFn == nil {
+			return false, &SQLError{Msg: "RETURN is only allowed in function body"}
+		}
+		v, err := r.retFn(tokensToString(st.expr), r.env)
+		if err != nil {
+			return false, err
+		}
+		r.retVal = v
+		r.returned = true
+		return true, nil
 	case procExit:
 		if !st.hasCond {
 			return true, nil
@@ -2632,9 +2737,15 @@ func (r *procRunner) runStmt(s procStmt) (bool, error) {
 	case procRepeat:
 		// REPEAT ... UNTIL：先执行 body，再判断 UNTIL 条件，条件为真即结束。
 		for {
+			if err := r.spendLoopBudget(); err != nil {
+				return false, err
+			}
 			exited, err := r.run(st.body)
 			if err != nil {
 				return false, err
+			}
+			if r.returned {
+				return true, nil
 			}
 			if exited {
 				if r.iterate {
@@ -2685,6 +2796,11 @@ func (r *procRunner) runStmt(s procStmt) (bool, error) {
 		exited, err := r.runBlock(st)
 		if err != nil {
 			return false, err
+		}
+		// v2.4.0 W17-2：函数体 RETURN 需穿透嵌套块（块内 RETURN 结束整个函数体），
+		// 与块内 EXIT 只结束本块的语义区分。
+		if r.returned {
+			return true, nil
 		}
 		// 块内 ITERATE/CONTINUE 需上抛给外层循环消费；块内 EXIT（含 EXIT 处理器）
 		// 只结束本块，不终止外层块或过程体。

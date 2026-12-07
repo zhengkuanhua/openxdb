@@ -93,12 +93,11 @@ func evalUserFuncValue(fn string, args []Value) (Value, bool, error) {
 		return Value{}, true, errf("function %q: expression call nesting exceeds %d levels (self-referencing body?)", fn, userFuncMaxDepth)
 	}
 	defer atomic.AddInt32(&userFuncDepth, -1)
-	if meta.Compound && hasMultiStatementBody(meta.Body) {
-		return Value{}, true, errf("function %q: multi-statement body is not supported in expression context", fn)
-	}
-	exprText, err := functionReturnExpr(meta.Body)
-	if err != nil {
-		return Value{}, true, errf("function %q: %v", fn, err)
+	// v2.4.0 W17-2：单语句体 `RETURN <expr>` 仍走 W15-1 的快速路径；复合体
+	// （多语句 / IF / CASE / 循环等流程控制）改由受控过程体解释器执行。
+	exprText, exprErr := functionReturnExpr(meta.Body)
+	if exprErr != nil {
+		return evalUserFuncCompoundBody(fn, meta, args)
 	}
 	plan, err := loadUserFuncPlan(meta.Name, meta, exprText)
 	if err != nil {
@@ -137,15 +136,207 @@ func functionReturnExpr(body string) (string, error) {
 	return expr, nil
 }
 
-// hasMultiStatementBody 判断复合体函数体是否含多条语句（分号分隔、且存在非空段）。
-func hasMultiStatementBody(body string) bool {
-	n := 0
-	for _, part := range strings.Split(body, ";") {
-		if strings.TrimSpace(part) != "" {
-			n++
+// userFuncBodyPlan 复合体函数体的解析结果缓存（键同表达式计划：名字 + 参数名 + 体文本）。
+type userFuncBodyPlan struct {
+	params []string
+	stmts  []procStmt
+}
+
+var (
+	userFuncBodyMu    sync.Mutex
+	userFuncBodyCache = map[string]*userFuncBodyPlan{}
+	userFuncBodyErr   = map[string]error{}
+)
+
+// evalUserFuncCompoundBody 在表达式上下文执行复合体函数体（v2.4.0 W17-2）。
+//
+// 复用过程体解释器执行 DECLARE / SET / IF / CASE / LOOP / WHILE / REPEAT / FOR /
+// BEGIN 块等流程控制语句；RETURN 后的表达式交给通用表达式求值器，因此函数体内
+// 仍可调用内置标量函数或其它用户函数。表达式上下文没有会话与事务，故含表访问、
+// 游标、动态 SQL、异常处理的语句在开始执行前即被拒绝并给出明确错误。
+func evalUserFuncCompoundBody(fn string, meta *ProcedureMeta, args []Value) (Value, bool, error) {
+	plan, err := loadUserFuncBodyPlan(meta)
+	if err != nil {
+		return Value{}, true, errf("function %q: %v", fn, err)
+	}
+	if len(args) != len(plan.params) {
+		return Value{}, true, errf("function %q expects %d argument(s), got %d", fn, len(plan.params), len(args))
+	}
+	if err := checkUserFuncBodyStmts(plan.stmts); err != nil {
+		return Value{}, true, errf("function %q: %v", fn, err)
+	}
+	env := make(map[string]Value, len(plan.params))
+	for i, p := range plan.params {
+		env[strings.ToLower(p)] = args[i]
+	}
+	r := &procRunner{
+		env:        env,
+		cursors:    map[string]*procCursorState{},
+		prepared:   map[string]string{},
+		conditions: map[string]procCond{},
+		bareVars:   map[string]bool{},
+		loopBudget: maxLoopIterations,
+	}
+	// retFn 绑定通用表达式求值器：RETURN 表达式按当前局部变量环境代入后求值。
+	r.retFn = evalUserFuncBodyReturn
+	if _, err := r.run(plan.stmts); err != nil {
+		return Value{}, true, errf("function %q: %v", fn, err)
+	}
+	if !r.returned {
+		return Value{}, true, errf("function %q: body ended without RETURN in expression context", fn)
+	}
+	return r.retVal, true, nil
+}
+
+// loadUserFuncBodyPlan 解析并缓存复合体函数体语句树（参数或体变更即失效）。
+func loadUserFuncBodyPlan(meta *ProcedureMeta) (*userFuncBodyPlan, error) {
+	var params []string
+	for _, p := range meta.Params {
+		params = append(params, p.Name)
+	}
+	key := meta.Name + "\x00" + strings.Join(params, ",") + "\x00" + meta.Body
+
+	userFuncBodyMu.Lock()
+	defer userFuncBodyMu.Unlock()
+	if plan, ok := userFuncBodyCache[key]; ok {
+		return plan, nil
+	}
+	if err, ok := userFuncBodyErr[key]; ok {
+		return nil, err
+	}
+	stmts, err := parseFunctionBody(meta.Body)
+	if err != nil {
+		userFuncBodyErr[key] = err
+		return nil, err
+	}
+	if len(stmts) == 0 {
+		err = errf("function body required")
+		userFuncBodyErr[key] = err
+		return nil, err
+	}
+	plan := &userFuncBodyPlan{params: params, stmts: stmts}
+	userFuncBodyCache[key] = plan
+	return plan, nil
+}
+
+// checkUserFuncBodyStmts 递归校验函数体只用过程体解释器中的"无会话依赖"语句。
+// 表达式上下文无法执行 SQL / 游标 / 动态 SQL / 异常处理，命中即报明确错误。
+func checkUserFuncBodyStmts(stmts []procStmt) error {
+	const unsupported = "only DECLARE/SET/RETURN and flow control (IF/CASE/LOOP/WHILE/REPEAT/FOR/BEGIN) are supported in function body evaluated in expression context"
+	for _, s := range stmts {
+		switch st := s.(type) {
+		case procDeclare, procSet, procReturn, procExit, procIterate:
+		case procConditionDecl:
+			// 命名条件声明本身无运行时动作，保留以兼容既有写法。
+		case procIf:
+			for _, br := range st.branches {
+				if err := checkUserFuncBodyStmts(br.body); err != nil {
+					return err
+				}
+			}
+		case procLoop:
+			if err := checkUserFuncBodyStmts(st.body); err != nil {
+				return err
+			}
+		case procWhile:
+			if err := checkUserFuncBodyStmts(st.body); err != nil {
+				return err
+			}
+		case procFor:
+			if err := checkUserFuncBodyStmts(st.body); err != nil {
+				return err
+			}
+		case procRepeat:
+			if err := checkUserFuncBodyStmts(st.body); err != nil {
+				return err
+			}
+		case procBlock:
+			if err := checkUserFuncBodyStmts(st.body); err != nil {
+				return err
+			}
+		case procCase:
+			for _, w := range st.whens {
+				if err := checkUserFuncBodyStmts(w.body); err != nil {
+					return err
+				}
+			}
+			if st.hasElse {
+				if err := checkUserFuncBodyStmts(st.elseBody); err != nil {
+					return err
+				}
+			}
+		default:
+			return errf("%s", unsupported)
 		}
 	}
-	return n > 1
+	return nil
+}
+
+// evalUserFuncBodyReturn 对 RETURN 表达式求值：按当前环境代入变量后走通用表达式求值器。
+// 变量有两种写法并存：`@v` 局部变量按文本代入（与过程体 SQL 代入同口径），
+// 形参/裸名变量由 bindUserFuncEnvExpr 在表达式树上替换。
+func evalUserFuncBodyReturn(exprSrc string, env map[string]Value) (Value, error) {
+	exprSrc, err := replaceVars(exprSrc, env, true)
+	if err != nil {
+		return Value{}, err
+	}
+	stmt, err := Parse("SELECT " + exprSrc)
+	if err != nil {
+		return Value{}, err
+	}
+	sel, ok := stmt.(*SelectStmt)
+	if !ok || len(sel.Columns) != 1 {
+		return Value{}, errf("cannot parse RETURN expression")
+	}
+	ex := selectColumnExpr(sel.Columns[0])
+	if ex == nil {
+		return Value{}, errf("RETURN expression is not evaluable")
+	}
+	bound, err := bindUserFuncEnvExpr(ex, env)
+	if err != nil {
+		return Value{}, err
+	}
+	return evalExprForRow(nil, nil, bound)
+}
+
+// bindUserFuncEnvExpr 递归把表达式里的局部变量/形参引用替换为当前值。
+func bindUserFuncEnvExpr(ex *Expr, env map[string]Value) (*Expr, error) {
+	if ex == nil {
+		return nil, nil
+	}
+	out := *ex
+	if len(ex.Args) > 0 {
+		out.Args = make([]*Expr, len(ex.Args))
+		for i, a := range ex.Args {
+			na, err := bindUserFuncEnvExpr(a, env)
+			if err != nil {
+				return nil, err
+			}
+			out.Args[i] = na
+		}
+	}
+	if ex.Op != "" {
+		var err error
+		if out.Left, err = bindUserFuncEnvExpr(ex.Left, env); err != nil {
+			return nil, err
+		}
+		if out.Right, err = bindUserFuncEnvExpr(ex.Right, env); err != nil {
+			return nil, err
+		}
+		return &out, nil
+	}
+	if ex.Fn != "" || ex.Val != nil {
+		return &out, nil
+	}
+	if ex.Col == "" {
+		return &out, nil
+	}
+	if ex.Ref == "" {
+		if v, ok := env[strings.ToLower(ex.Col)]; ok {
+			return &Expr{Val: &v, Raw: ex.Raw}, nil
+		}
+	}
+	return nil, errf("unknown parameter or variable %q in function body", qualifiedName(ex.Ref, ex.Col))
 }
 
 // loadUserFuncPlan 解析并缓存函数体表达式（键含参数名，参数变更即失效）。
