@@ -1,10 +1,10 @@
 # OpenXDB Known Limitations
 
-版本：v2.3.0（2026-12-06）
+版本：v2.4.0（2026-12-07）
 
 > 测试用例 ID 与本文限制条目的对应关系见 **第 7 章「测试用例 ID 映射索引」**：回归套件报出的每条 KNOWN 都能查到它命中的是哪一节限制，便于判断"某条限制是否该改了口径"。
 
-本文档列出 OpenXDB v2.3.0 的已知限制与边界。每条目给出限制描述、影响与建议，帮助用户在选型、部署与使用时做出合理判断。详细功能范围请以 [docs/product_manual_zh.md](docs/product_manual_zh.md)（第 4 章 SQL 参考）与设计文档 docs/ 为准。
+本文档列出 OpenXDB v2.4.0 的已知限制与边界。每条目给出限制描述、影响与建议，帮助用户在选型、部署与使用时做出合理判断。详细功能范围请以 [docs/product_manual_zh.md](docs/product_manual_zh.md)（第 4 章 SQL 参考）与设计文档 docs/ 为准。
 
 ---
 
@@ -350,6 +350,7 @@ v2.0.9 R2 回改了 D4.5 quorum 灰度复验暴露的 F1（宕机重指派不看
 ## 7. 测试用例 ID 映射索引
 
 > 当前口径：`openxdb_test_suite_v1.13.sh`（套件版本 v1.13，共 268 条断言）于 2026-12-06 对 v2.3.0 实测，**三节点串行全绿**：192.168.100.201（leader）、192.168.100.202、192.168.100.203 均为 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`（日志 `suite_201.log` / `suite_202.log` / `suite_203.log`）；二进制 `md5 dc2a4b41ad4beaabd882fa963b22e821`，三节点一致，旧二进制备份 `/usr/local/bin/openxdb.bak.pre_w15`。跑前统一 `SET auto_balance=off` / `SET auto_balance_interval=3600`（执行器进程级配置），跑完恢复 `on` / `3`；follower 上跑套件须等复制静默 ≥180 秒，否则会出现 `corrupted row` / `duplicate primary key` 的间歇失败。原地保留历史说明：v1.10 至 v1.13 各轮的中间口径见本节各工作包段落与 §7.6 末尾全量口径表。
+> v2.4.0 口径（2026-12-07，三节点真机）：同一套件（v1.13，268 断言）对含 W16/W17 的 v2.4.0 构建复测，`192.168.100.201` / `202` / `203` 串行执行均 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`，三节点二进制 MD5 一致；首轮 follower 出现的 `corrupted row` / `duplicate primary key` 为历史残留测试对象与复制未静默所致，清理并等待静默后转绿，属编排问题。
 > 历史口径：v2.1.2 首次实测为 `PASS=115 FAIL=2 KNOWN=42 DEFECT=1`（`oxsuite_20261202_171206.log`）；v2.1.4 为 `PASS=149 FAIL=0 KNOWN=13 DEFECT=1`（`oxsuite_20261203_v14b.log`）；v2.2.0 W7 为 `PASS=157 FAIL=0 KNOWN=12 DEFECT=1`（`oxsuite_194830_v15g.log`）；v2.2.0 W9 为 `PASS=166 FAIL=0 KNOWN=10 DEFECT=1`（`oxsuite_w9a.log`）；v2.3.0 W13-1 为 `PASS=200 FAIL=0 KNOWN=1 DEFECT=0`（`TC-SES-101` 转正）；v2.3.0 W13-2 为 `PASS=205 FAIL=0 KNOWN=0 DEFECT=0`（`TC-REG-003` 转正）；v2.3.0 W14 为 `PASS=193 FAIL=0 KNOWN=2 DEFECT=0`（v1.10 口径，非 leader 五条写转发用例转 PASS）；v2.3.0 W15 为 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`（v1.13）。v2.1.3 / v2.1.4 / v2.2.0 / v2.3.0 各工作包落地后条目陆续转 PASS，已实现的 42 条 KNOWN 已全部从下表移出。
 >
 > v2.2.0 W10 口径（2026-12-04，本地）：`TC-VIEW-101`、`TC-FUN-113`、`TC-PROC-102`、`TC-TXN-101`、`TC-REG-004` 五项已在源码侧实现，本地 `go build ./...`、`go vet ./...`、`go test ./pkg/sql/ -count=1` 全绿，本节对应行已删除；`TC-REG-003` 因与既有 BLOB hex 口径语义互斥单独保留（见 §7.5）。真机套件 v1.8 升级与三节点回归在 W10 收尾时执行，届时同步上表统计。

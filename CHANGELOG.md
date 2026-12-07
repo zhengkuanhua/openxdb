@@ -4,7 +4,7 @@ OpenXDB 版本变更记录。
 
 > 版本线说明：历史版本以仓库 README Status 行、docs/ 设计文档头部标注与 git 提交记录为准。早期部分中间 -alpha 版本未单独打标（git 与文档均无显式版本号），按里程碑区间归纳，版本号不做臆造。
 
-## v2.4.0 (开发中)
+## v2.4.0 (2026-12-07)
 - **W16-1 视图/物化视图按库寻址**：`ViewMeta` 新增 `DB` 字段，视图命名空间由全局改为 `(库, 视图名)`——不同库可建同名视图，`CREATE VIEW` / `CREATE OR REPLACE VIEW` 判重、`DROP VIEW`、`SHOW VIEWS`、循环引用检测与依赖校验全部按库匹配；`CREATE VIEW db.view` / `DROP VIEW db.view` 支持点号限定名（`parser.go`）。删除裸名 `findView`，改为 `viewDBOf` / `findViewInDB` / `findViewInStmt` / `splitDBNames`。
 - **W16-1 视图定义绑定创建库**：`SelectStmt` 新增运行时字段 `DB`（`json:"-"`，不参与序列化）；视图展开出的子查询携带视图创建库，定义内未限定表引用按视图库解析，不再回落到查询会话当前库——跨库 `SELECT ... FROM otherdb.v` 读到的就是 otherdb 的基表数据。`expandViews` 增加基准库参数（取 FROM 限定名解析后的归属库），FROM / JOIN / 子查询三条展开路径统一。
 - **W16-1 可更新视图写回按库定位基表**：`buildViewUpdatable` 增加基准库参数，写路径支持 `db.view`；新增 `viewBaseQualified`，基表与视图不同库时自动补库前缀，避免写回落到会话当前库的同名表。
@@ -18,6 +18,7 @@ OpenXDB 版本变更记录。
 - **W17-3 JSON 通配路径写入**：`JSON_SET` 不再拒绝含通配/递归的路径（W15-3 时期的 `wildcard path is read-only` 已解除）。新增 `jsonExpandWritePaths`：写入前把路径展开为全部具体路径（`.*` 取对象成员、`[*]` 取数组元素、`**` / `..` 递归下降，深度优先按文档序），再由 `jsonSetPath` 对每条具体路径按「命中即替换」落地，写入值为 JSON 文档时每条位置各持一份克隆（`jsonClone`），避免多位置共享节点。命中集合为空时文档原样返回、不报错。两条拒绝口径：展开出现空路径（通配命中文档根，等价整体替换）报 `wildcard path matches the document root`；展开候选超过 `jsonWildcardWriteBudget`（4096）报 `wildcard path matches too many elements`，防 `$**` 组合爆炸。展开阶段只做匹配，含通配的路径不创建不存在的成员；不含通配的单键/单下标路径仍保持「不存在则创建、等于长度处追加」原语义。
 - **遗留边界**：`MatViewMeta.DepMVs` 仍存裸名（物化视图名称空间全局唯一，暂无歧义）；跨库同名物化视图的 `REFRESH` 仍按裸名定位（见 `KNOWN_LIMITATIONS.md §1.20`）；`OR REPLACE` 未对 `PROCEDURE` / `TRIGGER` 开放，函数名仍按目录精确匹配（见 `KNOWN_LIMITATIONS.md §1.21`）；函数体内仍不能读写表、不能用游标 / 动态 SQL / 异常处理，循环有 10000 轮预算上限（见 `KNOWN_LIMITATIONS.md §1.22`）；JSON 写路径仍有 4096 候选上限，通配路径不创建成员（见 `KNOWN_LIMITATIONS.md §1.5`）。
 - **验证**：新增 `pkg/sql/view_dbaddr_v240_test.go`（跨库同名视图共存 / OR REPLACE 与 DROP 按库 / 限定库基表依赖 / 可更新视图跨库写回）、`pkg/sql/matview_dbaddr_v240_test.go`、`pkg/sql/view_owner_repair_internal_test.go`（存量条目迁移 / 影子表联动 / 冲突整体失败 / 幂等）、`pkg/sql/view_owner_repair_v240_test.go`（语句解析与目标库校验）、`pkg/sql/func_replace_v240_test.go`（函数覆盖体 / 参数 / 返回类型、Created 保留、复合体标记随覆盖切换、同名过程与语法互斥、视图 OR REPLACE 不回归、覆盖随事务回滚）、`pkg/sql/func_body_v240_test.go`（`IF`/`ELSEIF`/`ELSE`、`CASE` 语句、`WHILE`、`REPEAT`、`LOOP` + `EXIT`/`ITERATE`、`FOR`、嵌套块 `RETURN` 穿透、未命中 `RETURN`、体内 SQL 语句被拒且无副作用、体内调用其它用户函数、循环预算超限）、`pkg/sql/json_wildcard_write_v240_test.go`（`.*` / `[*]` / `..` / `**` 写路径逐个替换、命中为空原样返回、根匹配与候选超限拒绝、通配与具体路径混用）；`go build ./...` 通过，`go test ./...` 全绿。
+- **真机复测（2026-12-07）**：v1.13 回归套件（268 断言）在 `192.168.100.201` / `202` / `203` 三节点串行全量执行，三节点均 `PASS=268 FAIL=0 KNOWN=0 DEFECT=0`；三节点二进制 MD5 一致（`00e0325c60d59d14cac5522ad4901e0f`），服务 `active`、监听 3307、`select 1` 正常，`auto_balance` 跑前关闭跑后恢复。首轮在 follower 出现 `corrupted row` / `duplicate primary key` 间歇失败，根因为历史残留测试对象与复制未静默（清理 `sx*` / `sq_mv` 前缀表并等待静默后转绿），属测试编排而非功能缺陷。版本常量本版统一为 `v2.4.0`，握手串与 `select version()` 输出 `8.0.36-OpenXDB v2.4.0`。
 
 ## v2.3.0 (2026-12-06)
 

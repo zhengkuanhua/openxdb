@@ -13,13 +13,14 @@ package version
 // v2.1.3（W2/W3 列级约束与条件表达式树）、v2.1.4（W1/W4/W5/W6 类型别名、标量函数、
 // 列清单入口与 SHOW STATUS）、v2.2.0（W7~W12 集合运算、聚合排序、关联子查询、语法
 // 补齐、复合体与索引修复）、v2.3.0（W13~W15 会话变量隔离、BLOB 口径、跨节点读己写与
-// 派生路径按库寻址、用户函数表达式调用与 JSON 通配）依次落地；
+// 派生路径按库寻址、用户函数表达式调用与 JSON 通配）、v2.4.0（W16 视图与物化视图按库
+// 寻址与存量归属迁移、W17 函数原地覆盖/流程控制函数体/JSON 通配路径写入）依次落地；
 // 发版前须与 tag 一致；握手串与 select version() 随常量派生，无需另改。
-const Version = "v2.3.0"
+const Version = "v2.4.0"
 
 // MySQLServerPrefix MySQL 兼容版本串前缀（mysql CLI 依赖该前缀识别服务端版本）。
 const MySQLServerPrefix = "8.0.36-OpenXDB "
 
-// ServerVersion 服务器版本串：8.0.36-OpenXDB v2.3.0。
+// ServerVersion 服务器版本串：8.0.36-OpenXDB v2.4.0。
 // 握手包与 select version() 共用该串，保证两处口径恒定一致。
 const ServerVersion = MySQLServerPrefix + Version
