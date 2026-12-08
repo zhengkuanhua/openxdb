@@ -116,6 +116,10 @@ func (e *Executor) execDistributedOrder(sess *Session, tx txn.Txn, meta *TableMe
 		var pairs []storage.KVPair
 		var err error
 		if e.regionLocal(rid) {
+			// v2.5.0 W18-2：TOP 分页/索引序快速路径同口径，降级接管 region 不静默返回。
+			if perr := e.partialReadGuard(rid, e.AllowPartialRead(), "scan-top"); perr != nil {
+				return nil, perr
+			}
 			e.incLocal()
 			pairs, err = e.scanMergedVisible(tx, []storage.KeyRange{r}, bs)
 		} else {
@@ -201,6 +205,10 @@ func (e *Executor) scanMergedClusterTop(sess *Session, tx txn.Txn, ranges []stor
 		var pairs []storage.KVPair
 		var err error
 		if e.regionLocal(rid) {
+			// v2.5.0 W18-2：TOP 分页/索引序快速路径同口径，降级接管 region 不静默返回。
+			if perr := e.partialReadGuard(rid, e.AllowPartialRead(), "scan-top"); perr != nil {
+				return nil, perr
+			}
 			e.incLocal()
 			pairs, err = e.scanMergedVisible(tx, []storage.KeyRange{r}, bs)
 		} else {

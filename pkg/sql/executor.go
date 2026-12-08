@@ -5185,12 +5185,11 @@ func (e *Executor) tryCountFastPath(sess *Session, tx txn.Txn, s *SelectStmt, se
 	// G1 修复（D3.3）：集群感知——表存在远端归属 region 时禁用本地快速路径，
 	// 回退 scanMergedCluster 物化聚合（本地 CountRange 只数本地 region，
 	// 跨节点 COUNT 会少计；回退后经 QUERY_REQ 转发远端 region 合并，不丢不重）。
-	if e.clusterEnabled() {
-		for _, rg := range e.regionsOf(meta) {
-			if !e.regionLocal(rg.RegionID) {
-				return nil, false, nil
-			}
-		}
+	// v2.5.0 W18-2：集群模式下若存在非本地 region，或本机是 failover 降级接管者，
+	// 本地 CountRange 只会数到本地持有部分（真机复验曾 54 → 14 且无报错），
+	// 统一回退慢路径，由 scanMergedCluster 给出 PARTIAL_READ 显式报错。
+	if e.countFastPathNeedsFallback(meta) {
+		return nil, false, nil
 	}
 	rc, ok := tx.(storage.RangeCounter)
 	if !ok {

@@ -109,6 +109,10 @@ func TestM6DownNodeReadFailover(t *testing.T) {
 	waitRegionNode(t, dA, mid.RegionID, dA.Cluster.SelfID)
 
 	// 读 failover：A 上 SELECT 全量仍完整
+	// v2.5.0 W18-2：默认 allow_partial_read=off 会对 failover 接管副本显式报
+	// PARTIAL_READ。本用例验证的是“接管后数据仍完整可读”这一 HA 资产，故显式
+	// 切到兼容档；严格档的拒绝语义由 pkg/sql 的 TestW182* 用例覆盖。
+	dA.SetAllowPartialRead(true)
 	wantIDs(t, dA, "SELECT id FROM users ORDER BY id", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
 }
 
@@ -159,6 +163,10 @@ func TestM6AutoReassignRegionAfterDown(t *testing.T) {
 	waitRegionNode(t, dA, mid.RegionID, dC.Cluster.SelfID)
 
 	// 数据已推送到 C：C 本地点查命中中间 region 的行
+	// v2.5.0 W18-2：默认 allow_partial_read=off 会对 failover 接管副本显式报
+	// PARTIAL_READ。本用例验证的是“接管后数据仍完整可读”这一 HA 资产，故显式
+	// 切到兼容档；严格档的拒绝语义由 pkg/sql 的 TestW182* 用例覆盖。
+	dC.SetAllowPartialRead(true)
 	res := mustSQL(t, dC, "SELECT id FROM users WHERE id = 6")
 	if len(res.Rows) != 1 || res.Rows[0][0].I != 6 {
 		t.Fatalf("C point id=6 after reassign: %+v", res.Rows)

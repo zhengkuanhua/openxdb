@@ -77,5 +77,9 @@ func TestP2T9FailoverWithEpochQuorum(t *testing.T) {
 	}
 
 	// 读路径仍全量一致（failover 后数据可完整访问）。
+	// v2.5.0 W18-2：默认 allow_partial_read=off 会对 failover 接管副本显式报
+	// PARTIAL_READ。本用例验证的是“接管后数据仍完整可读”这一 HA 资产，故显式
+	// 切到兼容档；严格档的拒绝语义由 pkg/sql 的 TestW182* 用例覆盖。
+	dA.SetAllowPartialRead(true)
 	wantIDs(t, dA, "SELECT id FROM users ORDER BY id", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
 }

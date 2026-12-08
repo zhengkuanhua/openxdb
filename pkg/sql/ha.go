@@ -563,8 +563,16 @@ func (e *Executor) resolveOwnerForRead(rid storage.ID, allowPartial bool) (strin
 	if resolved != e.selfID {
 		return resolved, nil
 	}
-	if e.mgr == nil || origin == "" || origin == e.selfID { // 本节点即归属（单机/自持有）
-		// 本节点本就是归属（或单机模式）：不存在跨区缺失。
+	if e.mgr == nil || origin == "" { // 单机/未指派：不存在跨区缺失
+		return resolved, nil
+	}
+	// v2.5.0 W18-2：归属已落到本机，但本机是 failover 降级接管（SourceOwner 非空、
+	// 数据源为"存活副本中行数最多者"的快照）时，本地副本完整性不可证明。此前该档
+	// 被 origin == e.selfID 直接豁免，导致 failover 落盘之后的每次读都静默返回部分行。
+	if perr := e.partialReadGuard(rid, allowPartial, "owner-resolve"); perr != nil {
+		return "", perr
+	}
+	if origin == e.selfID { // 本节点本就是归属（自持有）
 		return resolved, nil
 	}
 	if allowPartial {

@@ -420,6 +420,11 @@ func (e *Executor) getKVClusterMode(sess *Session, tx txn.Txn, key []byte, stric
 	}
 	rid, _ := sharding.DecodeRegionKey(key)
 	if e.regionLocal(rid) {
+		// v2.5.0 W18-2：本机是 failover 降级接管者时，本地副本完整性不可证明，
+		// 严格模式显式报错（写路径 strict=true 恒不回退）。
+		if perr := e.partialReadGuard(rid, e.AllowPartialRead() && !strict, "point-get"); perr != nil {
+			return nil, perr
+		}
 		e.incLocal()
 		return e.getKVVisible(tx, key, bs)
 	}
@@ -508,6 +513,11 @@ func (e *Executor) mgetKVCluster(sess *Session, tx txn.Txn, keys [][]byte) (map[
 		}
 		rid, _ := sharding.DecodeRegionKey(key)
 		if e.regionLocal(rid) {
+			// v2.5.0 W18-2：降级接管 region 的本地批量点查同样不再静默返
+			// 回（未命中会表现为"行不存在"，比 COUNT 少算更危险）。
+			if perr := e.partialReadGuard(rid, e.AllowPartialRead(), "mget"); perr != nil {
+				return nil, perr
+			}
 			localKeys = append(localKeys, key)
 			continue
 		}
@@ -618,6 +628,10 @@ func (e *Executor) scanMergedCluster(sess *Session, tx txn.Txn, ranges []storage
 		var pairs []storage.KVPair
 		var err error
 		if e.regionLocal(rid) {
+			// v2.5.0 W18-2：本机降级接管的 region 不再静默扫描本地副本。
+			if perr := e.partialReadGuard(rid, e.AllowPartialRead(), "scan"); perr != nil {
+				return nil, perr
+			}
 			e.incLocal()
 			pairs, err = e.scanMergedVisible(tx, []storage.KeyRange{r}, bs)
 		} else {
@@ -693,6 +707,10 @@ func (e *Executor) scanMergedClusterAgg(sess *Session, tx txn.Txn, ranges []stor
 	for _, r := range ranges {
 		rid, _ := sharding.DecodeRegionKey(r.Start)
 		if e.regionLocal(rid) {
+			// v2.5.0 W18-2：聚合读同样不允许静默扫本地降级接管副本。
+			if perr := e.partialReadGuard(rid, e.AllowPartialRead(), "scan-agg"); perr != nil {
+				return nil, perr
+			}
 			localRanges = append(localRanges, r)
 			continue
 		}

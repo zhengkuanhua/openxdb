@@ -182,6 +182,10 @@ func TestD45B1SingleCopyRecoverableE2E(t *testing.T) {
 
 	// 修复前：no live data copy → 3 个 region 永久不可读。
 	// 修复后：影子副本已在 B/C 上，failover 自动接管，全表数据可读。
+	// v2.5.0 W18-2：影子副本接管后默认会报 PARTIAL_READ，本用例验证副本内容
+	// 完整可读，故开兼容档。
+	dB.SetAllowPartialRead(true)
+	dC.SetAllowPartialRead(true)
 	waitUsersReadable(t, dB, 10)
 	waitUsersReadable(t, dC, 10)
 }
