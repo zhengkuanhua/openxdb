@@ -558,9 +558,22 @@ func (s *Server) applyPush(req *RegionPushReq) (RegionPushResp, error) {
 	if err := s.checkPushEpoch(req.ClusterEpoch, req.Region.RegionEpoch, req.Region.RegionID); err != nil {
 		return RegionPushResp{}, err
 	}
+	// W18-3 修复（W18-2 三节点复测暴露的日志错位）：本次接收 region 的 epoch 已
+	// 由上面单独校验，其余路由条目陈旧时不再整批拒绝——旧实现直接 return err，
+	// 会让一个与本次 failover 无关的陈旧条目把整批数据装载打掉；更严重的是错误
+	// 文本里的 rid 属于另一 region，发送端日志读成
+	// "candidate node-b failed for region A: ... (rid=B)"，
+	// 即 W18-2 报告的"failover 日志 rid 与 region 编号错位"。
+	// 与 applyRouteSync 对齐：陈旧条目跳过学习并记日志（不覆盖本地路由），
+	// 本次接收 region 自身陈旧时仍整批拒绝（防旧视图覆盖新视图）。
+	staleRoutes := make(map[storage.ID]struct{})
 	for _, route := range req.Routes {
 		if err := s.checkPushEpoch(req.ClusterEpoch, route.RegionEpoch, route.RegionID); err != nil {
-			return RegionPushResp{}, err
+			if route.RegionID == req.Region.RegionID {
+				return RegionPushResp{}, err
+			}
+			staleRoutes[route.RegionID] = struct{}{}
+			log.Printf("cluster: %s: push route entry skipped rid=%d (pushing region %d) epoch stale: %v", s.SelfID, route.RegionID, req.Region.RegionID, err)
 		}
 	}
 	batch := &storage.WriteBatch{}
@@ -576,6 +589,9 @@ func (s *Server) applyPush(req *RegionPushReq) (RegionPushResp, error) {
 	for _, route := range req.Routes {
 		if route.RegionID == req.Region.RegionID {
 			continue // 本次接收 region 稍后单独落本地
+		}
+		if _, stale := staleRoutes[route.RegionID]; stale {
+			continue // W18-3：陈旧路由条目已跳过，不学习（防旧视图覆盖新视图）
 		}
 		if route.Node == "" {
 			holds, err := s.regionHoldsLocal(route)

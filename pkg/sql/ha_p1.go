@@ -590,13 +590,61 @@ func (e *Executor) failoverRegionP1Plan(rg sharding.RegionInfo, downID string, p
 		if firstRealErr == nil {
 			firstRealErr = err
 		}
-		log.Printf("sql: failover candidate %s failed for region %d: %v", target, rg.RegionID, err)
+		log.Printf("sql: failover candidate %s%s failed for region %d: %v", target, e.failoverTargetAddrHint(target, err), rg.RegionID, err)
 	}
 	if firstRealErr != nil {
 		return firstRealErr
 	}
 	// 全部候选均未真实持有该 region：不重指派，避免污染权威路由。
 	return &SQLError{Msg: fmt.Sprintf("no live data copy for region %d (node %s down)", rg.RegionID, downID)}
+}
+
+// failoverTargetAddrHint 把候选节点在注册表中的链路地址追加到 failover 日志（W18-3）。
+//
+// W18-2 三节点复测出现两类错位日志，均因日志只打候选名、不打其解析地址：
+//   - `candidate node-a failed for region A: ... (rid=B)`：错误文本里的 rid 属另一
+//     region（根因在 cluster.applyPush 对整批路由条目做 epoch 拒绝，已在本轮修复）；
+//   - `candidate node-a failed for region A: dial tcp 192.168.100.202:7791: ...`：
+//     候选名是 node-a，拨号地址却属另一台主机。该现象有两种成因，只凭旧日志无法
+//     区分：①注册表里该 node id 的地址本身指向别的主机（同 node_id 重复注册、
+//     ADD NODE 填了别人地址、或镜像数据目录带来的 m:nodes 陈旧条目）；②日志字段
+//     配错（候选名与实际拨号目标不同步）。
+//
+// 把解析地址与错误里的拨号目标打进同一行后：出现 [addr-mismatch] 即直接指向成因①，
+// 无标记则说明候选名与拨号目标自洽，问题在注册表地址本身，可据 addr= 值核查节点配置。
+func (e *Executor) failoverTargetAddrHint(target string, err error) string {
+	if e.mgr == nil {
+		return ""
+	}
+	addr, aerr := e.mgr.NodeAddr(target)
+	if aerr != nil || addr == "" {
+		return " (addr=<unregistered>)"
+	}
+	hint := " (addr=" + addr + ")"
+	if dialed := dialTargetFromErr(err); dialed != "" && dialed != addr {
+		hint += " [addr-mismatch: dial=" + dialed + "]"
+	}
+	return hint
+}
+
+// dialTargetFromErr 从网络拨号错误文本中提取实际拨号目标（host:port）。
+// net 包的报错形如 `dial tcp 192.168.100.202:7791: connect: connection refused`
+// 或 `dial tcp [::1]:7791: connect: ...`；无法识别时返回空串。
+func dialTargetFromErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	const marker = "dial tcp "
+	msg := err.Error()
+	i := strings.Index(msg, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := msg[i+len(marker):]
+	if j := strings.IndexByte(rest, ' '); j >= 0 {
+		rest = rest[:j]
+	}
+	return strings.TrimSuffix(rest, ":")
 }
 
 // tryFailoverTargetP1 将 region rg 重指派到候选目标 target：

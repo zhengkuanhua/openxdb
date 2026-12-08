@@ -15,10 +15,15 @@ package cluster
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"sort"
 	"sync"
 	"time"
 )
+
+// addrChangeWarned 记录已告警过的"同 node id 地址变更"组合（W18-3 诊断留痕）。
+// 键为 id+"|"+新地址；REGISTRY_SYNC 周期广播同一错配时只告警一次，避免刷屏。
+var addrChangeWarned sync.Map
 
 // NodeRole 节点角色（M4 第一簇仅数据节点；协调/元数据服务下簇引入）。
 type NodeRole string
@@ -301,9 +306,11 @@ func (m *Manager) RegisterPeerData(id, addr string, dataReady bool) {
 		return
 	}
 	var oldDown bool
+	var prevAddr string
 	m.mu.Lock()
 	if n, ok := m.nodes[id]; ok {
 		oldDown = n.State == StateDown
+		prevAddr = n.Addr
 		n.Addr = addr
 		n.State = StateUp
 		n.DataReady = dataReady
@@ -314,6 +321,18 @@ func (m *Manager) RegisterPeerData(id, addr string, dataReady bool) {
 		m.nodes[id] = &NodeInfo{ID: id, Addr: addr, Role: RoleData, State: StateUp, LastSeen: time.Now().UnixMilli(), DataReady: dataReady}
 	}
 	m.mu.Unlock()
+	// W18-3：同一 node id 被不同地址重复上报——注册表按"最后上报"覆盖地址，
+	// 若两个地址实际是两台主机（同 node_id 重复注册、ADD NODE 填了别人地址、
+	// 镜像数据目录带来的陈旧 m:nodes），failover 候选就会指向错误主机，
+	// 表现为 W18-2 复测里的 "candidate node-a ... dial tcp 192.168.100.202:7791"。
+	// 覆盖语义保持不变（节点正常换地址依赖它），此处仅按 (id,addr) 首次留痕，
+	// 避免 REGISTRY_SYNC 周期广播刷屏。配合 sql 侧 failover 日志的 addr= 字段
+	// 即可直接定位错配来源。
+	if prevAddr != "" && prevAddr != addr {
+		if _, loaded := addrChangeWarned.LoadOrStore(id+"|"+addr, struct{}{}); !loaded {
+			log.Printf("cluster: %s: node %s addr changed %s -> %s (prevStateDown=%v dataReady=%v)", m.SelfID, id, prevAddr, addr, oldDown, dataReady)
+		}
+	}
 	if oldDown {
 		m.notifyUp(id)
 	}
