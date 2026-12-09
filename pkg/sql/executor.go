@@ -135,6 +135,8 @@ type Executor struct {
 	implicitPushBusy bool      // 对端推送进行中（异步，不阻塞建表）
 	// implicitPushHook 测试注入：非 nil 时替代真实对端推送（不发网络 RPC）。
 	implicitPushHook func()
+	// v2.0.6：建表补推的待推批次（去抖窗口内新建的表不再被丢弃）。
+	implicitPushPending map[uint64]struct{}
 	// 全局会话（旧单会话 API 使用：Engine.Execute/ExecuteAs、CLI、既有测试）。
 	// 服务端多连接场景使用 NewSession 创建独立会话，显式事务状态互不干扰。
 	globalSess *Session
@@ -6471,9 +6473,9 @@ func sortGroupResult(res *Result, s *SelectStmt, groupKeyVals [][]Value) error {
 		}
 	}
 	type sortKey struct {
-		idx  int    // >=0 输出列下标；分组键列见 grp
-		grp  int    // >=0 分组键下标（该键不在输出列时使用）
-		expr *Expr  // 非空 = 表达式键（v2.2.0 W7）
+		idx  int   // >=0 输出列下标；分组键列见 grp
+		grp  int   // >=0 分组键下标（该键不在输出列时使用）
+		expr *Expr // 非空 = 表达式键（v2.2.0 W7）
 		desc bool
 	}
 	keys := make([]sortKey, 0, len(obs))

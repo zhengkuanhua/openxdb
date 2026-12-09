@@ -32,6 +32,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/zhengkuanhua/openxdb/pkg/sharding"
+	"github.com/zhengkuanhua/openxdb/pkg/storage"
 )
 
 // ErrOwnershipPending 重启后归属尚未被权威路由视图确认，拒绝写入。
@@ -103,6 +106,37 @@ func (d *DB) clusterOwnershipFenceRegion(rid uint64) error {
 		owned, known := fn(rid)
 		if known && !owned {
 			return nil
+		}
+		// v2.0.6：归属已确认属本机 → region 粒度事实成立，不再套用节点级
+		// "是否仍持有任一 region"（clusterOwned）判定。
+		//
+		// 缺陷背景（真机 192.168.100.201 v1.14 复测）：该节点被自动平衡迁空全部
+		// 显式 region 后成为纯转发节点（权限收回，clusterOwnTerm>0 且
+		// clusterOwned=false）。运行期新建表的隐式整表 region（rid=tableID|1<<63）
+		// 归属由确定性规则判给该节点并经权威视图下发（SQL 侧已判定
+		// owned=true/known=true），但这里先前一律落回 clusterOwnershipFenceLocked
+		// 的"归属已收回"分支，写请求被 ErrFenced 拒绝，该表在全集群不可写。
+		//
+		// 收口口径：region 归属本机时只保留重启待确认（clusterPend，ErrOwnershipPending）
+		// 这一层拦截，其余交给复制轨判定（copyTrackWriteFenceLocked）；
+		// "归属已被收回"只描述"本机不再持有任何显式 region"，与"本机正是该
+		// 隐式整表 region 的 owner"并不矛盾，不能据此拒写自己的 region。
+		// 陈旧主防护未被削弱：显式 region 被权威视图收回后 routeDecision 不再
+		// 返回 routeLocalOwned，owned 即为 false，仍按下方节点级判定拒写。
+		if known && owned {
+			// 仅隐式整表 region（rid = tableID|1<<63）适用本放行：
+			// "本机不再持有任何显式 region"（clusterOwned=false）与该表归属本机
+			// 并不矛盾——语义边界由 sharding.IsImplicitRegionID 限定。
+			// 显式 region 的归属被权威视图收回后仍按节点级判定拒写（零回归，
+			// 见 TestNew3OwnedRegionRevokedStillFenced / TestV2020NonOwnerStillFencedForLocalRegion）。
+			if sharding.IsImplicitRegionID(storage.ID(rid)) {
+				if d.clusterPend {
+					d.conflictCount++
+					return fmt.Errorf("%w: cluster term %d, awaiting authoritative route view",
+						ErrOwnershipPending, d.clusterOwnTerm)
+				}
+				return d.copyTrackWriteFenceLocked()
+			}
 		}
 		// v2.0.3 转发短路：本机为纯转发节点（集群轨曾授予归属后被权威视图收回，
 		// 持久化 owned=0）且本机路由视图缺该 region 条目时，归属不可判定。

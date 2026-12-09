@@ -4,9 +4,33 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/zhengkuanhua/openxdb/pkg/sharding"
 	"github.com/zhengkuanhua/openxdb/pkg/storage"
 	"github.com/zhengkuanhua/openxdb/pkg/txn"
 )
+
+// fkChildScanPairs scans child-table rows that may reference the parent row.
+//
+// v2.5.0 W18-4: the FK linkage scan used to read local ranges only, so a node
+// that does not own the child table's region (pure forward node, or a node
+// whose regions were migrated away by auto balance) collected zero child rows
+// and silently skipped ON DELETE CASCADE / ON UPDATE CASCADE / SET NULL work
+// while the parent row delete itself still succeeded. Cluster-aware scan is
+// used as soon as any child range is not locally owned; single-node and
+// all-local deployments keep the exact previous code path.
+func (e *Executor) fkChildScanPairs(sess *Session, tx txn.Txn, child *TableMeta) ([]storage.KVPair, error) {
+	ranges := e.rowRanges(child)
+	if sess == nil || !e.clusterEnabled() {
+		return e.scanMerged(tx, ranges)
+	}
+	for _, r := range ranges {
+		rid, _ := sharding.DecodeRegionKey(r.Start)
+		if !e.regionLocal(rid) {
+			return e.scanMergedCluster(sess, tx, ranges)
+		}
+	}
+	return e.scanMerged(tx, ranges)
+}
 
 // fkRef 寮曠敤鍏崇郴锛堝瓙琛?+ 澶栭敭瀹氫箟锛夈€?
 type fkRef struct {
@@ -235,7 +259,7 @@ func (e *Executor) fkParentRowExists(sess *Session, tx txn.Txn, parent *TableMet
 func (e *Executor) collectFKDeleteOps(sess *Session, tx txn.Txn, tabs []*TableMeta, parent *TableMeta, parentRow []Value) ([]kvOp, error) {
 	var ops []kvOp
 	for _, ref := range fkReferencing(tabs, parent) {
-		pairs, err := e.scanMerged(tx, e.rowRanges(ref.child))
+		pairs, err := e.fkChildScanPairs(sess, tx, ref.child)
 		if err != nil {
 			return nil, err
 		}
@@ -304,7 +328,7 @@ func (e *Executor) collectFKUpdateOps(sess *Session, tx txn.Txn, tabs []*TableMe
 func (e *Executor) collectFKUpdateOpsRec(sess *Session, tx txn.Txn, tabs []*TableMeta, parent *TableMeta, parentRow, newParentRow []Value, visited map[string]bool) ([]kvOp, error) {
 	var ops []kvOp
 	for _, ref := range fkReferencing(tabs, parent) {
-		pairs, err := e.scanMerged(tx, e.rowRanges(ref.child))
+		pairs, err := e.fkChildScanPairs(sess, tx, ref.child)
 		if err != nil {
 			return nil, err
 		}
@@ -406,5 +430,3 @@ func (e *Executor) collectFKUpdateOpsRec(sess *Session, tx txn.Txn, tabs []*Tabl
 	}
 	return ops, nil
 }
-
-

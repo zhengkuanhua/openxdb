@@ -77,29 +77,72 @@ func (e *Executor) notifyImplicitRouteView(tableID uint64) {
 		e.implicitPushHook()
 		return
 	}
+	// ① 本机登记（v2.0.6 改为同步）：纯内存写，不触盘、不开事务、不遍历表目录，
+	// 建表返回路径上开销可忽略。旧实现在后台 goroutine 内学习且入口处按
+	// 200ms 冷却直接丢弃整次通知——批量建表（v1.14 套件一次性建十几张表）时
+	// 同批表本机学不到归属，写下去被 db 层 fence 以 "target region missing
+	// from local route view" 拒绝，实测造成 26 条用例连带失败。
+	e.learnImplicitRouteLocal(tableID)
+	// ② 待推表合并入批次：去抖窗口内新建的表不再丢弃，由后台批次统一推送。
 	e.implicitPushMu.Lock()
-	if e.implicitPushBusy || (!e.implicitPushAt.IsZero() && time.Since(e.implicitPushAt) < implicitPushCooldown) {
-		e.implicitPushMu.Unlock()
+	if e.implicitPushPending == nil {
+		e.implicitPushPending = make(map[uint64]struct{}, 4)
+	}
+	e.implicitPushPending[tableID] = struct{}{}
+	busy := e.implicitPushBusy
+	if !busy {
+		e.implicitPushBusy = true
+		e.implicitPushAt = time.Now()
+	}
+	e.implicitPushMu.Unlock()
+	if busy {
+		// 已有推送在飞：新表进入下一批，由进行中的 goroutine 收尾时继续。
 		return
 	}
-	e.implicitPushAt = time.Now()
-	e.implicitPushBusy = true
-	e.implicitPushMu.Unlock()
+	e.startImplicitPush()
+}
+
+// startImplicitPush 启动一次后台补推（调用方须已置 implicitPushBusy=true）。
+// 按批次循环推送：每轮取走当前待推表集合推一次，推送期间新建的表进入下一轮，
+// 直到待推集合清空，避免批量建表出现"只推第一张表"的漏推。
+func (e *Executor) startImplicitPush() {
 	mgr, selfID := e.mgr, e.selfID
 	go func() {
 		defer func() {
 			e.implicitPushMu.Lock()
 			e.implicitPushBusy = false
-			e.implicitPushMu.Unlock()
-		}()
-		e.learnImplicitRouteLocal(tableID)
-		for _, n := range mgr.ListNodes() {
-			if n.ID == selfID || mgr.IsDown(n.ID) {
-				continue
+			more := len(e.implicitPushPending) > 0
+			if more {
+				e.implicitPushBusy = true
 			}
-			// 尽力而为：单节点失败不阻断其余节点，也不影响建表语句结果；
-			// 未收敛的表由下次建表或写路径自愈（multinode.go）兜底。
-			_ = e.PushRouteViewToNode(n.ID)
+			e.implicitPushMu.Unlock()
+			if more {
+				// 收尾竞态：判空后又有新表进入且看到 busy=true 而未启动，
+				// 这里必须续跑一轮，否则该表会漏推直到下次建表。
+				e.startImplicitPush()
+			}
+		}()
+		for {
+			e.implicitPushMu.Lock()
+			batch := len(e.implicitPushPending)
+			if batch > 0 {
+				e.implicitPushPending = make(map[uint64]struct{}, 4)
+				e.implicitPushAt = time.Now()
+			}
+			e.implicitPushMu.Unlock()
+			if batch == 0 {
+				return
+			}
+			// 同一轮批量建表先合并到一个去抖窗口，避免每张表一次全网推送。
+			time.Sleep(implicitPushCooldown)
+			for _, n := range mgr.ListNodes() {
+				if n.ID == selfID || mgr.IsDown(n.ID) {
+					continue
+				}
+				// 尽力而为：单节点失败不阻断其余节点，也不影响建表语句结果；
+				// 未收敛的表由写路径自愈（multinode.go）兜底。
+				_ = e.PushRouteViewToNode(n.ID)
+			}
 		}
 	}()
 }

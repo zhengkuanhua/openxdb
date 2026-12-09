@@ -3,6 +3,7 @@ package sql
 import (
 	"log"
 
+	"github.com/zhengkuanhua/openxdb/pkg/sharding"
 	"github.com/zhengkuanhua/openxdb/pkg/storage"
 )
 
@@ -45,9 +46,10 @@ func (e *Executor) notifyClusterOwnership(term uint64, selfOwns, authoritative b
 // 由 db.StartCluster 装配到 db.DB.SetLocalRegionOwner，供 region 粒度归属
 // fence 使用）。返回：
 //   - owned：本机是否为该 region 的当前 owner（写会落在本机）；
-//   - known：归属是否可判定——仅"显式分区 + owner 已注册"可判定；隐式单
-//     region、未指派 region、owner 不在注册表、未装配路由视图均视为不可判定，
-//     db 层据此退回节点级归属判定（保守拒写，零回归）。
+//   - known：归属是否可判定——"显式分区 + owner 已注册"，或"隐式整表 region
+//     且本机已学到其归属"（v2.0.6）可判定；未指派 region、owner 不在注册表、
+//     未装配路由视图均视为不可判定，db 层据此退回节点级归属判定
+//     （保守拒写，零回归）。
 //
 // 语义要点：目标 region 归属其它节点时本机只做 2PC 转发，节点级归属状态
 // （本机是否仍持有其它 region 归属）与该写无关，不能被误判成越权写。
@@ -59,14 +61,49 @@ func (e *Executor) RegionOwnershipForWrite(rid uint64) (owned, known bool) {
 	switch _, kind := e.routeDecision(id); kind {
 	case routeLocalOwned:
 		if !e.regionIsExplicit(id) {
-			return true, false // 隐式单 region：归属不可作为"共享归属"依据
+			// v2.0.6：隐式整表 region 的归属一旦由权威视图下发/本机登记，
+			// 它就是"明确的本地归属"，不再是"不可判定"。
+			//
+			// 缺陷背景：v1.21.0 定稿时隐式 region 尚无归属通道，一律 known=false
+			// 交给节点级 fence 兜底是对的。v2.0.4/v2.0.5 补齐归属下发后这里没跟上，
+			// 结果"本机正是隐式 owner"仍报 known=false：纯转发节点（clusterOwned
+			// 被权威视图收回）落到 forwardOnlyLocked() 分支，返回
+			// ErrRegionViewMissing ... unknown on this forward-only node，
+			// 该表在整个集群不可写。真机 192.168.100.201 复测失败即此形态
+			// （rid=tableID|1<<63，如 9223372036854775865 = 57<<63 位标记）。
+			//
+			// 现在按归属可判定上报：owned=true/known=true 后，是否真可写仍由
+			// db 层节点级归属一致性（clusterOwned / ErrFenced）裁决，不放松任何
+			// 陈旧主防护——收回后的节点仍会被 ErrFenced 拒绝。
+			if owner, ok := e.implicitRegionOwnerOf(id); ok && owner == e.selfID {
+				return true, true
+			}
+			return true, false // 隐式单 region 且归属不可确认：保持保守不可判定
 		}
 		return true, true
 	case routeRemoteOwned:
 		return false, true
+	case routeUnknownOwner:
+		// v2.0.6：隐式整表 region 的 owner 已学到、但该节点当前不在注册表/不可达时，
+		// 归属仍然可判定（明确不在本机），必须报"owner 不可达"而不是被当成
+		// "视图缺失"。否则纯转发节点上的写会被误判成 ErrRegionViewMissing，
+		// 排障方向被带偏（与 v2.0.3 转发短路同一收口思路）。
+		if _, ok := e.implicitRegionOwnerOf(id); ok {
+			return false, true
+		}
+		return false, false
 	default:
 		return false, false
 	}
+}
+
+// implicitRegionOwnerOf 查询"隐式整表 region 的本地已学归属"（v2.0.6）。
+// 非隐式 region ID 或尚未从权威视图学到归属时返回 ok=false。
+func (e *Executor) implicitRegionOwnerOf(rid storage.ID) (string, bool) {
+	if e.router == nil || !sharding.IsImplicitRegionID(rid) {
+		return "", false
+	}
+	return e.router.ImplicitRegionOwner(storage.ID(uint64(rid) &^ sharding.ImplicitRegionBit))
 }
 
 // notifyLocalTakeover 本节点接管 region rg 后推进集群轨归属纪元。
