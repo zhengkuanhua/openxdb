@@ -68,6 +68,14 @@ func (e *Executor) ApplyRemoteDDL(req cluster.DDLPushReq) error {
 	}
 	switch req.Op {
 	case cluster.DDLOpDrop:
+		// v2.5.0 W18-5：远端应用删表时同步删净该表数据键。
+		// 历史实现只改目录（m:tables）并清路由，region owner 上的行键/索引键
+		// 原样残留——"删表"在集群里不等于"删数据"，同名重建后会读到旧行并报
+		// corrupted row / duplicate primary key。清扫失败不阻断目录收敛：目录
+		// 不同步的破坏面远大于残留键，残留留给下一次 DROP 或人工清理。
+		if _, perr := e.purgeTableResidue(tx, req.TableID); perr != nil {
+			log.Printf("sql: ddl drop purge residue failed id=%d: %v", req.TableID, perr)
+		}
 		if idx >= 0 {
 			tabs = append(tabs[:idx], tabs[idx+1:]...)
 		}

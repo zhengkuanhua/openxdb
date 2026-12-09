@@ -2074,30 +2074,13 @@ func (e *Executor) execDropTable(sess *Session, s *DropTableStmt) (*Result, erro
 	// v2.3.0 W14-2：按 (父库, 父表名) 精确解绑——既覆盖其它库里用
 	// REFERENCES db.tbl 显式引用本表的外键，也不会误伤同名表的其它库外键。
 	unbindForeignKeysTo(tabs, meta)
-	// 删除表内所有行与索引键（跨 region 展开）
-	pairs, err := e.scanMerged(tx, e.rowRanges(meta))
+	// 删除表内所有行与索引键（跨 region 全前缀清扫）。
+	// v2.5.0 W18-5：由"按 region 元数据区间扫"改为"按 tableID 内层前缀在每个
+	// 已知 region 前缀下扫"，覆盖迁 region / 归属变更后落在元数据区间之外的键；
+	// 只按区间扫会漏删，残留键会让同名重建的表读到旧行或报 corrupted row。
+	purged, err := e.purgeTableResidue(tx, meta.ID)
 	if err != nil {
 		return nil, err
-	}
-	for _, kv := range pairs {
-		if err := tx.Delete(kv.Key); err != nil {
-			return nil, err
-		}
-	}
-	if len(meta.Indexes) > 0 {
-		var ipairs []storage.KVPair
-		for i := range meta.Indexes {
-			ps, err := e.scanMerged(tx, e.indexTableRanges(meta, meta.Indexes[i].ID))
-			if err != nil {
-				return nil, err
-			}
-			ipairs = append(ipairs, ps...)
-		}
-		for _, kv := range ipairs {
-			if err := tx.Delete(kv.Key); err != nil {
-				return nil, err
-			}
-		}
 	}
 	// 从目录移除（v2.1.2 MDB-003：只移除本库这一张同名表）
 	var keptTabs []*TableMeta
@@ -2171,7 +2154,7 @@ func (e *Executor) execDropTable(sess *Session, s *DropTableStmt) (*Result, erro
 		}
 		e.broadcastDDL(cluster.DDLOpDrop, meta, meta.ID, meta.Name)
 	}
-	return &Result{AffectedRows: len(pairs)}, nil
+	return &Result{AffectedRows: purged}, nil
 }
 
 // ---- M11：用户管理 ----
@@ -8699,29 +8682,10 @@ func (e *Executor) execDropDatabase(sess *Session, s *DropDatabaseStmt) (*Result
 		// M9 外键联动清理：被删表作为父表时移除引用（v2.3.0 W14-2：
 		// 按 (父库, 父表名) 精确匹配，覆盖其它库显式跨库引用的外键）。
 		unbindForeignKeysTo(tabs, t)
-		pairs, err := e.scanMerged(tx, e.rowRanges(t))
-		if err != nil {
+		// v2.5.0 W18-5：级联删表同样按 tableID 全前缀清扫（原实现按 region
+		// 元数据区间扫，region 迁移/归属变更后落键在区间外会漏删，同名重建读到旧行）。
+		if _, err := e.purgeTableResidue(tx, t.ID); err != nil {
 			return nil, err
-		}
-		for _, kv := range pairs {
-			if err := tx.Delete(kv.Key); err != nil {
-				return nil, err
-			}
-		}
-		if len(t.Indexes) > 0 {
-			var ipairs []storage.KVPair
-			for i := range t.Indexes {
-				ps, err := e.scanMerged(tx, e.indexTableRanges(t, t.Indexes[i].ID))
-				if err != nil {
-					return nil, err
-				}
-				ipairs = append(ipairs, ps...)
-			}
-			for _, kv := range ipairs {
-				if err := tx.Delete(kv.Key); err != nil {
-					return nil, err
-				}
-			}
 		}
 	}
 	// 移除库目录。
