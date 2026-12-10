@@ -33,7 +33,20 @@ const (
 	binRecHeadRegion = binRecHead + 8
 	// binRegionOff v2 记录头中 region 字段偏移。
 	binRegionOff = binRecHead
-	binMaxBody   = 1 << 30
+	// binVersionTerm binlog v3 记录格式（v2.6.0 P2）：v2 记录头尾部再追加
+	// term(8B) + seq(8B)。term 为 owner 任期，seq 为该 region 内严格单调的
+	// 提交序号（不复用 LSN：LSN 是事务层全库位点，跨 region 混排，任期切换后
+	// 无法保证新 owner 的 LSN 一定大于旧 owner 已发出的 LSN）。
+	// 仅在 ha_commit_quorum != off 时新建文件才写 v3；读取端同时接受 v1/v2/v3。
+	binVersionTerm = 3
+	// binRecHeadTerm v3 记录头长度（v2 + term 8B + seq 8B）。
+	binRecHeadTerm = binRecHeadRegion + 16
+	// binTermOff v3 记录头中 term 字段偏移。
+	binTermOff = binRecHeadRegion
+	// binSeqOff v3 记录头中 seq 字段偏移。
+	binSeqOff = binTermOff + 8
+	// binStateCommit 记录状态（M2 只落已提交事务）。
+	binMaxBody = 1 << 30
 
 	// binStateCommit 记录状态（M2 只落已提交事务）。
 	binStateCommit uint8 = 2
@@ -57,10 +70,25 @@ type binlogStore struct {
 	f       *os.File
 	path    string
 	nextLSN storage.LSN
-	closed  bool
-	// ver 本文件实际的记录格式版本（1 或 2），由 checkHeader 从文件头读出。
-	// v1 旧文件按 v1 解码，条目 RegionID 恒为 0（向下兼容）。
+	// nextSeq 下一条 v3 记录待分配的 seq（v1/v2 文件不使用）。
+	nextSeq uint64
+	// lastTerm/lastSeq 文件尾部最后一条记录的 (term, seq)，供 P2 写路径
+	// 与 SetLastLog 读取真实坐标（v1/v2 文件恒 0）。
+	lastTerm uint64
+	lastSeq  uint64
+	closed   bool
+	// ver 本文件实际的记录格式版本（1 / 2 / 3），由 checkHeader 从文件头读出。
+	// v1 旧文件按 v1 解码，条目 RegionID 恒为 0（向下兼容）；
+	// v2 文件 RegionID 有效但 Term/Seq 恒 0；v3 三者均有效。
 	ver uint16
+}
+
+// LastTermSeq 返回文件尾部最后一条记录的 (term, seq)。
+// v1/v2 文件恒返回 (0, 0)。用于 P2 的 SetLastLog 与写路径分配 seq。
+func (b *binlogStore) LastTermSeq() (term uint64, seq uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastTerm, b.lastSeq
 }
 
 // PeekLastLSN 只读地读取 binlog 文件的最大位点（不创建、不写入）。
@@ -90,7 +118,19 @@ func PeekLastLSN(path string) (storage.LSN, error) {
 }
 
 // OpenBinlog 打开（或创建）binlog 文件，扫描末尾确定 nextLSN。
+// 新建文件按 v2 落盘（未开启 quorum 的默认行为，与 P1 完全一致）。
 func OpenBinlog(path string) (BinlogStore, error) {
+	return OpenBinlogVersioned(path, binVersionRegion)
+}
+
+// OpenBinlogVersioned 打开（或创建）binlog 文件，可指定"新建文件"的记录格式：
+// binVersionRegion（v2）或 binVersionTerm（v3，开启 ha_commit_quorum 时使用）。
+// 已有文件的实际格式一律以文件头为准（newFileVer 只对空文件生效），
+// 因此 v1/v2 旧文件仍然按旧布局解码，不会被本次改动写坏。
+func OpenBinlogVersioned(path string, newFileVer uint16) (BinlogStore, error) {
+	if newFileVer != binVersionRegion && newFileVer != binVersionTerm {
+		return nil, errors.New("replication: unsupported new binlog version")
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
@@ -102,7 +142,7 @@ func OpenBinlog(path string) (BinlogStore, error) {
 	}
 	b := &binlogStore{f: f, path: path}
 	if fi.Size() == 0 {
-		if err := b.writeHeader(); err != nil {
+		if err := b.writeHeader(newFileVer); err != nil {
 			f.Close()
 			return nil, err
 		}
@@ -117,11 +157,19 @@ func OpenBinlog(path string) (BinlogStore, error) {
 		}
 	}
 	var last storage.LSN
-	if err := b.replay(func(e *BinlogEntry) error { last = e.LSN; return nil }); err != nil {
+	var lastTerm, lastSeq uint64
+	if err := b.replay(func(e *BinlogEntry) error {
+		last = e.LSN
+		lastTerm, lastSeq = e.Term, e.Seq
+		return nil
+	}); err != nil {
 		f.Close()
 		return nil, err
 	}
 	b.nextLSN = last + 1
+	// v3 文件重开后 seq 从尾部续接；v1/v2 文件 nextSeq 恒 1 且不参与分配。
+	b.nextSeq = lastSeq + 1
+	b.lastTerm, b.lastSeq = lastTerm, lastSeq
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		f.Close()
 		return nil, err
@@ -148,14 +196,29 @@ func (b *binlogStore) Append(entry *BinlogEntry) error {
 	if entry.LSN >= b.nextLSN {
 		b.nextLSN = entry.LSN + 1
 	}
-	data, err := encodeBinRecordVer(entry, b.recordVer())
+	ver := b.recordVer()
+	// v3 文件由本 store 在锁内分配 seq（与 LSN 同一把锁，保证 per-region 严格单调）；
+	// 显式传入更大 seq 时以其为准（回灌/补偿链路）。
+	if ver == binVersionTerm {
+		if entry.Seq == 0 {
+			entry.Seq = b.nextSeq
+		}
+		if entry.Seq >= b.nextSeq {
+			b.nextSeq = entry.Seq + 1
+		}
+	}
+	data, err := encodeBinRecordVer(entry, ver)
 	if err != nil {
 		return err
 	}
 	if _, err := b.f.Write(data); err != nil {
 		return err
 	}
-	return b.f.Sync()
+	if err := b.f.Sync(); err != nil {
+		return err
+	}
+	b.lastTerm, b.lastSeq = entry.Term, entry.Seq
+	return nil
 }
 
 // ReadFrom 顺序读取 LSN>=from 的记录。
@@ -196,12 +259,13 @@ func (b *binlogStore) Close() error {
 	return b.f.Close()
 }
 
-func (b *binlogStore) writeHeader() error {
+func (b *binlogStore) writeHeader(ver uint16) error {
 	h := make([]byte, binHeaderSize)
 	copy(h, binMagic)
-	// 新文件一律写 v2（携带 region 维度）；读取端同时接受 v1/v2。
-	binary.BigEndian.PutUint16(h[len(binMagic):], binVersionRegion)
-	b.ver = binVersionRegion
+	// 未开启 quorum 时新文件写 v2（带 region）；开启后写 v3（追加 term/seq）。
+	// 读取端同时接受 v1/v2/v3。
+	binary.BigEndian.PutUint16(h[len(binMagic):], ver)
+	b.ver = ver
 	_, err := b.f.Write(h)
 	return err
 }
@@ -225,10 +289,10 @@ func (b *binlogStore) checkHeader() error {
 	return nil
 }
 
-// binVerSupported 校验并归一化 binlog 文件头版本：接受 v1（旧文件，无 region）
-// 与 v2（C4 起新文件，带 region），其余视为损坏。
+// binVerSupported 校验并归一化 binlog 文件头版本：接受 v1（旧文件，无 region）、
+// v2（C4 起，带 region）与 v3（v2.6.0 P2，带 term/seq），其余视为损坏。
 func binVerSupported(ver uint16) (uint16, bool) {
-	if ver == binVersion || ver == binVersionRegion {
+	if ver == binVersion || ver == binVersionRegion || ver == binVersionTerm {
 		return ver, true
 	}
 	return 0, false
@@ -281,16 +345,30 @@ func encodeBinRecord(e *BinlogEntry) ([]byte, error) {
 	return encodeBinRecordVer(e, binVersion)
 }
 
+// binRecHeadSize 返回指定版本的记录头长度；不支持的版本返回 false。
+func binRecHeadSize(ver uint16) (int, bool) {
+	switch ver {
+	case binVersion:
+		return binRecHead, true
+	case binVersionRegion:
+		return binRecHeadRegion, true
+	case binVersionTerm:
+		return binRecHeadTerm, true
+	}
+	return 0, false
+}
+
 // encodeBinRecordVer 按指定版本编码一条记录：
 //   - v1：记录头 41B（无 region），复制帧沿用；
-//   - v2：记录头 49B（尾部追加 region 8B），binlog v2 文件落盘沿用。
+//   - v2：记录头 49B（尾部追加 region 8B），binlog v2 文件落盘沿用；
+//   - v3：记录头 65B（再追加 term 8B + seq 8B），开启 quorum 后的 binlog 落盘。
 func encodeBinRecordVer(e *BinlogEntry, ver uint16) ([]byte, error) {
 	if e.Batch == nil {
 		return nil, errors.New("replication: nil batch")
 	}
-	headSize := binRecHead
-	if ver == binVersionRegion {
-		headSize = binRecHeadRegion
+	headSize, ok := binRecHeadSize(ver)
+	if !ok {
+		return nil, ErrCorrupt
 	}
 	var body bytes.Buffer
 	for _, p := range e.Batch.Puts {
@@ -315,8 +393,12 @@ func encodeBinRecordVer(e *BinlogEntry, ver uint16) ([]byte, error) {
 	head[32] = binStateCommit
 	binary.BigEndian.PutUint32(head[33:37], uint32(len(e.Batch.Puts)))
 	binary.BigEndian.PutUint32(head[37:41], uint32(len(e.Batch.Deletes)))
-	if ver == binVersionRegion {
+	if ver == binVersionRegion || ver == binVersionTerm {
 		binary.BigEndian.PutUint64(head[binRegionOff:binRegionOff+8], uint64(e.RegionID))
+	}
+	if ver == binVersionTerm {
+		binary.BigEndian.PutUint64(head[binTermOff:binTermOff+8], e.Term)
+		binary.BigEndian.PutUint64(head[binSeqOff:binSeqOff+8], e.Seq)
 	}
 	payload := append(head[4:], body.Bytes()...)
 	crc := crc32.ChecksumIEEE(payload)
@@ -336,11 +418,14 @@ func decodeBinRecordOpt(r io.Reader, tolerateTail bool) (*BinlogEntry, error) {
 	return decodeBinRecordVerOpt(r, binVersion, tolerateTail)
 }
 
-// decodeBinRecordVerOpt 按指定版本解码一条记录（v1 无 region / v2 带 region）。
+// decodeBinRecordVerOpt 按指定版本解码一条记录：
+// v1 无 region / v2 带 region / v3 带 region+term+seq。
+// 高版本读取端可直接解低版本记录（v3 读 v1/v2 时缺失字段填零），
+// 这是"旧 binlog 可被新版本读取"红线的实现基础。
 func decodeBinRecordVerOpt(r io.Reader, ver uint16, tolerateTail bool) (*BinlogEntry, error) {
-	headSize := binRecHead
-	if ver == binVersionRegion {
-		headSize = binRecHeadRegion
+	headSize, ok := binRecHeadSize(ver)
+	if !ok {
+		return nil, ErrCorrupt
 	}
 	head := make([]byte, headSize)
 	if _, err := io.ReadFull(r, head); err != nil {
@@ -377,8 +462,12 @@ func decodeBinRecordVerOpt(r io.Reader, ver uint16, tolerateTail bool) (*BinlogE
 	}
 	nputs := binary.BigEndian.Uint32(head[33:37])
 	ndeletes := binary.BigEndian.Uint32(head[37:41])
-	if ver == binVersionRegion {
+	if ver == binVersionRegion || ver == binVersionTerm {
 		e.RegionID = storage.ID(binary.BigEndian.Uint64(head[binRegionOff : binRegionOff+8]))
+	}
+	if ver == binVersionTerm {
+		e.Term = binary.BigEndian.Uint64(head[binTermOff : binTermOff+8])
+		e.Seq = binary.BigEndian.Uint64(head[binSeqOff : binSeqOff+8])
 	}
 	if uint64(nputs)*8+uint64(ndeletes)*4 > uint64(bodyLen) {
 		return nil, ErrCorrupt

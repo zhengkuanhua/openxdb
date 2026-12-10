@@ -129,6 +129,14 @@ type Server struct {
 	// 未装配时协议帧（51-55）回执 Err=consensus not enabled，
 	// 既有帧与既有路径逐字不变（零回归）。P1 不接入写路径。
 	consensus *ConsensusState
+
+	// muCommit 保护 v2.6.0 P2 的提交确认表与本地已应用位点回调，独立成锁，
+	// 避免与 muConsensus / mu2pc / muOwner 形成锁序问题。
+	muCommit sync.Mutex
+	// commits 提交确认表（v2.6.0 P2）：nil = 未开启 quorum 提交确认。
+	commits *CommitTracker
+	// appliedMark 本机 region 已应用位点查询回调（follower 应答 owner 探测用）。
+	appliedMark func(region storage.ID) (AppliedMark, bool)
 }
 
 // SetTSO 注入时间戳源（M8：db.StartCluster 装配本地发号器）。
@@ -401,6 +409,12 @@ func (s *Server) handleConn(conn net.Conn) {
 		case msgNodeTermNotify:
 			// v2.6.0 P1：term 通告（单向，无回执）
 			s.handleNodeTermNotify(conn, payload)
+		case msgNodeAppliedNotify:
+			// v2.6.0 P2：副本已应用位点上报（单向，无回执；未装配确认表则丢弃）
+			s.handleNodeAppliedNotify(conn, payload)
+		case msgNodeAppliedProbe:
+			// v2.6.0 P2：已应用位点探测（一问一答）
+			s.handleNodeAppliedProbe(conn, payload)
 		default:
 			return // 未知帧：断开
 		}

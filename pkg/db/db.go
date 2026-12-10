@@ -125,6 +125,13 @@ type DB struct {
 	regionSyncSelfID   string
 	regionSyncInterval time.Duration
 	regionSyncErrs     map[storage.ID]error
+	// regionCommitMu 保护提交水位（v2.6.0 P2）：内存缓存 + region.commit 落盘。
+	// 水位是 per-region 单调推进的 (term, seq)，只在 ha_commit_quorum != off 时启用。
+	regionCommitMu sync.Mutex
+	regionCommit   RegionCommitMarks
+	// commitQuorum 多数派提交确认（v2.6.0 P2）运行期状态：开关、组合等待钩子槽位、
+	// 待确认位点表与上报节流。默认零值即"关闭"，不分配资源、不装钩子。
+	commitQuorum commitQuorumState
 	compMu             sync.Mutex
 	epochFilePath      string // EpochMetaFile 持久化路径（Open 时装配）
 
@@ -370,6 +377,8 @@ func Open(dir string) (*DB, error) {
 	// 集群 HA 配置入口（clusterAddr/EnableTSOHA 等）由 StartCluster 后续补齐，
 	// 这里的 setter 只保证"开关可被解析并应用"，不依赖集群已启动。
 	eng.SetHAConfigSetter(db)
+	// v2.6.0 P2：多数派提交确认开关（ha_commit_quorum）热切换入口。
+	eng.SetCommitQuorumSetter(db)
 	// P1 HA：装配 clusterEpoch 取号源与 quorum 仲裁器（FailoverDownNode 前置
 	// 多数派确认 + failoverRegion epoch 授权；开关关闭零回归）。
 	eng.SetEpochSource(db)
@@ -716,12 +725,13 @@ func (d *DB) StartReplicationTLS(addr string, tlsCfg *tls.Config) error {
 	// 追加自身 binlog（ReceiveCompensation 内部 compMu 串行化保证原子）。
 	r.SetCompensationHandler(d.ReceiveCompensation)
 	// 事务提交成功后按提交顺序同步写 binlog；错误仅记录，不改变单机提交语义。
-	d.Txn.SetCommitHook(func(lsn storage.LSN, seq uint64, batch *storage.WriteBatch) error {
-		return d.appendBinlogEntry(lsn, batch)
-	})
+	// P2 起走 commitHookAppend：quorum 开启时顺带登记待确认 (region, term, seq)。
+	d.Txn.SetCommitHook(d.commitHookAppend())
 	// T33 提交后置确认钩子（锁外）：按当前复制模式等待副本 ACK。
 	// async 模式立即返回（M2 兼容零开销）；sync/semi-sync 由复制器内部处理。
-	d.Txn.SetCommitWaitHook(func(lsn storage.LSN, seq uint64) error {
+	// P2 起改为"槽位安装"：M2 与多数派确认各占一槽，组合后统一装回事务层，
+	// 避免两条链路的 SetCommitWaitHook 互相覆盖（该 API 是覆盖式赋值）。
+	d.installCommitWaitSlot(commitWaitSlotM2, func(lsn storage.LSN, seq uint64) error {
 		return r.WaitAck(context.Background(), lsn)
 	})
 	// P0 HA：epoch 授权（仅 ha_epoch_enabled 开启时）。成为 master 即取新

@@ -161,6 +161,9 @@ func (e *Engine) SetReplicaBarrier(fn func()) { e.ex.SetReplicaBarrier(fn) }
 // SetHAConfigSetter 装配 P0 HA 开关节流控制器（db.Open 调用，转发至 Executor）。
 func (e *Engine) SetHAConfigSetter(hc HAConfigSetter) { e.ex.SetHAConfigSetter(hc) }
 
+// SetCommitQuorumSetter 装配多数派提交确认开关控制器（v2.6.0 P2，db.Open 调用，转发至 Executor）。
+func (e *Engine) SetCommitQuorumSetter(cq CommitQuorumSetter) { e.ex.SetCommitQuorumSetter(cq) }
+
 // SetCheckpointController 装配 v1.16.0 WAL 自动 checkpoint 控制器
 // （db.Open 调用，转发至 Executor；nil = 不启用，SET wal_* 返回明确错误）。
 func (e *Engine) SetCheckpointController(cc CheckpointSetter) { e.ex.SetCheckpointController(cc) }

@@ -122,16 +122,47 @@ func SetRegionLogSource(nodeID string, src RegionLogSource) {
 // 目标优先级：既有的 M2 主端（Replicator，含 StartReplicationTLS）> region 日志。
 // 两者皆无时静默返回（单机零回归：不产生 binlog 文件）。
 func (d *DB) appendBinlogEntry(lsn storage.LSN, batch *storage.WriteBatch) error {
+	_, err := d.appendBinlogEntryAt(lsn, batch)
+	return err
+}
+
+// appendBinlogEntryAt 与 appendBinlogEntry 等价，但把写入的记录返回给调用方：
+// quorum 路径需要拿到 Append 内分配的 (Term, Seq) 作为多数派确认的坐标。
+// 无 binlog 目标时返回 (nil, nil)——单机零回归。
+func (d *DB) appendBinlogEntryAt(lsn storage.LSN, batch *storage.WriteBatch) (*replication.BinlogEntry, error) {
 	r := d.binlogTarget()
 	if r == nil {
-		return nil
+		return nil, nil
 	}
-	return r.Append(&replication.BinlogEntry{
+	e := &replication.BinlogEntry{
 		CommitLSN: lsn,
 		Batch:     batch,
 		SchemaVer: 0,
 		RegionID:  replication.RegionOfBatch(batch),
-	})
+	}
+	// P2：quorum 开启时给记录盖上当前任期。多数派确认只承认 (term, seq) 完全匹配的
+	// 回执，任期缺失会让"旧 owner 追加的记录"与"新 owner 追加的记录"混为一谈。
+	// Seq 由 binlog 在 Append 锁内按 per-region 单调分配，此处无需预先赋值。
+	if d.CommitQuorumEnabled() {
+		e.Term = d.currentCommitTerm()
+	}
+	if err := r.Append(e); err != nil {
+		return nil, err
+	}
+	return e, nil
+}
+
+// currentCommitTerm 当前 owner 任期（P2 记录盖章用）。未装配共识状态时返回 0，
+// 此时记录仍可写、可复制，只是不参与任期比较（等价 P1 之前的语义）。
+func (d *DB) currentCommitTerm() uint64 {
+	if d.ClusterSrv == nil {
+		return 0
+	}
+	cs := d.ClusterSrv.Consensus()
+	if cs == nil {
+		return 0
+	}
+	return cs.Observe().Term
 }
 
 // binlogTarget 返回当前提交写入应落的 binlog 目标。
@@ -146,9 +177,18 @@ func (d *DB) binlogTarget() *replication.MasterReplicator {
 }
 
 // commitHookAppend 生成提交钩子（M2 复制挂接点，C1 引入）。
+// quorum 开启时额外登记 (region, term, seq) 供锁外等待钩子取用；
+// 关闭时只是一次 map 判空，写热路径开销可忽略。
 func (d *DB) commitHookAppend() func(lsn storage.LSN, seq uint64, batch *storage.WriteBatch) error {
 	return func(lsn storage.LSN, seq uint64, batch *storage.WriteBatch) error {
-		return d.appendBinlogEntry(lsn, batch)
+		e, err := d.appendBinlogEntryAt(lsn, batch)
+		if err != nil || e == nil {
+			return err
+		}
+		if d.CommitQuorumEnabled() && e.Seq > 0 {
+			d.notePendingCommit(lsn, pendingCommit{region: e.RegionID, term: e.Term, seq: e.Seq})
+		}
+		return nil
 	}
 }
 
@@ -163,7 +203,13 @@ func (d *DB) ensureRegionLog() error {
 		return nil
 	}
 	d.regionSyncMu.Unlock()
-	r, err := replication.NewBinlogOnly(filepath.Join(d.Dir, RegionBinlogFile))
+	// P2：ha_commit_quorum 开启时新建 v3（记录带 term/seq）；否则沿用 v2 默认布局。
+	// 非空旧文件一律按文件头实际版本续写，不会把既有 v2 日志写成 v3。
+	newVer := replication.BinVersionRegion()
+	if d.CommitQuorumEnabled() {
+		newVer = replication.BinVersionTerm()
+	}
+	r, err := replication.NewBinlogOnlyVersioned(filepath.Join(d.Dir, RegionBinlogFile), newVer)
 	if err != nil {
 		return fmt.Errorf("db: open region binlog: %w", err)
 	}
@@ -459,6 +505,16 @@ func (d *DB) regionSyncOnce() int {
 				pos = next
 				applied++
 				d.noteRegionSyncErr(rg.RegionID, nil)
+				// P2：副本把"已应用"位点记进本机水位，并向 owner 上报（帧 56）。
+				// 只有 v3 记录带 term/seq，v2 记录的 Term/Seq 为 0，publishApplied
+				// 内部按 seq==0 直接跳过，旧日志路径零开销且不会写坏水位文件。
+				if d.CommitQuorumEnabled() && e.Seq > 0 {
+					if err := d.AdvanceRegionCommit(rg.RegionID, e.Term, e.Seq); err != nil {
+						d.noteRegionSyncErr(rg.RegionID, err)
+						break
+					}
+					d.publishApplied(rg.Node, rg.RegionID, e.Term, e.Seq)
+				}
 			}
 		}
 	}

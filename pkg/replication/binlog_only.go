@@ -46,3 +46,27 @@ func (m *MasterReplicator) BinlogOnly() bool {
 	}
 	return m.ln == nil
 }
+
+// NewBinlogOnlyVersioned 打开仅落盘的 binlog，并指定新建文件的版本
+// （P2：ha_commit_quorum 开启时传 replication.BinVersionTerm() 建 v3，
+// 使每条记录携带 term/seq 供多数派确认校验）。非空旧文件仍按文件头实际
+// 版本续写，不会被强改成 v3。
+func NewBinlogOnlyVersioned(binlogPath string, newFileVer uint16) (*MasterReplicator, error) {
+	store, err := OpenBinlogVersioned(binlogPath, newFileVer)
+	if err != nil {
+		return nil, fmt.Errorf("replication: open binlog: %w", err)
+	}
+	return &MasterReplicator{
+		store:             store,
+		clients:           make(map[string]*slaveConn),
+		known:             make(map[string]*slaveInfo),
+		wake:              make(chan struct{}, 1),
+		cfgCh:             make(chan struct{}, 1),
+		killCh:            make(chan struct{}),
+		HeartbeatInterval: DefaultHeartbeatInterval,
+		HeartbeatTimeout:  DefaultHeartbeatTimeout,
+		mode:              ModeAsync,
+		semiAckN:          DefaultSemiAckN,
+		ackTimeout:        DefaultAckTimeout,
+	}, nil
+}

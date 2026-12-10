@@ -44,6 +44,13 @@ type BinlogEntry struct {
 	// 以及 binlog v1 旧文件中的全部条目。消费方（region 增量复制）对 0 一律按
 	// 整批应用语义处理，从而兼容改造前的 binlog 文件（DEV_PLAN §4 红线 3）。
 	RegionID storage.ID
+	// Term 产生本条记录的 owner 任期（binlog v3 落盘；v1/v2 文件恒 0）。
+	// 多数派确认只承认 (Term, Seq) 完全匹配的副本回执，防止跨任期误计。
+	Term uint64
+	// Seq 本 region 内严格单调的提交序号（binlog v3 落盘；v1/v2 文件恒 0）。
+	// 由 binlogStore 在 Append 锁内分配，与 LSN 独立：LSN 是事务层全库位点，
+	// 跨 region 混排，不能用作 per-region 的提交坐标。
+	Seq uint64
 }
 
 // Replica 复制节点描述。
