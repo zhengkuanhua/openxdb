@@ -122,6 +122,13 @@ type Server struct {
 	// ownerConflicts 归属视图冲突累计计数（v1.20.1 P0-1）：本机路由视图中
 	// "归属他人却标本地"的自相矛盾条目经 reconcileOwnerView 收敛的次数。
 	ownerConflicts atomic.Int64
+	// muConsensus 保护 consensus（v2.6.0 P1）：只用于启动期装配与读取，
+	// 独立成锁，避免与 mu2pc / muOwner 形成锁序问题。
+	muConsensus sync.Mutex
+	// consensus 节点一致性状态机（v2.6.0 P1）：nil = 未装配。
+	// 未装配时协议帧（51-55）回执 Err=consensus not enabled，
+	// 既有帧与既有路径逐字不变（零回归）。P1 不接入写路径。
+	consensus *ConsensusState
 }
 
 // SetTSO 注入时间戳源（M8：db.StartCluster 装配本地发号器）。
@@ -385,6 +392,15 @@ func (s *Server) handleConn(conn net.Conn) {
 			// v2.0.9 R2 F3+（自愈）：对端请求立即重分配。判定未收敛但本机无
 			// 超额可迁时，由该侧请最重节点跑一轮均衡，避免"双方都不动"。
 			s.handleBalanceRequest(conn, payload)
+		case msgNodeVoteReq:
+			// v2.6.0 P1：拉票请求（未装配状态机时回执 Err，零回归）
+			s.handleNodeVote(conn, payload)
+		case msgNodeLeaseRenew:
+			// v2.6.0 P1：租约续约请求
+			s.handleNodeLeaseRenew(conn, payload)
+		case msgNodeTermNotify:
+			// v2.6.0 P1：term 通告（单向，无回执）
+			s.handleNodeTermNotify(conn, payload)
 		default:
 			return // 未知帧：断开
 		}
