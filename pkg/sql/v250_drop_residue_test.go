@@ -6,6 +6,8 @@
 package sql
 
 import (
+	"encoding/binary"
+	"fmt"
 	"testing"
 
 	"github.com/zhengkuanhua/openxdb/pkg/cluster"
@@ -106,6 +108,59 @@ func TestV250DropDatabasePurgesResidue(t *testing.T) {
 
 	v250KeyGone(t, st, key)
 	v250KeyGone(t, st, idxKey)
+}
+
+// v250PutSeq 直接改写持久表 ID 水位（用于构造历史 ID 复用场景）。
+func v250PutSeq(t *testing.T, e *Executor, seq uint64) {
+	t.Helper()
+	tx, err := e.tm.Begin()
+	if err != nil {
+		t.Fatalf("seq tx: %v", err)
+	}
+	defer tx.Rollback()
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf, seq)
+	if err := tx.Put(tableSeqKey, buf); err != nil {
+		t.Fatalf("seq put: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("seq commit: %v", err)
+	}
+}
+
+// TestV250CreateTablePurgesResidue 建表分到的 tableID 若存在历史残留键，
+// 必须在建表事务内先清扫：历史版本 DROP 不删数据留下的孤儿行，否则同名重建
+// 立即读到旧行（corrupted row / duplicate primary key）。
+func TestV250CreateTablePurgesResidue(t *testing.T) {
+	e, st := newWriteRouteEnv(t, "node-a")
+	sess := e.NewSession()
+	d1Exec(t, e, sess, "CREATE TABLE cr_base (id INT PRIMARY KEY, v INT)")
+	baseID := v250TableID(t, e, "cr_base")
+	next := baseID + 1
+
+	// 把持久水位压回 next-1，使下一张表必定分到 next（模拟历史 ID 复用年代）。
+	v250PutSeq(t, e, next-1)
+	// 该 ID 在隐式整表 region 前缀下留有历史行键与索引键。
+	rid := sharding.ImplicitRegionID(storage.ID(next))
+	residue := sharding.EncodeRegionKey(rid, EncodeTableKey(next, []byte{0x01}))
+	v250PutRaw(t, e, residue, []byte("stale-row"))
+	idxResidue := sharding.EncodeRegionKey(rid, EncodeIndexKeyHead(next, 1))
+	v250PutRaw(t, e, idxResidue, []byte("stale-index"))
+
+	d1Exec(t, e, sess, "CREATE TABLE cr_new (id INT PRIMARY KEY, v INT)")
+	if got := v250TableID(t, e, "cr_new"); got != next {
+		t.Fatalf("expected new table id %d, got %d", next, got)
+	}
+	v250KeyGone(t, st, residue)
+	v250KeyGone(t, st, idxResidue)
+
+	// 新表必须能正常写入读出（历史残留不得影响新表）。
+	d1Exec(t, e, sess, "INSERT INTO cr_new VALUES (1, 10)")
+	d1Exec(t, e, sess, "INSERT INTO cr_new VALUES (2, 20)")
+	res := d1Exec(t, e, sess, "SELECT COUNT(*) FROM cr_new")
+	if len(res.Rows) != 1 || len(res.Rows[0]) != 1 || fmt.Sprint(res.Rows[0][0]) != "2" {
+		t.Fatalf("unexpected count result: %+v", res.Rows)
+	}
 }
 
 // TestV250RemoteDDLDropPurgesData 远端节点应用删表 DDL 时必须删本节点数据：

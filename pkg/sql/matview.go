@@ -260,6 +260,11 @@ func (e *Executor) execCreateMatView(sess *Session, s *CreateMatViewStmt) (*Resu
 	if iderr != nil {
 		return nil, iderr
 	}
+	// v2.5.0 W18-6：影子表数据同样按 tableID 行键存储，分配 ID 后先清扫历史
+	// 残留键，避免同名物化视图重建读到旧行（真机 TC-VIEW-012 corrupted row）。
+	if _, err := e.purgeTableResidue(tx, shadowID); err != nil {
+		return nil, err
+	}
 	// v2.4.0 W16-2：影子表登记在物化视图的创建库，与普通表同库；(库, 名) 才是
 	// 唯一键，因此跨库可各自拥有同名物化视图影子表而不互相覆盖。
 	shadow := &TableMeta{

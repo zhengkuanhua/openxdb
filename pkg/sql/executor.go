@@ -1907,6 +1907,12 @@ func (e *Executor) execCreateTable(sess *Session, s *CreateTableStmt) (*Result, 
 	if iderr != nil {
 		return nil, iderr
 	}
+	// v2.5.0 W18-6：新分到的 tableID 若存在历史残留键（早期版本 DROP 不删数据，
+	// 或在路由未登记的前缀下留下孤儿行），建表前先在同一事务内清扫，避免同名
+	// 重建读到旧行（corrupted row / duplicate primary key）。
+	if _, err := e.purgeTableResidue(tx, tblID); err != nil {
+		return nil, err
+	}
 	meta := &TableMeta{ID: tblID, Name: s.Name, DB: db, Columns: s.Columns, PK: s.PK, PKCols: s.PKCols, ForeignKeys: s.ForeignKeys, Indexes: appendColumnUniqueIndexes(s.Indexes, s.Columns)}
 	// M9 外键：建表时校验引用关系（父表存在/列存在/引用主键/类型兼容）
 	if err := validateForeignKeys(tabs, meta); err != nil {
@@ -1973,6 +1979,10 @@ func (e *Executor) execCreateTableAsSelect(sess *Session, s *CreateTableStmt, ta
 	tblID, iderr := nextTableIDInTx(tx, tabs)
 	if iderr != nil {
 		return nil, iderr
+	}
+	// v2.5.0 W18-6：与普通建表一致，先清扫该 tableID 的历史残留键。
+	if _, err := e.purgeTableResidue(tx, tblID); err != nil {
+		return nil, err
 	}
 	meta := &TableMeta{
 		ID:      tblID,
