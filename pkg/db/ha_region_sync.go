@@ -126,6 +126,22 @@ func (d *DB) appendBinlogEntry(lsn storage.LSN, batch *storage.WriteBatch) error
 	return err
 }
 
+// regionOfWriteBatch 推导待落盘批次所属的 region（binlog 条目 region 维度口径）。
+//
+// 先按显式 region 前缀判别（切分表的 'r' + regionID 物理键）；判别不出时
+// 再按表目录口径归到该表的隐式 region（未切分表的整表 region）。
+//
+// 这层兜底是 P2 多数派提交确认能否覆盖普通表写入的关键：普通表行键为
+// 't' + tableID + ...，没有 region 前缀，只走 RegionOfBatch 会得到 0，
+// 而 commitQuorumWait 对 region==0 直接放行，等于多数派确认被静默跳过、
+// region commit 水位永不推进。跨表 / 含元数据键的整批写入仍返回 0。
+func regionOfWriteBatch(batch *storage.WriteBatch) storage.ID {
+	if rid := replication.RegionOfBatch(batch); rid != 0 {
+		return rid
+	}
+	return replication.ImplicitRegionOfBatch(batch)
+}
+
 // appendBinlogEntryAt 与 appendBinlogEntry 等价，但把写入的记录返回给调用方：
 // quorum 路径需要拿到 Append 内分配的 (Term, Seq) 作为多数派确认的坐标。
 // 无 binlog 目标时返回 (nil, nil)——单机零回归。
@@ -138,7 +154,7 @@ func (d *DB) appendBinlogEntryAt(lsn storage.LSN, batch *storage.WriteBatch) (*r
 		CommitLSN: lsn,
 		Batch:     batch,
 		SchemaVer: 0,
-		RegionID:  replication.RegionOfBatch(batch),
+		RegionID:  regionOfWriteBatch(batch),
 	}
 	// P2：quorum 开启时给记录盖上当前任期。多数派确认只承认 (term, seq) 完全匹配的
 	// 回执，任期缺失会让"旧 owner 追加的记录"与"新 owner 追加的记录"混为一谈。
@@ -307,11 +323,17 @@ func encodeRegionLSN(lsn storage.LSN) []byte {
 
 // keyInRegion 判断物理键是否属于指定 region。
 func keyInRegion(k []byte, regionID storage.ID) bool {
-	if len(k) < sharding.RegionKeyPrefixLen || k[0] != 'r' {
-		return false
+	if len(k) >= sharding.RegionKeyPrefixLen && k[0] == 'r' {
+		rid, _ := sharding.DecodeRegionKey(k)
+		return rid == regionID
 	}
-	rid, _ := sharding.DecodeRegionKey(k)
-	return rid == regionID
+	// 隐式 region（未切分表）：行键 / 索引键不带 region 前缀，归属按表号折算。
+	// 缺了这一段，隐式 region 的增量在副本侧会被整批裁掉——位点照常推进，
+	// 数据却一条不落（P2 冒烟时观察到的"三机无 region.commit"同源）。
+	if tid, ok := replication.TableIDOfRowKey(k); ok {
+		return sharding.ImplicitRegionID(tid) == regionID
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

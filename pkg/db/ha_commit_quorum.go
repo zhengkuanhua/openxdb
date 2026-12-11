@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"sync"
 	"time"
@@ -59,6 +60,8 @@ type commitQuorumState struct {
 	pending map[storage.LSN]pendingCommit
 	// lastNotify follower 对每个 region 的最后一次上报时间（节流用）。
 	lastNotify map[storage.ID]time.Time
+	// warnLast "多数派确认被跳过"诊断日志的节流表（region -> 上次打印时间）。
+	warnLast map[storage.ID]time.Time
 }
 
 // SetCommitQuorum 打开/关闭多数派提交确认（ha_commit_quorum）。
@@ -81,6 +84,16 @@ func (d *DB) SetCommitQuorum(on bool) error {
 	if ver, err := regionBinlogVersion(d.Dir); err == nil && ver != 0 && ver != replication.BinVersionTerm() {
 		return fmt.Errorf("db: ha_commit_quorum requires binlog v%d, existing %s is v%d; rebuild the region log first",
 			replication.BinVersionTerm(), RegionBinlogFile, ver)
+	}
+	// 同类校验覆盖 M2 主端 binlog：提交记录优先落 M2 主端（Replicator），
+	// 若该文件仍是 v2，Append 不分配 per-region Seq，记录没有 (term, seq)
+	// 坐标，多数派确认会再次被静默跳过。这里同样"明确拒绝优于静默降级"，
+	// 提示重建后再开，避免把开关开成装饰品。
+	if r := d.GetReplicator(); r != nil {
+		if ver := r.BinlogVersion(); ver != 0 && ver != replication.BinVersionTerm() {
+			return fmt.Errorf("db: ha_commit_quorum requires binlog v%d, existing master binlog %s is v%d; rebuild the master binlog first",
+				replication.BinVersionTerm(), r.BinlogPath(), ver)
+		}
 	}
 	// 未提交尾截断必须在"按 v3 打开 region.binlog"之前完成：截断后若沿用
 	// 旧写句柄，其文件偏移仍停在被丢弃的尾部之后，续写会把文件写出空洞。
@@ -223,15 +236,37 @@ func (d *DB) commitQuorumWait(lsn storage.LSN, _ uint64) error {
 	pc, ok := d.takePendingCommit(lsn)
 	if !ok {
 		// 未登记（无 binlog 目标 / 低版本 binlog）视为无需确认，保持旧语义。
+		// P2 关键可观测点：登记缺失意味着本次提交根本没拿到 (term, seq) 坐标，
+		// 过去这里完全静默，开关看着是 on、实际一条都没确认。
+		d.warnQuorumSkip(0, "no pending commit (binlog record carried no term/seq)")
 		return nil
 	}
 	if pc.region == 0 {
+		d.warnQuorumSkip(0, "region unresolved for batch (mixed tables or metadata keys)")
 		return nil
 	}
 	if err := d.WaitCommitQuorum(context.Background(), pc.region, pc.term, pc.seq); err != nil {
 		return err
 	}
 	return d.AdvanceRegionCommit(pc.region, pc.term, pc.seq)
+}
+
+// warnQuorumSkip 记录一次"多数派确认被跳过"的诊断日志（同 region 1 秒内至多一条）。
+// 存在意义：P2 的静默降级有两个入口（记录无坐标、批次归不到 region），
+// 二者都会让写入照常成功却不推进提交水位，没有日志就无法与"已确认"区分。
+func (d *DB) warnQuorumSkip(region storage.ID, reason string) {
+	now := time.Now()
+	d.commitQuorum.mu.Lock()
+	if d.commitQuorum.warnLast == nil {
+		d.commitQuorum.warnLast = make(map[storage.ID]time.Time)
+	}
+	if last, ok := d.commitQuorum.warnLast[region]; ok && now.Sub(last) < time.Second {
+		d.commitQuorum.mu.Unlock()
+		return
+	}
+	d.commitQuorum.warnLast[region] = now
+	d.commitQuorum.mu.Unlock()
+	log.Printf("db: commit quorum skipped region=%d reason=%s", region, reason)
 }
 
 // WaitCommitQuorum 等待某 region 的 (term, seq) 达到多数派确认。
