@@ -4,6 +4,16 @@ OpenXDB 版本变更记录。
 
 > 版本线说明：历史版本以仓库 README Status 行、docs/ 设计文档头部标注与 git 提交记录为准。早期部分中间 -alpha 版本未单独打标（git 与文档均无显式版本号），按里程碑区间归纳，版本号不做臆造。
 
+## v2.6.0-rc.1 (2026-12-11) — 预发布快照（非正式版）
+
+> **本版为预发布快照（release candidate），不是正式 `v2.6.0`。** v2.6.0 的三道生产门槛中仅 P2 收口：P3 选举与故障注入矩阵（I1~I6）尚未在真机执行，RPO=0 未验证，P4 默认翻转未做。因此本快照版本常量标记为 `v2.6.0-rc.1`，握手串与 `select version()` 输出 `8.0.36-OpenXDB v2.6.0-rc.1`，tag `v2.6.0-rc.1` 指向本提交。正式 `v2.6.0` 需待 P3/P4 完成后另行打标。
+
+- **P2 写路径接线（2026-12-11，提交 `a48577f`）**：普通表写入归属隐式 region——非分片表写入自动归属其隐式 region，消除此前多数派提交确认在隐式 region 上静默跳过的问题；主端 binlog v3 校验补齐，写入路径与复制链路口径对齐；多数派确认的跳过路径补可观测埋点，不再无声降级。
+- **P2 提交一致验收报告（2026-12-11，提交 `15df4c5`）**：新增 `docs/REPORT_20261211_v2.6.0_P2_提交一致验收.md`，记录 P2 补丁验证口径（编译 / `go vet` / `gofmt` / P2 相关用例 38 项 / `pkg/db` 全量 201 项 / `-race` 无 DATA RACE）、既有基线抖动归因，以及尚未完成的真机故障注入 I1~I6 与 RPO=0 验证项。
+- **本轮仓库元数据修复**：`.git/packed-refs` 中 `refs/heads/main`（旧值 `f2e19ef`）与 `refs/remotes/{gitee,origin}/main`（旧值 `7de3f3f`）为陈旧记录，导致 `git status` 误报 `ahead 27`。备份 `.git/packed-refs` 后按松散引用重建并以 `git pack-refs --all --prune` 重打包，`git remote update --prune` 复检，`git status` 不再误报，双远端 `ls-remote refs/heads/main` 与本地 HEAD 一致为 `15df4c5`。仅修复本地引用元数据，未改写任何提交历史。
+- **未完成项（正式版门槛）**：P3 选举与故障注入 I1~I6 真机矩阵、RPO=0 验证、P4 默认翻转；`PLAN_20261210_v2.6.0_P2_真接线方案.md` 状态标注与代码实际不一致，待同步。
+- **验证边界**：本快照的自动化验证结论来自本地与既有用例，真机三节点尚未按 v2.6.0 口径复测，故不作为生产可用声明。
+
 ## v2.4.0 (2026-12-07)
 - **W16-1 视图/物化视图按库寻址**：`ViewMeta` 新增 `DB` 字段，视图命名空间由全局改为 `(库, 视图名)`——不同库可建同名视图，`CREATE VIEW` / `CREATE OR REPLACE VIEW` 判重、`DROP VIEW`、`SHOW VIEWS`、循环引用检测与依赖校验全部按库匹配；`CREATE VIEW db.view` / `DROP VIEW db.view` 支持点号限定名（`parser.go`）。删除裸名 `findView`，改为 `viewDBOf` / `findViewInDB` / `findViewInStmt` / `splitDBNames`。
 - **W16-1 视图定义绑定创建库**：`SelectStmt` 新增运行时字段 `DB`（`json:"-"`，不参与序列化）；视图展开出的子查询携带视图创建库，定义内未限定表引用按视图库解析，不再回落到查询会话当前库——跨库 `SELECT ... FROM otherdb.v` 读到的就是 otherdb 的基表数据。`expandViews` 增加基准库参数（取 FROM 限定名解析后的归属库），FROM / JOIN / 子查询三条展开路径统一。
