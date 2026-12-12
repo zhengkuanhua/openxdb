@@ -50,6 +50,9 @@ type Executor struct {
 	// commitQuorum 多数派提交确认开关（v2.6.0 P2；nil = 未装配，SET 明确报错）。
 	// 实现见 CommitQuorumSetter，与 HAConfigSetter 分离以免既有桩被强制实现。
 	commitQuorum CommitQuorumSetter
+	// electionHardening P3 选举强化四开关热切换入口（v2.6.0 P3；nil = 未装配，
+	// SET ha_election_* 返回明确错误）。实现见 ElectionHardeningSetter。
+	electionHardening ElectionHardeningSetter
 	// v1.20.0 C2：写路径强制路由开关（ha_write_route_enforce）。
 	// 显式置位（SET 或持久化配置）后写语句按 routeDecision 强制校验归属；
 	// ha_quorum_enabled=on 时自动生效（见 writeRouteEnforce）。

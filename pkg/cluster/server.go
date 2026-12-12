@@ -129,6 +129,11 @@ type Server struct {
 	// 未装配时协议帧（51-55）回执 Err=consensus not enabled，
 	// 既有帧与既有路径逐字不变（零回归）。P1 不接入写路径。
 	consensus *ConsensusState
+	// electionPending P3 选举强化开关在状态机缺位时的挂起值：
+	// 配置层先 SET、状态机后装配的路径（SET PERSIST 重启恢复、db.StartCluster
+	// 先于 SetConsensus）由此补应用，避免"设置成功但实际没生效"。
+	// nil = 无挂起值（全关）。受 muConsensus 保护。
+	electionPending *ElectionOptions
 
 	// muCommit 保护 v2.6.0 P2 的提交确认表与本地已应用位点回调，独立成锁，
 	// 避免与 muConsensus / mu2pc / muOwner 形成锁序问题。

@@ -131,6 +131,15 @@ func parseOnOff(v string) (bool, error) {
 	return false, fmt.Errorf("invalid value %q (expected on/off)", v)
 }
 
+// electionCluster 取已装配的集群服务（未启动集群返回 nil）。
+// 这是 P3 开关的"集群是否已装配"判定口径，与 SetCommitQuorum 一致。
+func (d *DB) electionCluster() *cluster.Server {
+	if d == nil {
+		return nil
+	}
+	return d.ClusterSrv
+}
+
 // electionConsensus 取已装配的选举状态机（未装配返回 nil）。
 func (d *DB) electionConsensus() *cluster.ConsensusState {
 	if d == nil || d.ClusterSrv == nil {
@@ -141,9 +150,9 @@ func (d *DB) electionConsensus() *cluster.ConsensusState {
 
 // SetElectionHardening 按开关串装配 P3 选举强化（ha_election_*）。
 //
-// 空串或全关时等价于关闭：只把开关写回状态机并清掉角色外的 P3 副作用
+// 空串或全关时等价于关闭：只把开关写回集群侧并清掉角色外的 P3 副作用
 // （看门狗与回调由调用方负责停止），不要求集群已启动。
-// 至少一个开关打开时要求已启动集群并装配了选举状态机，否则返回明确错误——
+// 至少一个开关打开时要求已启动集群（StartCluster），否则返回明确错误——
 // 不做静默降级，避免"开关开了但没生效"。
 func (d *DB) SetElectionHardening(spec string) error {
 	flags, err := ParseElectionFlags(spec)
@@ -154,30 +163,217 @@ func (d *DB) SetElectionHardening(spec string) error {
 }
 
 // SetElectionFlags 以结构体形式装配开关（测试与程序化调用入口）。
+//
+// 与逐键 SetElectionFlag 的区别：本方法按"整串覆盖"语义执行，调用方未给出的
+// 开关一律视为关闭（对应 ha_election_hardening 这类一次性装配串）。
 func (d *DB) SetElectionFlags(flags ElectionFlags) error {
-	if !flags.Enabled() {
-		// 全关：未装配状态机时直接成功（P1/P2 部署形态本来就可能没有状态机）。
-		if cs := d.electionConsensus(); cs != nil {
-			cs.SetElectionOptions(flags.Options())
-			cs.SetPriority(cluster.PriorityDegraded)
-		}
-		return nil
-	}
-	cs := d.electionConsensus()
-	if cs == nil {
-		return errors.New("db: ha_election_* requires cluster HA configuration with consensus state (start cluster first)")
-	}
-	cs.SetElectionOptions(flags.Options())
-	return nil
+	return d.applyElectionFlags(flags)
 }
 
-// ElectionHardening 返回当前生效的 P3 开关；未装配状态机时返回全关 + false。
+// ElectionHardening 返回选举状态机上的 P3 开关；状态机未装配（P1/P2 形态）时
+// 返回全关 + false。集群已起但状态机缺位时，开关由 cluster.Server 挂起，
+// 需读 ElectionFlagValues 才能看到"配置上已打开"。
 func (d *DB) ElectionHardening() (cluster.ElectionOptions, bool) {
 	cs := d.electionConsensus()
 	if cs == nil {
 		return cluster.DefaultElectionOptions(), false
 	}
 	return cs.ElectionOptions(), true
+}
+
+// electionFlagCanon 把配置键名（含别名）映射为规范名，未识别返回错误。
+func electionFlagCanon(name string) (string, error) {
+	canon, ok := electionFlagAliases[strings.ToLower(strings.TrimSpace(name))]
+	if !ok {
+		return "", fmt.Errorf("%w: %q", errElectionSpecUnknown, name)
+	}
+	return canon, nil
+}
+
+// ElectionFlagValues 返回当前生效的 P3 开关快照。
+// 取值优先级：已装配状态机（以状态机实际选项为准）> db 层记录值 > cluster 侧挂起值 > 全关。
+func (d *DB) ElectionFlagValues() ElectionFlags {
+	if cs := d.electionConsensus(); cs != nil {
+		opts := cs.ElectionOptions()
+		return ElectionFlags{
+			PreVote:         opts.PreVote,
+			Priority:        opts.Priority,
+			LeaseSelfDemote: opts.LeaseSelfDemote,
+			FenceHardening:  opts.FenceHardening,
+		}
+	}
+	d.electionMu.Lock()
+	pending := d.electionPending
+	d.electionMu.Unlock()
+	if pending != nil {
+		return *pending
+	}
+	if srv := d.electionCluster(); srv != nil {
+		if opts, ok := srv.PendingElectionOptions(); ok {
+			return ElectionFlags{
+				PreVote:         opts.PreVote,
+				Priority:        opts.Priority,
+				LeaseSelfDemote: opts.LeaseSelfDemote,
+				FenceHardening:  opts.FenceHardening,
+			}
+		}
+	}
+	return DefaultElectionFlags()
+}
+
+// ElectionFlagEnabled 报告单个 P3 开关当前是否生效（键名支持别名；未识别恒 false）。
+//
+// 供 SQL 层 config spec 的 read 函数回显 SHOW CONFIG 使用。
+func (d *DB) ElectionFlagEnabled(name string) bool {
+	canon, err := electionFlagCanon(name)
+	if err != nil {
+		return false
+	}
+	flags := d.ElectionFlagValues()
+	switch canon {
+	case "prevote":
+		return flags.PreVote
+	case "priority":
+		return flags.Priority
+	case "lease_self_demote":
+		return flags.LeaseSelfDemote
+	case "fence_hardening":
+		return flags.FenceHardening
+	}
+	return false
+}
+
+// SetElectionFlag 单键切换 P3 开关（其余三个键保持现值）。
+//
+// 逐键而非整串切换的原因：SET ha_election_prevote=on 不应把已开启的
+// ha_fence_hardening 连带关掉——一个 config key 只管一件事。
+func (d *DB) SetElectionFlag(name string, on bool) error {
+	canon, err := electionFlagCanon(name)
+	if err != nil {
+		return err
+	}
+	flags := d.ElectionFlagValues()
+	switch canon {
+	case "prevote":
+		flags.PreVote = on
+	case "priority":
+		flags.Priority = on
+	case "lease_self_demote":
+		flags.LeaseSelfDemote = on
+	case "fence_hardening":
+		flags.FenceHardening = on
+	}
+	return d.applyElectionFlags(flags)
+}
+
+// applyElectionFlags 把开关应用到集群侧，并同步看门狗生命周期。
+//
+// 装配判定口径与 ha_commit_quorum 一致：以 ClusterSrv 非 nil 为"集群已装配"。
+// 状态机（cluster.ConsensusState）缺位不算未装配——P3 之前的生产形态本来就没有
+// 状态机，此时开关记录在 db 层并由 cluster.Server 挂起，待 SetConsensus 时补应用，
+// 保证 SET 成功即真正生效、不静默丢弃。
+func (d *DB) applyElectionFlags(flags ElectionFlags) error {
+	srv := d.electionCluster()
+	if srv == nil {
+		d.electionMu.Lock()
+		startup := d.electionStartup
+		if startup || !flags.Enabled() {
+			d.setElectionPendingLocked(flags)
+			d.electionMu.Unlock()
+			return nil
+		}
+		d.electionMu.Unlock()
+		return errors.New("db: ha_election_* requires cluster HA configuration (start cluster first)")
+	}
+	d.electionMu.Lock()
+	d.setElectionPendingLocked(flags)
+	d.electionMu.Unlock()
+	// 下发到 cluster.Server：状态机已装配则立即生效，否则登记挂起值。
+	srv.SetElectionOptions(flags.Options())
+	if cs := srv.Consensus(); cs != nil && !flags.Priority {
+		// 优先级关闭时回降级档，避免残留 data-complete 优先级影响后续裁决。
+		cs.SetPriority(cluster.PriorityDegraded)
+	}
+	d.syncElectionWatchdog(flags.LeaseSelfDemote)
+	return nil
+}
+
+// setElectionPendingLocked 记录最近一次下发的开关（调用方持 electionMu）。
+// 全关时清空，避免残留开启值。
+func (d *DB) setElectionPendingLocked(flags ElectionFlags) {
+	if flags.Enabled() {
+		f := flags
+		d.electionPending = &f
+		return
+	}
+	d.electionPending = nil
+}
+
+// syncElectionWatchdog 按 ha_owner_lease_self_demote 当前值启停租约看门狗。
+//
+// 关闭态不启动任何 goroutine（零行为变化）；重复开启幂等。
+// 状态机缺位时无从谈起租约过期（P1/P2 形态无 lease），不启动看门狗；
+// 开关值仍记录在案，待 SetConsensus 装配后由下次应用生效。
+func (d *DB) syncElectionWatchdog(on bool) {
+	d.electionMu.Lock()
+	stop := d.electionStop
+	d.electionMu.Unlock()
+	if !on {
+		if stop != nil {
+			stop()
+			d.electionMu.Lock()
+			d.electionStop = nil
+			d.electionMu.Unlock()
+		}
+		return
+	}
+	if stop != nil {
+		return
+	}
+	cs := d.electionConsensus()
+	if cs == nil {
+		return
+	}
+	stop = cs.StartLeaseWatchdog(make(chan struct{}))
+	if stop == nil {
+		return
+	}
+	d.electionMu.Lock()
+	d.electionStop = stop
+	d.electionMu.Unlock()
+}
+
+// beginElectionStartup 标记进入启动期配置加载（db.Open 在 LoadPersistedConfig 前调用）。
+func (d *DB) beginElectionStartup() {
+	d.electionMu.Lock()
+	d.electionStartup = true
+	d.electionMu.Unlock()
+}
+
+// endElectionStartup 标记启动期配置加载结束（db.Open 在 LoadPersistedConfig 后调用）。
+func (d *DB) endElectionStartup() {
+	d.electionMu.Lock()
+	d.electionStartup = false
+	d.electionMu.Unlock()
+}
+
+// applyPendingElectionFlags 把启动期挂起的开关补应用到刚装配好的状态机。
+//
+// 由 StartCluster 在 d.ClusterSrv 装配完成后调用：保证 persisted.json 里
+// ha_election_*=on 的节点重启后真实生效（而不是开机即失败或静默降级）。
+func (d *DB) applyPendingElectionFlags() error {
+	d.electionMu.Lock()
+	pending := d.electionPending
+	d.electionMu.Unlock()
+	if pending == nil {
+		return nil
+	}
+	return d.applyElectionFlags(*pending)
+}
+
+// stopElectionWatchdog 停止租约看门狗（Close 调用，幂等）。
+func (d *DB) stopElectionWatchdog() {
+	d.syncElectionWatchdog(false)
 }
 
 // SetNodeDataComplete 声明本节点数据是否已追平（优先级裁决的事实来源）。

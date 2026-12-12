@@ -396,3 +396,39 @@ func TestElectionHardeningWithQuorumIntegration(t *testing.T) {
 		t.Fatalf("当选后应具备写权")
 	}
 }
+
+// TestSetElectionOptionsPendingUntilConsensus 状态机缺位时下发开关不报错，
+// 记为挂起值；SetConsensus 装配后必须补应用，避免"配置层 SET 成功但没生效"。
+func TestSetElectionOptionsPendingUntilConsensus(t *testing.T) {
+	srv := &Server{}
+	if _, ok := srv.PendingElectionOptions(); ok {
+		t.Fatalf("从未下发时不应有挂起值")
+	}
+	off := ElectionOptions{}
+	if srv.SetElectionOptions(off) {
+		t.Fatalf("状态机缺位时 SetElectionOptions 应返回 false")
+	}
+	opts := ElectionOptions{PreVote: true, FenceHardening: true, LeaseSelfDemote: true}
+	if srv.SetElectionOptions(opts) {
+		t.Fatalf("状态机缺位时 SetElectionOptions 应返回 false")
+	}
+	got, ok := srv.PendingElectionOptions()
+	if !ok || !got.PreVote || !got.FenceHardening || !got.LeaseSelfDemote {
+		t.Fatalf("挂起值 = %+v ok=%v, want 三个开关打开", got, ok)
+	}
+
+	cs := newTestState(t, "n1", &memTermStore{})
+	srv.SetConsensus(cs)
+	if o := cs.ElectionOptions(); !o.PreVote || !o.FenceHardening || !o.LeaseSelfDemote {
+		t.Fatalf("SetConsensus 未补应用挂起开关，实际 %+v", o)
+	}
+
+	// 已装配后再下发：直接生效并返回 true。
+	close1 := ElectionOptions{}
+	if !srv.SetElectionOptions(close1) {
+		t.Fatalf("状态机已装配时 SetElectionOptions 应返回 true")
+	}
+	if o := cs.ElectionOptions(); o.PreVote || o.FenceHardening || o.LeaseSelfDemote {
+		t.Fatalf("关闭后状态机应回全关，实际 %+v", o)
+	}
+}

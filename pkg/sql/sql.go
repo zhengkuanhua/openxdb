@@ -164,6 +164,12 @@ func (e *Engine) SetHAConfigSetter(hc HAConfigSetter) { e.ex.SetHAConfigSetter(h
 // SetCommitQuorumSetter 装配多数派提交确认开关控制器（v2.6.0 P2，db.Open 调用，转发至 Executor）。
 func (e *Engine) SetCommitQuorumSetter(cq CommitQuorumSetter) { e.ex.SetCommitQuorumSetter(cq) }
 
+// SetElectionHardeningSetter 装配 P3 选举强化四开关控制器（v2.6.0 P3，
+// db.Open 调用，转发至 Executor；nil = 不启用，SET ha_election_* 返回明确错误）。
+func (e *Engine) SetElectionHardeningSetter(s ElectionHardeningSetter) {
+	e.ex.SetElectionHardeningSetter(s)
+}
+
 // SetCheckpointController 装配 v1.16.0 WAL 自动 checkpoint 控制器
 // （db.Open 调用，转发至 Executor；nil = 不启用，SET wal_* 返回明确错误）。
 func (e *Engine) SetCheckpointController(cc CheckpointSetter) { e.ex.SetCheckpointController(cc) }

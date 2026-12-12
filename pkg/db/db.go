@@ -97,6 +97,17 @@ type DB struct {
 	Cluster    *cluster.Manager // 节点注册表 + 心跳 + 查询转发
 	ClusterSrv *cluster.Server  // 节点链路服务（StartCluster 后非 nil）
 
+	// P3 选举强化开关接线状态（db/ha_election.go）：四个 ha_election_*/ha_owner_*/
+	// ha_fence_* 键都在这里收口。
+	//   - electionPending：启动期（persisted.json 应用阶段）集群尚未装配时挂起的开关，
+	//     StartCluster 装配状态机后补应用，避免"持久化 on 的节点重启打不开"；
+	//   - electionStop：owner lease 看门狗停止函数（ha_owner_lease_self_demote）；
+	//   - electionStartup：启动期配置加载中标志，仅此期间允许挂起而不报错。
+	electionMu      sync.Mutex
+	electionPending *ElectionFlags
+	electionStop    func()
+	electionStartup bool
+
 	// M8 全局时间戳源（Open 创建本地发号器并注入 SQL 引擎；StartCluster
 	// 注入节点服务，作为中心化发号权威服务 TSO_REQ）。
 	TSO tso.Source
@@ -131,9 +142,9 @@ type DB struct {
 	regionCommit   RegionCommitMarks
 	// commitQuorum 多数派提交确认（v2.6.0 P2）运行期状态：开关、组合等待钩子槽位、
 	// 待确认位点表与上报节流。默认零值即"关闭"，不分配资源、不装钩子。
-	commitQuorum commitQuorumState
-	compMu             sync.Mutex
-	epochFilePath      string // EpochMetaFile 持久化路径（Open 时装配）
+	commitQuorum  commitQuorumState
+	compMu        sync.Mutex
+	epochFilePath string // EpochMetaFile 持久化路径（Open 时装配）
 
 	// P9 集群轨归属纪元（cluster term）：NEW-1 / T3 同源收口。
 	// 复制轨靠 masterEpoch 判定陈旧主，纯集群轨（无复制链路）没有升主动作，
@@ -379,14 +390,25 @@ func Open(dir string) (*DB, error) {
 	eng.SetHAConfigSetter(db)
 	// v2.6.0 P2：多数派提交确认开关（ha_commit_quorum）热切换入口。
 	eng.SetCommitQuorumSetter(db)
+	// v2.6.0 P3：选举强化四开关注入入口（ha_election_prevote /
+	// ha_election_priority / ha_owner_lease_self_demote / ha_fence_hardening）。
+	// 集群尚未装配（StartCluster 在 db.Open 之后），故持久化值先由 db 层挂起，
+	// 启动期结束后运行期 SET 走"未装配即明确报错"路径。
+	eng.SetElectionHardeningSetter(db)
 	// P1 HA：装配 clusterEpoch 取号源与 quorum 仲裁器（FailoverDownNode 前置
 	// 多数派确认 + failoverRegion epoch 授权；开关关闭零回归）。
 	eng.SetEpochSource(db)
 	eng.SetQuorumArbiter(db)
-	if err := eng.LoadPersistedConfig(); err != nil {
+	// v2.6.0 P3：进入启动期配置加载阶段——此阶段 persisted.json 里的
+	// ha_election_*/ha_owner_lease_self_demote/ha_fence_hardening 开关允许挂起
+	// （集群由 StartCluster 随后装配，装配后补应用），而不是开机即报错。
+	db.beginElectionStartup()
+	loadErr := eng.LoadPersistedConfig()
+	db.endElectionStartup()
+	if loadErr != nil {
 		_ = tm.Close()
 		_ = st.Close()
-		return nil, fmt.Errorf("db: load persisted config: %w", err)
+		return nil, fmt.Errorf("db: load persisted config: %w", loadErr)
 	}
 	// D4.5 Phase8（NEW-2 v2）：启动期结束——存储句柄、事务管理器、路由与
 	// 持久化 HA 配置均已就绪，打开 B1 栅栏；启动期被挂起的副本补齐请求在此
@@ -496,6 +518,12 @@ func (d *DB) StartCluster(addr string) (string, error) {
 	srv.SetAddr(realAddr)
 	d.Cluster.RegisterSelf(realAddr)
 	d.ClusterSrv = srv
+	// v2.6.0 P3：状态机已装配，把启动期挂起的选举强化开关补应用一次
+	// （persisted.json 里 ha_election_*=on 的节点重启后由此真实生效；
+	// 全关时为空操作，零行为变化）。
+	if err := d.applyPendingElectionFlags(); err != nil {
+		return "", fmt.Errorf("db: apply persisted election hardening: %w", err)
+	}
 	// 心跳：周期 PING 远端节点，超时标记 DOWN（复用 M2 帧协议）。
 	// M6：节点离线后自动触发 region 重指派（SQL 层读 failover 依赖新路由）。
 	d.Cluster.SetOnDown(func(nodeID string) { _, _ = d.SQL.FailoverDownNode(nodeID) })
@@ -937,6 +965,8 @@ func (d *DB) Close() error {
 	}
 	// T3：先停止分区检测循环（避免停止后仍调用 CheckPartitionRecovery），幂等。
 	d.stopPartitionWatch()
+	// v2.6.0 P3：停止 owner lease 看门狗（幂等；未开启时为空操作）。
+	d.stopElectionWatchdog()
 	// B1：停止副本维护循环（避免关闭后仍推送副本），幂等。
 	d.stopReplicaMaintainer()
 	// v2.1.1 D1-R：停止周期 catalog 对齐循环并等待其退出，避免关闭后仍向对端

@@ -150,10 +150,16 @@ func TallyVotes(total int, term uint64, resps []NodeVoteResp) VoteTally {
 //
 // 传 nil 恢复旧行为：协议帧回执 Err，既有路径零回归。
 // 由 db.StartCluster 在 P3 接线时装配；P1 只有单测与工具调用它。
+// 若装配前已通过 SetElectionOptions 下发过 P3 开关（配置层先 SET、状态机后装配），
+// 此处补应用，保证"设置成功即真正生效"，不静默丢弃。
 func (s *Server) SetConsensus(cs *ConsensusState) {
 	s.muConsensus.Lock()
-	defer s.muConsensus.Unlock()
 	s.consensus = cs
+	pending := s.electionPending
+	s.muConsensus.Unlock()
+	if cs != nil && pending != nil {
+		cs.SetElectionOptions(*pending)
+	}
 }
 
 // Consensus 返回已装配的状态机（未装配为 nil）。
@@ -165,15 +171,32 @@ func (s *Server) Consensus() *ConsensusState {
 
 // SetElectionOptions 把 P3 选举强化开关下发给已装配的状态机（装配便利方法）。
 //
-// 未装配状态机时返回 false 且不报错：P1/P2 的部署形态本来就可能没有状态机。
-// 开关默认全关，可在运行期重复调用切换（切回全关即回 P1 语义）。
+// 未装配状态机时返回 false 且不报错：P1/P2 的部署形态本来就可能没有状态机；
+// 开关值会作为挂起值记录，待 SetConsensus 装配时补应用（配置层 SET 不应因
+// 装配顺序而静默失效）。开关默认全关，可在运行期重复调用切换（切回全关即回
+// P1 语义）。
 func (s *Server) SetElectionOptions(o ElectionOptions) bool {
-	cs := s.Consensus()
+	s.muConsensus.Lock()
+	opt := o
+	s.electionPending = &opt
+	cs := s.consensus
+	s.muConsensus.Unlock()
 	if cs == nil {
 		return false
 	}
 	cs.SetElectionOptions(o)
 	return true
+}
+
+// PendingElectionOptions 返回最近一次下发的 P3 开关（状态机缺位时即为挂起值）。
+// 未下发过返回 false——调用方据此区分"全关"与"从未配置"。
+func (s *Server) PendingElectionOptions() (ElectionOptions, bool) {
+	s.muConsensus.Lock()
+	defer s.muConsensus.Unlock()
+	if s.electionPending == nil {
+		return DefaultElectionOptions(), false
+	}
+	return *s.electionPending, true
 }
 
 // writeJSONFrame 序列化并写出一个 JSON 载荷帧（失败静默丢弃，调用方随后断开）。
