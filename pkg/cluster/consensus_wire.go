@@ -53,6 +53,13 @@ type NodeVoteReq struct {
 	LastSeq    uint64 `json:"last_seq,omitempty"`
 	LastTerm   uint64 `json:"last_term,omitempty"`
 	LeaseTTLMs int64  `json:"lease_ttl_ms,omitempty"`
+	// PreVote 标记这是预投票（v2.6.0 P3）：接收侧只读判定，不推进 term、
+	// 不记票、不落盘。复用 51/52 帧，不新增帧号；旧节点忽略该字段后
+	// 会按普通拉票处理（安全方向：预投票本身不改状态）。
+	PreVote bool `json:"prevote,omitempty"`
+	// Priority 候选优先级（v2.6.0 P3）：PriorityDataComplete 优先当选。
+	// 仅在 ha_election_priority 开启时被接收侧用于裁决。
+	Priority uint32 `json:"priority,omitempty"`
 }
 
 // NodeVoteResp 拉票回执载荷。
@@ -61,6 +68,9 @@ type NodeVoteResp struct {
 	Term    uint64 `json:"term,omitempty"`
 	Voter   string `json:"voter,omitempty"`
 	Err     string `json:"err,omitempty"`
+	// PreVote 回执是否为预投票（v2.6.0 P3）：调用方据此区分
+	// "可以进入真投票"与"已拿到票"，避免把预投票计入 TallyVotes。
+	PreVote bool `json:"prevote,omitempty"`
 }
 
 // NodeLeaseRenewReq 租约续约请求载荷。
@@ -151,6 +161,19 @@ func (s *Server) Consensus() *ConsensusState {
 	s.muConsensus.Lock()
 	defer s.muConsensus.Unlock()
 	return s.consensus
+}
+
+// SetElectionOptions 把 P3 选举强化开关下发给已装配的状态机（装配便利方法）。
+//
+// 未装配状态机时返回 false 且不报错：P1/P2 的部署形态本来就可能没有状态机。
+// 开关默认全关，可在运行期重复调用切换（切回全关即回 P1 语义）。
+func (s *Server) SetElectionOptions(o ElectionOptions) bool {
+	cs := s.Consensus()
+	if cs == nil {
+		return false
+	}
+	cs.SetElectionOptions(o)
+	return true
 }
 
 // writeJSONFrame 序列化并写出一个 JSON 载荷帧（失败静默丢弃，调用方随后断开）。

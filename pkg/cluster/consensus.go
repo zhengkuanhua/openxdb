@@ -215,6 +215,23 @@ type ConsensusState struct {
 	grantedUntil time.Time
 	// persistFails 持久化失败累计（观测：落盘异常会让本节点拒绝投票）。
 	persistFails atomic.Int64
+
+	// ---- v2.6.0 P3 选举强化（默认全关，关闭时下列字段不参与任何判定）----
+	// opts 选举强化开关（PreVote / 优先级 / 主动自降级 / fencing 强化）。
+	opts ElectionOptions
+	// priority 本节点优先级（PriorityDataComplete / PriorityDegraded）。
+	priority uint32
+	// leaderUntil 已知 leader 的租约到期时刻（PreVote 抑制用；零值=未知）。
+	// 只是"少发起一轮无谓竞选"的优化，不参与安全性判定。
+	leaderUntil time.Time
+	// fenceEpoch 本节点就任 leader 时签发的 fencing 令牌（等于就任 term）。
+	fenceEpoch uint64
+	// fencedEpoch 本节点已观察到的最高 fencing 水位（单调不减）。
+	fencedEpoch uint64
+	// onDemote 主动降级回调（仅在锁外调用，避免反向占锁）。
+	onDemote func(LeaseExpiryEvent)
+	// onFence fencing 水位推进回调（仅在锁外调用）。
+	onFence func(FenceEvent)
 }
 
 // NewConsensusState 创建状态机并从 store 恢复已落盘的 term/votedFor。
@@ -226,6 +243,9 @@ func NewConsensusState(selfID string, store TermStore) (*ConsensusState, error) 
 		store:    store,
 		now:      time.Now,
 		leaseTTL: DefaultNodeLeaseTTL,
+		// P3：默认全关 + 默认降级优先级（= P1 行为，任何开关都不会被隐式打开）。
+		opts:     DefaultElectionOptions(),
+		priority: PriorityDegraded,
 	}
 	if store != nil {
 		snap, err := store.Load()
@@ -322,6 +342,20 @@ func (cs *ConsensusState) advanceTermLocked(term uint64, leader string) error {
 	cs.role = ConsensusFollower
 	cs.leaseUntil = time.Time{}
 	cs.leader = leader
+	// P3：term 通告不携带 leader 剩余租约，这里按本地 TTL 记一个窗口，
+	// 仅供 PreVote 抑制（已知 leader 大概率仍健康时不发起无谓抢主）。
+	// 该字段不参与任何安全性判定，也不落盘。
+	if leader != "" && leader != cs.selfID {
+		cs.leaderUntil = cs.now().Add(cs.leaseTTL)
+	} else {
+		cs.leaderUntil = time.Time{}
+	}
+	// P3：term 一旦被推进，旧 term 签发的 fencing 令牌立刻作废；
+	// 强化档下同时把栅栏水位抬到新 term（陈旧主即使没收到通告也写不进去）。
+	cs.fenceEpoch = 0
+	if cs.opts.FenceHardening && term > cs.fencedEpoch {
+		cs.fencedEpoch = term
+	}
 	return cs.persistLocked()
 }
 
@@ -348,6 +382,8 @@ func (cs *ConsensusState) StartElection() (NodeVoteReq, error) {
 		LastSeq:    cs.lastSeq,
 		LastTerm:   cs.lastTerm,
 		LeaseTTLMs: cs.leaseTTL.Milliseconds(),
+		// P3：把优先级随拉票请求带出（开关关闭时接收侧不读，行为不变）。
+		Priority: cs.priority,
 	}, nil
 }
 
@@ -357,6 +393,12 @@ func (cs *ConsensusState) StartElection() (NodeVoteReq, error) {
 // → 租约互斥 → 日志新鲜度 → 记票并落盘 → 应答。
 // 任何一步落盘失败都返回 Granted=false：投票记录不可丢。
 func (cs *ConsensusState) HandleVote(req NodeVoteReq) NodeVoteResp {
+	// P3 PreVote：预投票走只读分支，绝不能落到下面的记票/落盘逻辑。
+	// 该分流**不受开关控制**——预投票处理本身不改任何状态，
+	// 无论开关是否打开都安全，且这样单边升级也不会丢票。
+	if req.PreVote {
+		return cs.HandlePreVote(req)
+	}
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 
@@ -392,6 +434,11 @@ func (cs *ConsensusState) HandleVote(req NodeVoteReq) NodeVoteResp {
 		resp.Err = "log behind"
 		return resp
 	}
+	// P3 优先级裁决：低优先级候选拿不到 data-complete 节点的票。
+	if reason := cs.priorityRejectLocked(req); reason != "" {
+		resp.Err = reason
+		return resp
+	}
 	prevVote := cs.votedFor
 	cs.votedFor = req.Candidate
 	if err := cs.persistLocked(); err != nil {
@@ -413,30 +460,43 @@ func (cs *ConsensusState) HandleVote(req NodeVoteReq) NodeVoteResp {
 //
 // 只接受"本节点在本 term 投过其票"的 leader 续约：不接受未参与过的更高
 // term，否则任意节点伪造高 term 就能延长租约、推翻正常 leader。
+//
+// P3 fencing 强化：更高 term 的续约被拒时顺手把本地栅栏水位抬到该 term
+// 并通告上层——陈旧 owner 即便没收到 TermNotify，也不会再被这套续约放行。
 func (cs *ConsensusState) HandleLeaseRenew(req NodeLeaseRenewReq) NodeLeaseResp {
 	cs.mu.Lock()
-	defer cs.mu.Unlock()
 
 	resp := NodeLeaseResp{Term: cs.term}
 	if req.Leader == "" || req.Term == 0 {
 		resp.Err = "bad request"
+		cs.mu.Unlock()
 		return resp
 	}
 	if req.Term < cs.term {
 		resp.Err = "stale term"
+		cs.mu.Unlock()
 		return resp
 	}
 	if req.Term > cs.term {
 		// 更高 term 需要走选举（重新拉票），续约不能推进 term。
+		ev, fire := cs.noteFenceLocked(req.Term, req.Leader)
+		cb := cs.onFence
+		cs.mu.Unlock()
+		if fire && cb != nil {
+			cb(ev)
+		}
 		resp.Err = "unknown term"
 		return resp
 	}
 	if cs.votedFor != req.Leader {
 		resp.Err = "not voted for leader"
+		cs.mu.Unlock()
 		return resp
 	}
-	if cs.grantedTo != "" && cs.grantedTo != req.Leader && cs.now().Before(cs.grantedUntil) {
+	now := cs.now()
+	if cs.grantedTo != "" && cs.grantedTo != req.Leader && now.Before(cs.grantedUntil) {
 		resp.Err = "lease held"
+		cs.mu.Unlock()
 		return resp
 	}
 	ttl := time.Duration(req.LeaseTTLMs) * time.Millisecond
@@ -444,33 +504,67 @@ func (cs *ConsensusState) HandleLeaseRenew(req NodeLeaseRenewReq) NodeLeaseResp 
 		ttl = cs.leaseTTL
 	}
 	cs.grantedTo = req.Leader
-	cs.grantedUntil = cs.now().Add(ttl)
+	cs.grantedUntil = now.Add(ttl)
+	// 续约成功说明 leader 确实还活着：刷新本地"leader 租约有效"知识，
+	// 供 PreVote 抑制使用（本节点就不会在这一窗口内发起无谓竞选）。
+	if req.Leader != cs.selfID {
+		cs.leader = req.Leader
+		cs.leaderUntil = now.Add(ttl)
+	}
 	resp.OK = true
+	cs.mu.Unlock()
 	return resp
 }
 
 // HandleTermNotify 处理 leader 心跳 / term 通告（单向，无回执）。
 // 返回本节点应答的 term：对端 term 落后时据此自降（见 P3 接线）。
+//
+// P3 两处增强（均不改变 P1 语义）：
+//  1. 同 term 通告：记下"leader 租约到期时刻"，供 StartPreVote 抑制无谓竞选；
+//  2. 更高 term 通告：fencing 强化档下推进栅栏水位并通告上层，
+//     即使落盘失败也照样推进（栅栏宁严不松）。
 func (cs *ConsensusState) HandleTermNotify(n NodeTermNotify) uint64 {
 	cs.mu.Lock()
-	defer cs.mu.Unlock()
 	if n.Term == 0 {
-		return cs.term
+		term := cs.term
+		cs.mu.Unlock()
+		return term
 	}
 	if n.Term < cs.term {
-		return cs.term
+		term := cs.term
+		cs.mu.Unlock()
+		return term
 	}
 	if n.Term == cs.term {
 		if n.Leader != "" && n.Leader != cs.selfID && cs.role != ConsensusLeader {
 			cs.leader = n.Leader
+			// 心跳即续租：在 PreVote 眼里"leader 还活着"。
+			cs.leaderUntil = cs.now().Add(cs.leaseTTL)
 		}
-		return cs.term
+		term := cs.term
+		cs.mu.Unlock()
+		return term
 	}
 	// 更高 term：无条件降级（陈旧主自降）。
+	prevFenced := cs.fencedEpoch
 	if err := cs.advanceTermLocked(n.Term, n.Leader); err != nil {
 		log.Printf("cluster: 收到更高 term(%d) 通告但落盘失败（本机 %s）: %v", n.Term, cs.selfID, err)
 	}
-	return cs.term
+	term := cs.term
+	fire := cs.opts.FenceHardening && cs.fencedEpoch > prevFenced
+	ev := FenceEvent{
+		SelfID:       cs.selfID,
+		Term:         cs.term,
+		ObservedTerm: n.Term,
+		Leader:       n.Leader,
+		At:           cs.now(),
+	}
+	cb := cs.onFence
+	cs.mu.Unlock()
+	if fire && cb != nil {
+		cb(ev)
+	}
+	return term
 }
 
 // StepDown 显式降级（供上层在收到更高 term 的 RPC、或运维干预时调用）。
@@ -519,6 +613,12 @@ func (cs *ConsensusState) BecomeLeader(term uint64, ttl time.Duration) error {
 	cs.role = ConsensusLeader
 	cs.leader = cs.selfID
 	cs.leaseUntil = cs.now().Add(ttl)
+	// P3：就任即签发 fencing 令牌（= 就任 term），并把栅栏水位对齐到本 term。
+	cs.fenceEpoch = cs.term
+	cs.leaderUntil = cs.leaseUntil
+	if cs.opts.FenceHardening && cs.term > cs.fencedEpoch {
+		cs.fencedEpoch = cs.term
+	}
 	return nil
 }
 
@@ -527,8 +627,8 @@ func (cs *ConsensusState) BecomeLeader(term uint64, ttl time.Duration) error {
 // （HandleLeaseRenew 那一侧），P3 接线时才把两者绑在一起。
 func (cs *ConsensusState) RenewLease(ttl time.Duration) bool {
 	cs.mu.Lock()
-	defer cs.mu.Unlock()
 	if cs.role != ConsensusLeader {
+		cs.mu.Unlock()
 		return false
 	}
 	if ttl <= 0 {
@@ -537,28 +637,57 @@ func (cs *ConsensusState) RenewLease(ttl time.Duration) bool {
 	now := cs.now()
 	if !cs.leaseUntil.IsZero() && now.After(cs.leaseUntil) {
 		// 租约已过期：不得自行续命，必须先降级再重新竞选。
-		cs.role = ConsensusFollower
-		cs.leaseUntil = time.Time{}
+		ev, cb, fire := cs.demoteForRenewLocked(now)
+		cs.mu.Unlock()
+		if fire {
+			cb(ev)
+		}
 		return false
 	}
 	cs.leaseUntil = now.Add(ttl)
+	cs.mu.Unlock()
 	return true
+}
+
+// demoteForRenewLocked 租约过期时的降级（调用方持锁）。
+//
+// LeaseSelfDemote 开启走 P3 主动降级（清空 fencing 令牌、推进水位并回调），
+// 关闭时退化为 P1 的"只清角色与租约"，保证 off 档零行为变化。
+func (cs *ConsensusState) demoteForRenewLocked(now time.Time) (LeaseExpiryEvent, func(LeaseExpiryEvent), bool) {
+	if !cs.opts.LeaseSelfDemote {
+		cs.role = ConsensusFollower
+		cs.leaseUntil = time.Time{}
+		return LeaseExpiryEvent{}, nil, false
+	}
+	ev := cs.demoteLocked(now)
+	cb := cs.onDemote
+	return ev, cb, cb != nil
 }
 
 // CanWrite 返回本节点当前是否允许以 leader 身份提交写（租约有效且是 leader）。
 // P1 只提供判定接口，**不接入写路径**；P2 的 WaitCommitQuorum 才会消费它。
 func (cs *ConsensusState) CanWrite() bool {
 	cs.mu.Lock()
-	defer cs.mu.Unlock()
 	if cs.role != ConsensusLeader {
+		cs.mu.Unlock()
 		return false
 	}
 	if cs.leaseUntil.IsZero() || !cs.now().Before(cs.leaseUntil) {
 		// 租约过期：立即自降，避免陈旧主继续对外提供服务。
-		cs.role = ConsensusFollower
-		cs.leaseUntil = time.Time{}
+		ev, cb, fire := cs.demoteForRenewLocked(cs.now())
+		cs.mu.Unlock()
+		if fire {
+			cb(ev)
+		}
 		return false
 	}
+	// P3 fencing 强化：已观察到更高 term 时让出写权——栅栏优先于本地租约，
+	// 保证"陈旧 owner 的租约还没到期也不能写"。
+	if cs.opts.FenceHardening && cs.fencedEpoch > cs.term {
+		cs.mu.Unlock()
+		return false
+	}
+	cs.mu.Unlock()
 	return true
 }
 
@@ -596,6 +725,15 @@ type ConsensusObs struct {
 	CanWrite     bool
 	GrantedTo    string
 	GrantedLeft  time.Duration
+	// ---- v2.6.0 P3 观测字段（开关关闭时保持零值，不影响既有断言）----
+	// Priority 本节点优先级（PriorityDataComplete / PriorityDegraded）。
+	Priority uint32
+	// FenceEpoch 本节点当前签发的 fencing 令牌（非 leader 为 0）。
+	FenceEpoch uint64
+	// FencedEpoch 本节点已观察到的最高 fencing 水位。
+	FencedEpoch uint64
+	// Election 当前生效的选举强化开关，便于现场确认"开了哪几个"。
+	Election string
 }
 
 // Observe 返回当前协议状态快照（只读）。
@@ -614,6 +752,10 @@ func (cs *ConsensusState) Observe() ConsensusObs {
 		CommittedSeq: cs.committedSeq,
 		LeaseTTL:     cs.leaseTTL,
 		GrantedTo:    cs.grantedTo,
+		Priority:     cs.priority,
+		FenceEpoch:   cs.fenceEpoch,
+		FencedEpoch:  cs.fencedEpoch,
+		Election:     cs.opts.String(),
 	}
 	if !cs.leaseUntil.IsZero() {
 		obs.LeaseLeft = cs.leaseUntil.Sub(now)
