@@ -737,6 +737,12 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 	if e.mgr == nil {
 		return 0, nil
 	}
+	// v2.6.0 R6（接管标记对账）：原主已回 UP、但重启节点启动即见 UP 从而收不到
+	// DOWN→UP 转换事件时，SourceOwner 接管标记会永久残留并让本地读被
+	// PARTIAL_READ 一直拦截（20261213 真机 E 组）。这里按均衡轮（3s）异步对账，
+	// 冷却窗口内同一原主只补触发一次 HandleNodeUp（内部即回迁 + 权威视图覆盖）。
+	// 异步执行：HandleNodeUp 含路由推送与带睡眠的重试，不能压在本轮均衡里。
+	go e.reconcileTakeoverOwners()
 	var candidates []string
 	for _, n := range e.mgr.ListNodes() {
 		if n.ID == e.selfID {

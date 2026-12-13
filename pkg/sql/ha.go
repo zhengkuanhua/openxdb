@@ -692,6 +692,84 @@ func (e *Executor) HandleNodeUp(nodeID string) (int, error) {
 
 // rejoinOwnedRegions 回迁本机此前从 nodeID 接管（SourceOwner == nodeID）的 region。
 // 返回成功回迁数；任一 region 回迁失败即返回错误，交由 HandleNodeUp 重试。
+// takeoverReconcileInterval 接管标记对账的冷却窗口：同一原主节点在该窗口内
+// 最多被补触发一次 HandleNodeUp（回迁本身幂等，窗口只为避免重复扫描/推送）。
+const takeoverReconcileInterval = 30 * time.Second
+
+// pendingTakeoverOwners 返回本轮需要补触发回迁的 SourceOwner 列表。
+//
+// 语义：region 上挂着 SourceOwner == 原主（非本机）的接管标记，说明本机是该
+// region 的接管副本；若原主此刻已回到集群（未被标记 DOWN），该标记属于"陈旧
+// 欠账"，需要补一次 HandleNodeUp 走回迁 + 权威视图覆盖把它清掉。原主仍 DOWN
+// 时保持标记（此时本地副本确实是降级镜像，读路径照旧拦截）。
+//
+// 返回前即记账冷却时间戳，调用方无需再判断频率；同一原主在窗口内只返回一次。
+func (e *Executor) pendingTakeoverOwners(now time.Time) []string {
+	if e.mgr == nil || e.selfID == "" || e.router == nil {
+		return nil
+	}
+	candidates := make(map[string]struct{})
+	for _, rg := range e.router.AllRegions() {
+		so := rg.SourceOwner
+		if so == "" || so == e.selfID {
+			continue
+		}
+		if e.mgr.IsDown(so) {
+			continue
+		}
+		candidates[so] = struct{}{}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	e.takeoverMu.Lock()
+	defer e.takeoverMu.Unlock()
+	out := make([]string, 0, len(candidates))
+	for so := range candidates {
+		if last, ok := e.takeoverAt[so]; ok && now.Sub(last) < takeoverReconcileInterval {
+			continue
+		}
+		if e.takeoverAt == nil {
+			e.takeoverAt = make(map[string]time.Time, len(candidates))
+		}
+		e.takeoverAt[so] = now
+		out = append(out, so)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// reconcileTakeoverOwners 对账陈旧接管标记（R6）：原主已 UP 但标记还在时，
+// 补触发一次该节点的 UP 处理，让 rejoinOwnedRegions 把 region 回迁并清理标记，
+// 从而恢复本地读。异步执行（HandleNodeUp 内部含睡眠重试），同一时刻只允许
+// 一个对账在跑，重复触发直接返回。
+func (e *Executor) reconcileTakeoverOwners() {
+	if e.mgr == nil || e.selfID == "" {
+		return
+	}
+	e.takeoverMu.Lock()
+	if e.takeoverBusy {
+		e.takeoverMu.Unlock()
+		return
+	}
+	e.takeoverBusy = true
+	e.takeoverMu.Unlock()
+	defer func() {
+		e.takeoverMu.Lock()
+		e.takeoverBusy = false
+		e.takeoverMu.Unlock()
+	}()
+	for _, so := range e.pendingTakeoverOwners(time.Now()) {
+		log.Printf("sql: takeover reconcile: source owner %s is UP but stale takeover marker remains, retrigger node up rejoin", so)
+		n, err := e.HandleNodeUp(so)
+		if err != nil {
+			log.Printf("sql: takeover reconcile: node up %s rejoin failed (left %d region(s) pending): %v", so, n, err)
+			continue
+		}
+		log.Printf("sql: takeover reconcile: node up %s rejoined %d region(s)", so, n)
+	}
+}
+
 func (e *Executor) rejoinOwnedRegions(nodeID string) (int, error) {
 	migrated := 0
 	var firstErr error

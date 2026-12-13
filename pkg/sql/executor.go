@@ -158,6 +158,16 @@ type Executor struct {
 	// db.Open 装配后注入；selfID 供"本节点"归属判断。
 	mgr    *cluster.Manager
 	selfID string
+	// v2.6.0 R6（接管标记对账）：region 上的 SourceOwner 指向的原主已回 UP 时，
+	// 该标记不会被清理——HandleNodeUp 只在 DOWN→UP 转换时回调，而重启节点启动
+	// 时原主已是 UP，永远收不到转换事件，于是 localTakeoverSource 命中，本地读
+	// 被 PARTIAL_READ 长期拦截（20261213 真机 E 组：203 读 region 6449 持续报
+	// takeover on node-c / source owner node-b，三机 UP 也不恢复）。
+	// 这里按周期主动对账：owner 已 UP 且仍有 stale 标记时补一次 HandleNodeUp
+	// （回迁 + 权威视图覆盖），回迁成功后标记自然消失；冷却窗口避免重复触发。
+	takeoverMu   sync.Mutex
+	takeoverAt   map[string]time.Time
+	takeoverBusy bool
 	// v2.1.1 D1-R 周期库目录对齐循环（nil = 未启动/已停止，零回归）。
 	// 由 db.Open 在心跳启动后注入，覆盖"节点短重启未触发 DOWN→UP"的
 	// HandleNodeUp 追赶缺口，详见 catalog_align.go。
