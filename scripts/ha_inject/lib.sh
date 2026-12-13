@@ -1,0 +1,106 @@
+#!/bin/bash
+# OpenXDB 三节点 HA 隔离验收 —— 公共环境与工具函数
+# 用法：source lib.sh
+# 可用环境变量覆盖：NODES / TARGET / SQL_PORT / CLUSTER_PORT / HEARTBEAT_PORT / EXTRA_PORTS
+#                  / SSH_OPTS / DB / TBL / LOGDIR
+
+# ---- 拓扑（默认 2026-12 三机验证场口径）----
+NODES=${NODES:-"192.168.100.201 192.168.100.202 192.168.100.203"}
+TARGET=${TARGET:-192.168.100.202}          # 被隔离节点，默认 node-b
+NODE_A=$(echo "$NODES" | awk '{print $1}')
+NODE_B=$(echo "$NODES" | awk '{print $2}')
+NODE_C=$(echo "$NODES" | awk '{print $3}')
+
+# ---- 隔离端口：少一个都拦不干净 ----
+# 7788 心跳/元数据  7789 复制/路由  7791 集群协议  3307 SQL
+SQL_PORT=${SQL_PORT:-3307}
+CLUSTER_PORT=${CLUSTER_PORT:-7791}
+HEARTBEAT_PORT=${HEARTBEAT_PORT:-7788}
+REPL_PORT=${REPL_PORT:-7789}
+PORTS=${PORTS:-"$HEARTBEAT_PORT $REPL_PORT $CLUSTER_PORT $SQL_PORT"}
+EXTRA_PORTS=${EXTRA_PORTS:-}
+
+SSH_OPTS=${SSH_OPTS:-"-o BatchMode=yes -o ConnectTimeout=6"}
+DB=${DB:-p3ctl}
+TBL=${TBL:-t1}
+LOGDIR=${LOGDIR:-/root}
+SVC=${SVC:-openxdb}
+
+# ---- 时间工具 ----
+now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
+now_hms() { date '+%T'; }
+
+# ---- 各节点 mysql 客户端路径不一致，逐个探测 ----
+mysql_bin_for() {
+  local ip=$1
+  local b
+  b=$(ssh $SSH_OPTS root@"$ip" 'command -v mysql 2>/dev/null || ls /opt/mysql/mysql5.7/bin/mysql /usr/local/bin/mysql /usr/bin/mysql 2>/dev/null | head -1' 2>/dev/null)
+  [ -z "$b" ] && b=/opt/mysql/mysql5.7/bin/mysql
+  echo "$b"
+}
+M_BIN_A=$(mysql_bin_for "$NODE_A")
+M_BIN_B=$(mysql_bin_for "$NODE_B")
+M_BIN_C=$(mysql_bin_for "$NODE_C")
+
+mysql_bin_on() {
+  case "$1" in
+    "$NODE_A") echo "$M_BIN_A" ;;
+    "$NODE_B") echo "$M_BIN_B" ;;
+    "$NODE_C") echo "$M_BIN_C" ;;
+    *) echo /opt/mysql/mysql5.7/bin/mysql ;;
+  esac
+}
+
+# 在本机 node-a 上执行 SQL（默认入口）
+sql() { ssh $SSH_OPTS root@"$NODE_A" "$M_BIN_A -h127.0.0.1 -P$SQL_PORT -uroot -N -e \"$1\"" 2>&1; }
+
+# 在指定节点上执行 SQL（本机 127.0.0.1 入口，绕开网络视图）
+sql_on() {
+  local ip=$1 sqltext=$2 bin
+  bin=$(mysql_bin_on "$ip")
+  ssh $SSH_OPTS root@"$ip" "$bin -h127.0.0.1 -P$SQL_PORT -uroot -N -e \"$sqltext\"" 2>&1
+}
+
+# 统一的串行写（返回耗时 ms 与输出）
+wr() {
+  local tbl=$1 id=$2 s e out
+  s=$(now_ms); out=$(sql "insert into $DB.$tbl(id,v) values($id,'acc');"); e=$(now_ms)
+  echo "WRITE tbl=$tbl id=$id ms=$((e-s)) out=[$out]"
+}
+
+# ---- 隔离规则：双向 DROP，排除 lo，避免把本机回环端口一起拦死 ----
+drop_rules() {
+  local ip=$1 extra=""
+  [ -n "$EXTRA_PORTS" ] && extra=$EXTRA_PORTS
+  ssh $SSH_OPTS root@"$ip" "for p in $PORTS $extra; do \
+      iptables -C INPUT ! -i lo -p tcp --dport \$p -j DROP 2>/dev/null || iptables -I INPUT ! -i lo -p tcp --dport \$p -j DROP; \
+      iptables -C OUTPUT ! -o lo -p tcp --dport \$p -j DROP 2>/dev/null || iptables -I OUTPUT ! -o lo -p tcp --dport \$p -j DROP; \
+    done; iptables -S | grep -c DROP" 2>&1
+}
+
+# 清规则做成多轮删除，保证重复执行/半途失败后仍能回到干净状态
+clear_rules() {
+  local ip=$1 extra=""
+  [ -n "$EXTRA_PORTS" ] && extra=$EXTRA_PORTS
+  ssh $SSH_OPTS root@"$ip" "for i in 1 2 3; do for p in $PORTS $extra; do \
+      iptables -D INPUT ! -i lo -p tcp --dport \$p -j DROP 2>/dev/null; \
+      iptables -D OUTPUT ! -o lo -p tcp --dport \$p -j DROP 2>/dev/null; \
+    done; done; iptables -S | grep -c DROP" 2>&1
+}
+
+# ---- 基线配置读取（验收基线：quorum on + P3 四开关全开）----
+show_baseline_config() {
+  local ip
+  for ip in $NODES; do
+    echo "CONFIG $ip $(sql_on "$ip" "show config;" | grep -E 'ha_quorum_enabled|ha_election_prevote|ha_election_priority|ha_owner_lease_self_demote|ha_fence_hardening' | tr '\n' ' ')"
+  done
+}
+
+# ---- 日志统计（隔离窗口内）----
+log_stats() {
+  local since=$1 ip out
+  for ip in $NODES; do
+    out=$(ssh $SSH_OPTS root@"$ip" "journalctl -u $SVC --since '$since' --no-pager 2>/dev/null | awk '/fast-skipped/{a++} /failover route broadcast degraded/{b++} /PARTIAL_READ/{c++} /not held by candidate/{d++} /owner probe failed/{e++} /addr-mismatch/{f++} END{printf \"fast_skipped=%d degraded=%d partial_read=%d notheld=%d probe_failed=%d addrmismatch=%d\", a+0,b+0,c+0,d+0,e+0,f+0}'" 2>&1)
+    echo "STAT $ip $out"
+  done
+}
