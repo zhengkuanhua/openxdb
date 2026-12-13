@@ -35,7 +35,23 @@ func (e *Executor) partitionWriteFenceOn() bool {
 	if e.haCfg == nil {
 		return false
 	}
-	return e.haCfg.QuorumEnabled()
+	if e.haCfg.QuorumEnabled() {
+		return true
+	}
+	// v2.6.0 R1/R2 收口：fencing 强化开启时同样启用节点级分区拒写。
+	//
+	// 真机缺口（20261213 quorum 隔离复测 D 组）：ha_quorum_enabled=off +
+	// P3 四开关 on 时，少数派的写不会在入口被拦，而是一路走到转发/两阶段
+	// 提交阶段干等复制超时——实测 rc=124、elapsed≈30s 才返回，且返回的是
+	// 超时而不是可识别的拒写错误。fence_hardening 的语义即"宁可立即拒写，
+	// 不可阻塞"，因此这里复用分区心跳快照（O(1)、写路径零 IO）在写入口
+	// 直接拒写，错误统一为 CLUSTER_MINORITY。
+	//
+	// 作用域说明（R2 口径修正）：不把 lease 作用域扩到 region owner——
+	// region owner 与 consensus leader 不是同一角色，套用租约会把"非 leader
+	// 但合法持有 region"的正常写入误拒。分区快照判定按"节点是否仍隶属多数
+	// 派"授权，天然覆盖 region owner 写路径，且与 quorum 轨口径一致。
+	return e.ElectionFlagEnabled("fence_hardening")
 }
 
 // partitionMinoritySnapshot 读集群分区快照（心跳采样口径，写路径零 IO）。
