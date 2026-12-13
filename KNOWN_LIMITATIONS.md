@@ -1,6 +1,8 @@
 # OpenXDB Known Limitations
 
-版本：v2.4.0（2026-12-07）
+版本：v2.6.0-rc.2（2026-12-13）
+
+> 头部口径：本文件随当前待发布快照重标版本号；各条限制内部的历史版本标注（v1.x / v2.x）保持原文，只在已修复或口径变化时于条目内追加现状，未追加现状的条目一律视为**仍有效**。`v2.6.0` 正式版发布前，凡与 `CHANGELOG.md` v2.6.0-rc.2 条目冲突的表述，以 CHANGELOG 与真机报告为准。
 
 > 测试用例 ID 与本文限制条目的对应关系见 **第 7 章「测试用例 ID 映射索引」**：回归套件报出的每条 KNOWN 都能查到它命中的是哪一节限制，便于判断"某条限制是否该改了口径"。
 
@@ -237,9 +239,11 @@
 - **影响**：TSO 节点是写路径的**硬单点**——其不可达即集群写能力整体归零，客户端只在 PREPARE 阶段拿到错误，已建立的连接与已读数据不受影响，现场易表现为"偶发写失败"而非"集群不可写"。读侧的静默降级更危险：部分结果被当作正常结果返回，业务侧无法据返回值判断完整性，聚合、对账、报表类查询会出现无告警的数值塌陷（54 → 14）。该风险与本限制的开关状态无关，`ha_quorum` 默认关闭时同样存在，也不在 quorum 仲裁覆盖范围内。
 - **建议**：生产部署把 TSO 节点与业务查询入口分离监控，对 `tso unavailable` 错误与 TSO 节点存活做独立告警；聚合值明显低于预期时逐节点直连比对 `SELECT COUNT(*)` 做人工校验，不要直接采信单条聚合结果；涉及账务、库存等不可静默丢数的场景，在应用侧增加"总量交叉校验"兜底。**根治方案状态（2026-12-07 口径更正）**：原定作为 v2.1.0 上线门槛交付的 NEW-5 / NEW-6 根治项**未在 v2.1.0 ~ v2.4.0 落地**，`docs/DEV_PLAN_v2.1.0.md` 仅作历史规划参照，不再代表现行排期。现行排期为 v2.4.0 计划线 **W18-1**（NEW-5：租约兜底 + 失效切换，消除写路径硬单点；号段低水位预取已于 v1.21.0 落地）、**W18-2**（NEW-6：部分读由静默返回改为显式报错，补错误码与文档）与 **W18-3** 三节点真机复核 TSO 切换窗口行为，详见 `DEV_PLAN_v2.4.0_W16_W19.md`。
 
-**W18-2 已在 v2.5.0 开发线落地（2026-12-07，改动位于本地工作区，未提交）**：集群读路径统一经 `pkg/sql/partial_read.go` 的 `partialReadGuard` 判定，覆盖逐区间扫描（`scanMergedCluster`）、跨区区间聚合（`scanMergedClusterAgg`）、TOP/LIMIT 与索引序快速路径（`orderlimit.go`）、单点读（`getKVClusterMode`）、批量点查（`mgetKVCluster`）与归属解析（`resolveOwnerForRead`）。判定条件为「该 region 归属本机，且 `RegionInfo.SourceOwner` 指向 failover 前的原主节点」，即本机持有的是降级接管副本；命中时默认（`allow_partial_read=off`）返回错误码 **`PARTIAL_READ`**，错误文案携带 region ID、原主节点与 `allow_partial_read=on` 提示，不再静默返回局部结果。`COUNT(*)` 快速路径（`tryCountFastPath`）在存在远端归属 region 或本机接管副本时整体回退慢路径，由同一条闸门统一裁决，避免绕过判定直接累加本地分片。显式设置 `allow_partial_read=on` 可退回 v2.1.0 ~ v2.4.0 旧行为（stderr WARN + 只读本地副本）。路由视图自愈写入的 `SourceOwner`（`route-view-heal`）属归属改写审计来源，不代表降级接管，不触发该错误。回归用例见 `pkg/sql/v250_w18_2_partial_read_test.go`。
+**W18-2 已落地并入库（v2.5.0 开发线 2026-12-07 首版；v2.6.0-rc.2 随 R1/R2/R5/R6 修复一并推送双远端）**：集群读路径统一经 `pkg/sql/partial_read.go` 的 `partialReadGuard` 判定，覆盖逐区间扫描（`scanMergedCluster`）、跨区区间聚合（`scanMergedClusterAgg`）、TOP/LIMIT 与索引序快速路径（`orderlimit.go`）、单点读（`getKVClusterMode`）、批量点查（`mgetKVCluster`）与归属解析（`resolveOwnerForRead`）。判定条件为「该 region 归属本机，且 `RegionInfo.SourceOwner` 指向 failover 前的原主节点」，即本机持有的是降级接管副本；命中时默认（`allow_partial_read=off`）返回错误码 **`PARTIAL_READ`**，错误文案携带 region ID、原主节点与 `allow_partial_read=on` 提示，不再静默返回局部结果。`COUNT(*)` 快速路径（`tryCountFastPath`）在存在远端归属 region 或本机接管副本时整体回退慢路径，由同一条闸门统一裁决，避免绕过判定直接累加本地分片。显式设置 `allow_partial_read=on` 可退回 v2.1.0 ~ v2.4.0 旧行为（stderr WARN + 只读本地副本）。路由视图自愈写入的 `SourceOwner`（`route-view-heal`）属归属改写审计来源，不代表降级接管，不触发该错误。回归用例见 `pkg/sql/v250_w18_2_partial_read_test.go`。
 
 **W18-1 / W18-3 仍未落地**：TSO 号段硬单点与真机切换窗口行为未复核，上述建议中与写入失败、TSO 节点存活相关部分继续有效。
+
+**v2.6.0-rc.2 状态追加（2026-12-13，三机真机复测）**：NEW-6 的显式报错链路在真机上生效且可观测——R5（提交 `1a84408`）修正"自持接管标记（`SourceOwner == selfID`）被误判为降级接管"造成的 `PARTIAL_READ` 假阳性，路由自愈同步清理该错记；R6 / R6-fix（提交 `2569950` / `5f4ecdf`）补齐接管标记对账，原主回到 `UP` 后补触发回迁，消除"重启节点收不到 `UP` 转换、`PARTIAL_READ` 长期残留"。四端口（`7788/7789/7791/3307`）完整隔离 node-b 复测：隔离期与恢复后 `PARTIAL_READ` 计数均为 **0**，恢复后三机 `count(*)/max(id)` 一致、已确认事务无回滚。**W18-1（TSO 号段硬单点）与 W18-3（切换窗口）状态不变，仍属未落地项**，本节前述与写入失败、TSO 节点存活相关的建议继续有效。一键复跑入口见 [`scripts/ha_inject/README.md`](scripts/ha_inject/README.md)。
 
 ### 3.8 手动 `BALANCE` 在存在跨节点隐式 region 时报 `region not local`（v2.0.6 复现，已在 v2.0.7 修复）
 
