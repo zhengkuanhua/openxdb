@@ -714,6 +714,16 @@ func (e *Executor) pendingTakeoverOwners(now time.Time) []string {
 		if so == "" || so == e.selfID {
 			continue
 		}
+		// routeViewHealSource 只是路由自愈写入的"来源标记"哨兵，不是节点 ID；
+		// 未注册的 ID 同理无法触发节点 UP 处理，两者都必须跳过（真机
+		// 20261213 部署 R6 首轮即命中 route-view-heal 伪原主并报
+		// "node not registered"）。
+		if so == routeViewHealSource {
+			continue
+		}
+		if _, ok := e.mgr.GetNode(so); !ok {
+			continue
+		}
 		if e.mgr.IsDown(so) {
 			continue
 		}

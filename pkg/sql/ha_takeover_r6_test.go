@@ -83,3 +83,21 @@ func TestR6PendingTakeoverOwnersSkipsDownOwner(t *testing.T) {
 	// 对端不可达时读闸门仍按降级副本拒绝（R5/R2 语义零回归）。
 	asPartialReadError(t, e.partialReadGuard(2, false, "test"))
 }
+
+// TestR6PendingTakeoverOwnersSkipsSyntheticOwner 路由自愈哨兵（route-view-heal）
+// 与未注册 ID 都不是节点，不得作为原主触发 HandleNodeUp（真机 R6 首轮即命中
+// 该哨兵并报 "node not registered: route-view-heal"）。
+func TestR6PendingTakeoverOwnersSkipsSyntheticOwner(t *testing.T) {
+	e := newR6Executor(t, true)
+	rg4 := regionOf(4, "node-a", 2)
+	rg4.TableID = 4
+	rg4.SourceOwner = routeViewHealSource
+	rg5 := regionOf(5, "node-a", 2)
+	rg5.TableID = 5
+	rg5.SourceOwner = "node-x" // 未注册节点
+	e.router.SetRegions(1, []sharding.RegionInfo{rg4, rg5})
+
+	if got := e.pendingTakeoverOwners(time.Now()); len(got) != 0 {
+		t.Fatalf("pendingTakeoverOwners with synthetic/unknown owners = %v, want empty", got)
+	}
+}
