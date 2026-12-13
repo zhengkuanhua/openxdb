@@ -104,3 +104,32 @@ log_stats() {
     echo "STAT $ip $out"
   done
 }
+
+# ---- 验收基线 profile 检查 ----
+# 基线口径：ha_quorum_enabled=on 且 P3 四开关全开（prevote/priority/self_demote/fence_hardening）
+#   PROFILE=baseline 时任一键不为 on 即返回 1（判 FAIL）
+#   PROFILE=auto（默认）只告警不改判，便于在 quorum off 等历史口径下先看数据
+check_profile() {
+  local want=${PROFILE:-auto} ip cfg v bad=0 k
+  for ip in $NODES; do
+    cfg=$(sql_on "$ip" "show config;" 2>/dev/null)
+    for k in ha_quorum_enabled ha_election_prevote ha_election_priority \
+             ha_owner_lease_self_demote ha_fence_hardening; do
+      v=$(printf '%s\n' "$cfg" | awk -v k="$k" '$1==k {print $2; exit}')
+      if [ "$v" != "on" ]; then
+        echo "PROFILE_MISS $ip $k=${v:-<absent>}"
+        bad=$((bad + 1))
+      fi
+    done
+  done
+  if [ "$bad" -eq 0 ]; then
+    echo "PROFILE_OK baseline: quorum on + P3 four flags on (all nodes)"
+    return 0
+  fi
+  if [ "$want" = "baseline" ]; then
+    echo "PROFILE_FAIL $bad key(s) not on; PROFILE=baseline requires quorum on + P3 four flags on"
+    return 1
+  fi
+  echo "PROFILE_WARN $bad key(s) not on; running under non-baseline profile (set PROFILE=baseline to enforce)"
+  return 0
+}

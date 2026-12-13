@@ -3,6 +3,7 @@
 #   ./acceptance.sh                 # 默认：隔离 node-b(202)，全端口
 #   TARGET=192.168.100.203 ./acceptance.sh
 #   SETTLE=120 ./acceptance.sh      # 延长恢复观察期
+#   PROFILE=baseline ./acceptance.sh # 严格校验基线配置：quorum on + P3 四开关全开
 # 判据（全部满足才 exit 0）：
 #   1) 隔离期多数派写不阻塞      —— 单条写耗时 < 2000ms
 #   2) 少数派写快速失败          —— 耗时 < 1000ms 且错误码含 CLUSTER_MINORITY
@@ -38,6 +39,8 @@ echo "== ENV nodes=[$NODES] target=$TARGET ports=[$PORTS $EXTRA_PORTS] settle=${
 echo "== CLIENT a=$M_BIN_A b=$M_BIN_B c=$M_BIN_C"
 echo "== BASELINE CONFIG"
 show_baseline_config
+echo "== PROFILE CHECK (PROFILE=${PROFILE:-auto})"
+if ! check_profile; then fail "基线配置不符合 PROFILE=baseline 口径"; fi
 
 echo "== PRE $(now_hms)"
 sql "select count(*),max(id) from $DB.$TBL;"

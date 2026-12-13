@@ -46,6 +46,9 @@ iptables -I OUTPUT ! -o lo -p tcp --dport <port> -j DROP
 # 换目标 / 延长恢复观察
 TARGET=192.168.100.203 SETTLE=120 ./acceptance.sh
 
+# 严格校验基线配置（不满足 quorum on + P3 四开即判 FAIL）
+PROFILE=baseline ./acceptance.sh
+
 # 只做单步
 ./isolation.sh isolate 192.168.100.202
 ./isolation.sh status  192.168.100.202
@@ -77,6 +80,11 @@ TARGET=192.168.100.203 SETTLE=120 ./acceptance.sh
 
 脚本只读取并打印 `show config`（`show_baseline_config`），不自动改配置——改配置属人工受控动作。
 
+`acceptance.sh` 内置 `check_profile`（`lib.sh`）：
+
+- `PROFILE=baseline`：任一键不为 `on` 即输出 `PROFILE_MISS` 并判 FAIL，防止在 `quorum_off` 现场误当基线验收；
+- `PROFILE=auto`（默认，即不设该变量）：只输出 `PROFILE_WARN` 与缺失键，不改判，便于先采集数据。
+
 ## 6. 2026-12-13 实测基线（R7-4 vs R7-3 对照，隔离 node-b 全端口）
 
 | 指标 | R7-4（`2850caa`，sha `3dfc562f…`） | R7-3 基线（sha `d0900289…` 系） |
@@ -90,6 +98,29 @@ TARGET=192.168.100.203 SETTLE=120 ./acceptance.sh
 | 恢复后三机 | `count=39 max=7032` 一致 | — |
 
 超过上述量级（多数派写 > 2s、少数派写 > 1s、出现 `PARTIAL_READ` 或 `addr-mismatch`）即视为回归，先收集 `journalctl -u openxdb --since <隔离时刻>` 再判定。
+
+### 6.1 2026-12-13 22:05 / 22:08 复跑（`quorum_off` 现场，脚本固化后首次复跑）
+
+三机运行版本串 `8.0.36-OpenXDB v2.6.0-rc.1`，基线表 `p3ctl.t1`。两次均为 `ha_quorum_enabled off` + P3 四开关全开，`PROFILE=auto`：
+
+| 指标 | 第一次（22:05） | 第二次（22:08） | 判据结果 |
+| --- | --- | --- | --- |
+| 多数派写（T0，5 条） | 395 / 386 / 3347 / 389 / 388 ms | 全部 < 2000ms | 有 ≥2s 尖峰，阈值内但需关注 |
+| 多数派写（T20，2 条） | 3404 / 491 ms | — | 同上 |
+| 少数派写 | 23791ms（`CLUSTER_MINORITY`） | 6292ms（`CLUSTER_MINORITY`） | **FAIL**（阈值 1000ms） |
+| 三机 `count/max` 一致 | `54 / 9001` | `61 / 9412` | PASS |
+| 多数派 id 三机可见 | 7/7 | 7/7 | PASS |
+| 少数派 id 未落库 | 0 | 0 | PASS |
+| `PARTIAL_READ` | 0 | 0 | PASS |
+| `addr-mismatch` | 0 | 0 | PASS |
+| `notheld` | 52 / 16 / 52 | — | 遗留项，见 §7 |
+| 残留 DROP 规则 | 0 | 0 | PASS |
+
+结论与待办：
+
+- 脚本本身可一键复跑、`trap` 清理正常、判据落点准确；两次 `ACCEPTANCE FAIL` 均由**少数派写耗时**一项触发。
+- 少数派写已是**正确语义**（快速返回 `CLUSTER_MINORITY`，未产生幻影写），但延迟为秒级（6.3s / 23.8s），与 §6 的 R7-4 的 216ms 不在同一量级，**暂不能认定为 R7-4 回归**：本次是 `quorum_off` 现场，写权判定路径与 R7-4 对照实验时的配置口径不同，需切 `PROFILE=baseline`（quorum on + P3 四开）复跑后再定性。
+- 若 `baseline` 复跑仍为秒级，则归入 R7-5：把少数派本地写的 `CLUSTER_MINORITY` 快判前置到 lease/quorum 等待之前。
 
 ## 7. 已知遗留（不属本脚本范围）
 
