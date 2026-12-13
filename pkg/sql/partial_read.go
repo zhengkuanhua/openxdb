@@ -38,6 +38,17 @@ func (e *Executor) localTakeoverSource(rid storage.ID) (string, bool) {
 	if rg.SourceOwner == routeViewHealSource {
 		return "", false
 	}
+	// v2.6.0 R5：SourceOwner 指向本机自身时不是"降级接管"。
+	// 真机 20261213 E 组复现：节点自身处于少数派期间，本机把 region 记为
+	// SourceOwner == selfID（接管来源错记为自身），节点恢复 UP 后既不会有
+	// HandleNodeUp(self) 回调（该函数入口对 selfID 直接返回）来清空该标记，
+	// 也不会被对端回迁覆盖，于是本机对该 region 永久返回 PARTIAL_READ
+	// （集群 alive_nodes=3、down=- 仍不可读）。本机就是数据原始持有者，
+	// 不存在"降级镜像"语义，直接按普通本地 region 放行；
+	// 残留标记由路由视图收敛/回迁流程清理，不影响读正确性。
+	if rg.SourceOwner == e.selfID {
+		return "", false
+	}
 	return rg.SourceOwner, true
 }
 
@@ -82,4 +93,3 @@ func (e *Executor) countFastPathNeedsFallback(meta *TableMeta) bool {
 	}
 	return false
 }
-

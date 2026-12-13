@@ -1171,6 +1171,11 @@ func (e *Executor) persistRegions() error {
 	if err != nil {
 		return err
 	}
+	// 未装配事务管理器（引擎/测试桩）时无落盘载体，跳过写盘；
+	// 生产路径恒有 tm，此保护只用于避免非完整装配下的空指针。
+	if e.tm == nil {
+		return nil
+	}
 	tx, err := e.tm.Begin()
 	if err != nil {
 		return err

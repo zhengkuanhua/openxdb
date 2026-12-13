@@ -265,9 +265,15 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 	if e.mgr == nil || e.router == nil || e.selfID == "" {
 		return 0
 	}
+	// v2.6.0 R5：先清理"接管来源指向本机自身"的残留标记（不依赖存活对端）。
+	// 少数派期间本机可能把 region 记为 SourceOwner == selfID；此类标记既不会由
+	// HandleNodeUp(selfID) 清理（该入口对 selfID 直接返回），也不会被对端回迁覆盖，
+	// 使本机对该 region 永久返回 PARTIAL_READ（真机 20261213 E 组：alive_nodes=3、
+	// down=- 仍不可读）。本机即原始持有者，标记无语义，直接清除。
+	cleared := e.clearSelfSourceOwner()
 	peers := e.livePeerIDs()
 	if len(peers) == 0 {
-		return 0
+		return cleared
 	}
 	self := make(map[storage.ID]sharding.RegionInfo)
 	// 改写前 Node=="" 的条目单独留档：自愈要把"对端一致指向本机"的空归属补记落盘
@@ -282,7 +288,7 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 		self[rg.RegionID] = rg
 	}
 	if len(self) == 0 {
-		return 0
+		return cleared
 	}
 	var peerViews []map[storage.ID]sharding.RegionInfo
 	for _, id := range peers {
@@ -302,7 +308,7 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 		peerViews = append(peerViews, m)
 	}
 	if len(peerViews) == 0 {
-		return 0
+		return cleared
 	}
 	changes := reconcileRouteViewOwners(self, peerViews)
 	// 缺省归属的条目不得走 reconcile 的多数票改写：self 已把 Node=="" 预填成 selfID，
@@ -343,7 +349,41 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 			log.Printf("sql: route view heal(%s): persist %d rewritten owner(s) failed: %v", reason, healed, err)
 		}
 	}
-	return healed
+	return healed + cleared
+}
+
+// clearSelfSourceOwner 清除 SourceOwner 指向本机自身的残留接管标记（v2.6.0 R5）。
+//
+// 语义边界：只清"本机自持、却把自己记为接管来源"的错记条目；对端 failover 接管
+// 条目（SourceOwner 为对端 ID）一律不动，它们由 HandleNodeUp -> rejoinOwnedRegions
+// 回迁清理。归属与 owner 纪元保持不变（epoch 传当前值，幂等，不推进纪元），
+// 因此本函数只影响 PARTIAL_READ 判定，不影响路由收敛与数据搬迁。
+func (e *Executor) clearSelfSourceOwner() int {
+	if e.router == nil || e.selfID == "" {
+		return 0
+	}
+	cleared := 0
+	for _, rg := range e.router.AllRegions() {
+		if rg.SourceOwner != e.selfID {
+			continue
+		}
+		node := rg.Node
+		if node == "" {
+			node = e.selfID
+		}
+		if err := e.router.SetRegionNodeEpochSource(rg.RegionID, node, rg.RegionEpoch, ""); err != nil {
+			log.Printf("sql: route view heal: rid=%d clear self takeover marker failed: %v", rg.RegionID, err)
+			continue
+		}
+		cleared++
+		log.Printf("sql: route view heal: rid=%d cleared self takeover marker (source_owner=%s)", rg.RegionID, e.selfID)
+	}
+	if cleared > 0 {
+		if err := e.persistRegions(); err != nil {
+			log.Printf("sql: route view heal: persist %d cleared self takeover marker(s) failed: %v", cleared, err)
+		}
+	}
+	return cleared
 }
 
 // maybeHealRouteView 按 routeViewHealInterval 节流的视图自愈（收敛态下的兜底）。
