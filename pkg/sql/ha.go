@@ -881,7 +881,10 @@ func (e *Executor) routeOnlyRejoin(rg sharding.RegionInfo, rejoinID string) erro
 // 携带 clusterEpoch + regionEpoch，接收端 checkRegionPushEpoch 校验通过才装载。
 // 目标节点未就绪/不可达时返回错误，由调用方决定跳过。
 func (e *Executor) PushRegionEpochTo(target string, rg sharding.RegionInfo, rows []storage.KVPair, srcID string) error {
-	if e.mgr == nil {
+	if e.mgr == nil || e.epochSrc == nil {
+		// mgr 为空：单机/测试桩无可推送通道；epochSrc 为空：无纪元源，无法生成
+		// 合法 regionEpoch/clusterEpoch，推过去也会被接收端 checkRegionPushEpoch 拒绝。
+		// 两者都按"目标维度不可用"跳过，与 R5 persistRegions 的 tm==nil 保护同款口径。
 		return nil
 	}
 	regionEpoch := e.nextRegionEpoch(rg.RegionID, e.epochSrc.AcquireEpoch())

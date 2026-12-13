@@ -743,6 +743,20 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 	// 冷却窗口内同一原主只补触发一次 HandleNodeUp（内部即回迁 + 权威视图覆盖）。
 	// 异步执行：HandleNodeUp 含路由推送与带睡眠的重试，不能压在本轮均衡里。
 	go e.reconcileTakeoverOwners()
+	// v2.6.0 R7-1（孤儿 region 归属自愈）：failover/迁移把 owner 置空后，该 region
+	// 会从权威视图消失、数据却仍在持有者本地；p1Epoch 里的高 ownership epoch 快照
+	// 使 regionOwnerFence 判定"本地视图陈旧"并永久拒写（20261213 真机 t1 不可写：
+	// reassigned to unknown ... local route view epoch ... is stale），而权威广播又把
+	// owner 补记成本机 → 对端转发过来的写也被本机拒掉。这里按均衡轮把"本机物理持有
+	// 的孤儿"补记落盘（owner=本机、纪元推进到当前集群纪元），并异步重推权威视图，
+	// 使本地 router 与广播视图同源、fence 判定可收敛。
+	if n := e.healOrphanRegionOwners("balance-round"); n > 0 {
+		go func() {
+			if _, err := e.broadcastAuthoritativeRouteView("orphan-adopt"); err != nil {
+				log.Printf("sql: orphan region adopt: authoritative broadcast failed: %v", err)
+			}
+		}()
+	}
 	var candidates []string
 	for _, n := range e.mgr.ListNodes() {
 		if n.ID == e.selfID {
