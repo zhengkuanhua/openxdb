@@ -243,6 +243,15 @@ func (d *DB) ElectionFlagEnabled(name string) bool {
 	return false
 }
 
+// FenceHardeningEnabled 返回 ha_fence_hardening 的生效值（v2.6.0 R2）。
+//
+// 与 ElectionFlagEnabled("ha_fence_hardening") 的区别：本方法只读原子快照，
+// 不查状态机、不取锁，供 SQL 层写热路径（clusterFenceEnabled /
+// partitionWriteFenceOn）作为配置真值兜底；两者取或，任一为真即生效。
+func (d *DB) FenceHardeningEnabled() bool {
+	return d.electionFenceHardening.Load()
+}
+
 // SetElectionFlag 单键切换 P3 开关（其余三个键保持现值）。
 //
 // 逐键而非整串切换的原因：SET ha_election_prevote=on 不应把已开启的
@@ -273,6 +282,10 @@ func (d *DB) SetElectionFlag(name string, on bool) error {
 // 状态机，此时开关记录在 db 层并由 cluster.Server 挂起，待 SetConsensus 时补应用，
 // 保证 SET 成功即真正生效、不静默丢弃。
 func (d *DB) applyElectionFlags(flags ElectionFlags) error {
+	// v2.6.0 R2：不论集群是否已装配，先把 ha_fence_hardening 的生效值落到
+	// 原子快照。SQL 写入口据此在 ha_quorum_enabled=off 时也能快速拒写，
+	// 不依赖 ElectionFlagSetter 的装配分支是否走过。
+	d.electionFenceHardening.Store(flags.FenceHardening)
 	srv := d.electionCluster()
 	if srv == nil {
 		d.electionMu.Lock()

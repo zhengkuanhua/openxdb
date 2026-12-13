@@ -51,7 +51,7 @@ func (e *Executor) partitionWriteFenceOn() bool {
 	// region owner 与 consensus leader 不是同一角色，套用租约会把"非 leader
 	// 但合法持有 region"的正常写入误拒。分区快照判定按"节点是否仍隶属多数
 	// 派"授权，天然覆盖 region owner 写路径，且与 quorum 轨口径一致。
-	return e.ElectionFlagEnabled("fence_hardening")
+	return e.fenceHardeningOn()
 }
 
 // partitionMinoritySnapshot 读集群分区快照（心跳采样口径，写路径零 IO）。

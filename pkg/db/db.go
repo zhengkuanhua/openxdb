@@ -107,6 +107,13 @@ type DB struct {
 	electionPending *ElectionFlags
 	electionStop    func()
 	electionStartup bool
+	// electionFenceHardening ha_fence_hardening 的生效值快照（v2.6.0 R2）。
+	//
+	// 单独存一份原子值而不是每次都回查状态机的挂起/已应用选项：SQL 写入口
+	// 每语句都要判定该开关（clusterFenceEnabled / partitionWriteFenceOn），
+	// 必须零锁零 IO；同时给 SQL 层提供"配置 on ⇒ 写入口生效"的兜底真值，
+	// 不依赖 ElectionFlagSetter 是否已装配。
+	electionFenceHardening atomic.Bool
 
 	// M8 全局时间戳源（Open 创建本地发号器并注入 SQL 引擎；StartCluster
 	// 注入节点服务，作为中心化发号权威服务 TSO_REQ）。
@@ -607,8 +614,11 @@ func (d *DB) startPartitionWatch() {
 			case <-stop:
 				return
 			case <-t.C:
-				if d.Cluster == nil || !d.QuorumEnabled() {
-					continue // quorum 关闭：集群轨写 fencing 未启用，零开销空转
+				// v2.6.0 R2：ha_fence_hardening 开启时同样必须持续采样——写入口
+				// 的分区拒写读的就是本循环刷新的快照，不采样就只能靠写路径
+				// stale-while-refresh 兜底，隔离初期会短暂沿用"多数派"旧快照而放行。
+				if d.Cluster == nil || (!d.QuorumEnabled() && !d.FenceHardeningEnabled()) {
+					continue // 集群轨写 fencing 未启用：零开销空转
 				}
 				d.Cluster.CheckPartitionRecovery()
 			}

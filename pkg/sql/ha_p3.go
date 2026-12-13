@@ -44,13 +44,21 @@ const p3FenceTTL = 300 * time.Millisecond
 const p3FencedPrefix = "cluster track write fenced"
 
 // clusterFenceEnabled 判定集群轨写 fencing 是否生效：需 epoch 授权装配
-// （p1Enabled：取号源 + 仲裁器 + 开关）且 quorum 仲裁开关开启。
+// （p1Enabled：取号源 + 仲裁器 + 开关），且满足下面任一条件：
+//   - quorum 仲裁开关开启（原口径，零回归）；
+//   - fencing 强化开关开启（v2.6.0 R2：ha_quorum_enabled=off 时也要在写入口
+//     按分区心跳快照快速拒写，不得把少数派写放到 2PC/复制阶段干等超时）。
+//
 // 任一不满足 → 不拦截（默认配置零回归）。
 func (e *Executor) clusterFenceEnabled() bool {
-	if e.quorumArb == nil {
+	hardening := e.fenceHardeningOn()
+	if e.quorumArb == nil && !hardening {
 		return false
 	}
-	if e.haCfg == nil || !e.haCfg.QuorumEnabled() {
+	if e.haCfg == nil {
+		return false
+	}
+	if !e.haCfg.QuorumEnabled() && !hardening {
 		return false
 	}
 	return e.p1Enabled()
@@ -115,8 +123,12 @@ func (e *Executor) clusterFenceCheck() error {
 	e.p3Mu.Lock()
 	e.p3Fenced++
 	e.p3Mu.Unlock()
-	return &SQLError{Msg: p3FencedPrefix + ": minority partition, write requires majority (N/2+1) authorization; " +
-		"this node lost region ownership quorum, wait for partition recovery and route convergence"}
+	// v2.6.0 R3：补错误码——语句级拒写与写批次入口（partitionMinorityWriteAuth）
+	// 必须给出同一个可识别码 CLUSTER_MINORITY，客户端才能把"少数派拒写"与
+	// "复制/网络超时"区分开（旧实现只有消息前缀，code 为空）。
+	return &SQLError{Code: ErrCodeClusterMinority,
+		Msg: p3FencedPrefix + ": minority partition, write requires majority (N/2+1) authorization; " +
+			"this node lost region ownership quorum, wait for partition recovery and route convergence"}
 }
 
 // regionOwnerFence region 级写入授权校验：本机 epoch 快照记录该 region 已被

@@ -48,6 +48,32 @@ type HAConfigSetter interface {
 	QuorumEnabled() bool
 }
 
+// fenceHardeningConfig 可选能力（v2.6.0 R2）：读取 ha_fence_hardening 配置真值。
+//
+// 为什么单独开可选接口而不并进 HAConfigSetter：P3 开关的权威来源是
+// ElectionFlagSetter（db.DB.ElectionFlagEnabled），但该 setter 只在 db.Open 的
+// 特定装配分支注入；真机复测（20261213 R1/R2 E 组）暴露了 ha_quorum_enabled=off
+// 时写入口仍不拒写，根因即"开关配置已持久化为 on，但 SQL 侧读不到生效值"。
+// 这里以可选接口（类型断言）兜底读取配置真值，不破坏既有 HAConfigSetter
+// 实现与测试桩的签名，同时让"配置 on ⇒ 写入口生效"成为硬保证。
+type fenceHardeningConfig interface {
+	FenceHardeningEnabled() bool
+}
+
+// fenceHardeningOn 判定 fencing 强化是否生效（两路取或：先读选举开关装配值，
+// 再回退配置真值）。任一路为真即视为开启。
+func (e *Executor) fenceHardeningOn() bool {
+	// 键名两种写法都要认：P3 代码内统一用短键 fence_hardening，SQL/config
+	// 面向用户的键是 ha_fence_hardening，装配层未做归一化时不能只认一个。
+	if e.ElectionFlagEnabled("fence_hardening") || e.ElectionFlagEnabled("ha_fence_hardening") {
+		return true
+	}
+	if fh, ok := e.haCfg.(fenceHardeningConfig); ok {
+		return fh.FenceHardeningEnabled()
+	}
+	return false
+}
+
 // SetWriteFence 装配写入 fencing 检查（db.Open 调用；nil = 不启用，零回归）。
 func (e *Executor) SetWriteFence(wf WriteFence) {
 	e.mu.Lock()
