@@ -560,8 +560,21 @@ func (e *Executor) resolveOwnerForRead(rid storage.ID, allowPartial bool) (strin
 	origin := e.regionNode(rid)
 	// 与 resolveRegionOwner 走同一条决策链（含陈旧 failover 条目失效、幂等重指派）。
 	resolved := e.resolveRegionOwner(rid)
+	// v2.6.0 R7-3：远端 owner 可达性前置快判。owner 在心跳判定 DOWN 之前就已经
+	// 不可达的窗口里，原实现会把请求直接发出去、逐键等协议层 dial 超时（3s），
+	// 一条写语句（唯一性检查 + 索引键 + 主键）可累积到 20s 以上才报错
+	// （20261213 18:44 真机 20889ms）。这里用 300ms 短探活 + 2s 节点级缓存提前
+	// 判定：写路径立即给出明确错误，读路径（allow_partial_read=on）落到本地副本
+	// 分支；重指派交给后台 kickAsyncFailover，不阻塞当前语句。
 	if resolved != e.selfID {
-		return resolved, nil
+		if e.ownerReachableQuick(resolved) {
+			return resolved, nil
+		}
+		if !allowPartial {
+			return "", &SQLError{Msg: fmt.Sprintf("region owner unreachable: region %d (owner %s: tcp probe timeout %s) - owner node does not answer, failover is being triggered in background; retry after route convergence, or set allow_partial_read=on to serve the local replica (possibly incomplete result)",
+				rid, resolved, ownerProbeTimeout)}
+		}
+		resolved = e.selfID
 	}
 	if e.mgr == nil || origin == "" { // 单机/未指派：不存在跨区缺失
 		return resolved, nil

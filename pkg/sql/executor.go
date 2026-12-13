@@ -175,6 +175,16 @@ type Executor struct {
 	// 非仲裁者累计等待轮次，仲裁者长期不认领（例如不持有该 region 数据）时接替。
 	orphanMu   sync.Mutex
 	orphanWait map[storage.ID]int
+	// v2.6.0 R7-3（owner 可达性前置快判）：写路径解析到远端 owner 后直接发起
+	// RPC，链路不通时要等协议层 dial 超时（3s）叠加多次键访问（唯一性检查、
+	// 索引键等）逐次累加。20261213 18:44 真机：隔离 node-b 后经 node-a 写
+	// p3ctl.t1 阻塞 20889ms 才报 remote region unavailable，而多数派实际可用。
+	// 这里对 owner 做一次 300ms 短探活并按节点缓存，使不通的 owner 在首个键
+	// 上明确判定、后续键立即短路，并把重指派（FailoverDownNode）挪到后台，
+	// 避免写语句被链路超时拖死。
+	reachMu    sync.Mutex
+	reachCache map[string]reachEntry
+	reachKick  map[string]time.Time
 	// v2.1.1 D1-R 周期库目录对齐循环（nil = 未启动/已停止，零回归）。
 	// 由 db.Open 在心跳启动后注入，覆盖"节点短重启未触发 DOWN→UP"的
 	// HandleNodeUp 追赶缺口，详见 catalog_align.go。
