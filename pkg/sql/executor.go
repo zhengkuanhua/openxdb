@@ -185,6 +185,9 @@ type Executor struct {
 	reachMu    sync.Mutex
 	reachCache map[string]reachEntry
 	reachKick  map[string]time.Time
+	// reachProbe 是节点可达性探活实现，nil 时用真实 probeTCPAddr。
+	// 仅在测试中注入，用于把「可达性判定」与「协议层 dial」解耦。
+	reachProbe func(addr string, timeout time.Duration) error
 	// v2.1.1 D1-R 周期库目录对齐循环（nil = 未启动/已停止，零回归）。
 	// 由 db.Open 在心跳启动后注入，覆盖"节点短重启未触发 DOWN→UP"的
 	// HandleNodeUp 追赶缺口，详见 catalog_align.go。
@@ -222,6 +225,11 @@ type Executor struct {
 	// （HandleNodeUp）或下一次落定广播时补推成功即清除。
 	routeViewMu      sync.Mutex
 	routeViewPending map[string]struct{}
+	// v2.6.0 R7-4：failover 逐 region 广播降级后的权威视图补推限频。
+	// 有对端探活不通时，整轮 failover 末尾已做一次全量权威广播；非整轮入口
+	// （单 region 重指派）走这里补推，3s 内最多一次，避免 O(regions²) 报文。
+	viewRepairMu sync.Mutex
+	viewRepairAt time.Time
 	// M7 自动分裂：配置（开启 + 行数阈值）+ 各表写计数水位。
 	splitMu  sync.Mutex
 	splitCfg splitConfig

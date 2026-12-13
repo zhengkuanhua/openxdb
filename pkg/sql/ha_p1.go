@@ -652,6 +652,13 @@ func dialTargetFromErr(err error) string {
 // （携带 clusterEpoch + 新 regionEpoch），最后本机更新路由 + 落盘 + 广播。
 // 持有校验失败返回 isHeldElsewhere 错误（调用方跳过该候选）。
 func (e *Executor) tryFailoverTargetP1(rg sharding.RegionInfo, downID, target string, clusterEpoch uint64) error {
+	// v2.6.0 R7-4 ①：候选目标可达性前置判定。被隔离节点在心跳判 DOWN 之前
+	// 仍是合法候选，直接走 holdsRegion 会在协议层 dialTimeout(3s) 上空等；
+	// 这里用 300ms 探活（按节点缓存 2s）先把它筛掉，返回 isNodeUnreachable，
+	// 上层按"联系不上"跳过并尝试下一个候选。
+	if err := e.failoverTargetProbe(target, rg.RegionID); err != nil {
+		return err
+	}
 	// 持有校验：目标副本必须真实持有该 region 键空间数据（物理行数/元数据）。
 	// regionHoldsLocal 在 target==本节点时直接查本地，否则经 REGION 扫描远端。
 	holds, err := e.holdsRegion(rg, target)
@@ -674,6 +681,12 @@ func (e *Executor) tryFailoverTargetP1(rg sharding.RegionInfo, downID, target st
 	var srcRows []cluster.QueryRow
 	for _, n := range e.mgr.ListNodes() {
 		if n.ID == downID || n.State == cluster.StateDown {
+			continue
+		}
+		// v2.6.0 R7-4 ①：跳过探活不通的节点。否则每个 region 都要在这个
+		// 尚未被判 DOWN 的失联节点上白等一次 dialTimeout(3s)，85 个 region
+		// 就是 20s+ 的纯空等（20261213 现场多数派写 20889ms 的主因）。
+		if !e.reachableCached(n.ID) {
 			continue
 		}
 		pairs, err := e.scanRegionRows(n.ID, start, end)
@@ -718,7 +731,9 @@ func (e *Executor) tryFailoverTargetP1(rg sharding.RegionInfo, downID, target st
 		// NEW-3：仅在接管真正落地且本机即该 region owner 时才上报归属
 		// （v1.20.x 无条件 selfOwns=true 是历史误授/永久 fence 的根因）。
 		e.notifyLocalTakeover(rg.RegionID, clusterEpoch)
-		return e.broadcastRegionViewEpoch([]sharding.RegionInfo{updated}, nil, clusterEpoch)
+		// v2.6.0 R7-4 ②：归属已在本地落定并持久化，通知环节失败不得判失败。
+		return e.broadcastRouteViewEpochDegraded([]sharding.RegionInfo{updated}, nil, clusterEpoch,
+			"failover-takeover-local:"+fmt.Sprintf("%d", rg.RegionID))
 	}
 	// 远端目标：构建权威路由视图（同 failoverRegion，补充显式化本地归属）。
 	regions := e.router.AllRegions()
@@ -754,7 +769,10 @@ func (e *Executor) tryFailoverTargetP1(rg sharding.RegionInfo, downID, target st
 	updated.Local = false
 	updated.RegionEpoch = regionEpoch
 	updated.SourceOwner = downID
-	return e.broadcastRegionViewEpoch([]sharding.RegionInfo{updated}, nil, clusterEpoch)
+	// v2.6.0 R7-4 ②：远端推送已成功、本机路由与持久化均已落定，收尾广播失败
+	// 不得回抛成候选失败（否则上层换下一个候选再付一次广播超时）。
+	return e.broadcastRouteViewEpochDegraded([]sharding.RegionInfo{updated}, nil, clusterEpoch,
+		"failover-takeover-remote:"+fmt.Sprintf("%d", rg.RegionID))
 }
 
 // regionHoldsLocalTarget 判断 target 节点是否真实持有 region rg 键空间数据。

@@ -45,44 +45,73 @@ type reachEntry struct {
 	at time.Time
 }
 
-// ownerReachableQuick 判断远端 owner 是否可达（带 2s 缓存）。
-//   - 本机 / 空 owner / 未装配集群管理器：直接视为可达（不参与判定）；
+// reachableCached 带缓存的纯探活判定（不触发后台重指派）。
+//   - 本机 / 空节点 / 未装配集群管理器：直接视为可达（不参与判定）；
 //   - 缓存未过期：直接返回缓存结论；
-//   - 否则对 owner 集群链路地址做 ownerProbeTimeout 的 TCP 探活并写缓存。
+//   - 否则对节点集群链路地址做 ownerProbeTimeout 的 TCP 探活并写缓存；
+//   - 地址未知：不断言不可达，与旧链路行为保持一致（交给真实 RPC 判定）。
 //
-// 返回 false 时调用方应快速失败，而不是把请求发出去等 dial 超时。
-func (e *Executor) ownerReachableQuick(node string) bool {
+// v2.6.0 R7-4：从 ownerReachableQuick 中抽出。failover 的逐 region / 逐节点
+// 循环已持有 failoverMu，若在那里 kick 后台重指派只会堆积无意义的等待，
+// 故区分"只判定"（本函数）与"判定 + 后台重指派"（ownerReachableQuick）。
+// reachableCached 与 ownerReachableQuick 共用同一份判定与缓存，区别只在于
+// 前者不产生副作用（不打 owner probe failed 日志、不触发后台 failover）——
+// failover/balance/广播等路径本身在处理重指派，不能在探活失败时再 kick 一次。
+//
+// e.reachProbe 为可注入探活实现（nil 时用真实 probeTCPAddr）：
+// 单元测试用它把「可达性」与「协议层 dial」解耦，避免本地 127.0.0.1 端口
+// 不可监听把候选整片筛掉，覆盖不到 holds/错误传播等既有语义。
+func (e *Executor) reachableCached(node string) bool {
 	if e.mgr == nil || node == "" || node == e.selfID {
 		return true
 	}
 	now := time.Now()
 	e.reachMu.Lock()
 	if ent, ok := e.reachCache[node]; ok && now.Sub(ent.at) < ownerProbeTTL {
-		ok := ent.ok
+		okv := ent.ok
 		e.reachMu.Unlock()
-		return ok
+		return okv
 	}
 	e.reachMu.Unlock()
 
 	addr, err := e.mgr.NodeAddr(node)
 	if err != nil || addr == "" {
-		// 地址未知：不据此断言不可达，交给原有链路逻辑判定。
+		// 地址未知：不在这里下结论，交给真实 RPC 去判失败。
 		return true
 	}
-	ok := probeTCPAddr(addr, ownerProbeTimeout)
+	reachable := true
+	if e.reachProbe != nil {
+		reachable = e.reachProbe(addr, ownerProbeTimeout) == nil
+	} else {
+		reachable = probeTCPAddr(addr, ownerProbeTimeout)
+	}
 
 	e.reachMu.Lock()
 	if e.reachCache == nil {
-		e.reachCache = map[string]reachEntry{}
+		e.reachCache = make(map[string]reachEntry)
 	}
-	e.reachCache[node] = reachEntry{ok: ok, at: now}
+	e.reachCache[node] = reachEntry{ok: reachable, at: now}
 	e.reachMu.Unlock()
+	return reachable
+}
 
-	if !ok {
-		log.Printf("sql: owner probe failed node=%s addr=%s timeout=%s (fast-fail this statement, failover moved to background)", node, addr, ownerProbeTimeout)
-		e.kickAsyncFailover(node)
+// SetReachProbe 注入可达性探活实现（仅测试使用）。
+func (e *Executor) SetReachProbe(fn func(addr string, timeout time.Duration) error) {
+	e.reachProbe = fn
+}
+
+// ownerReachableQuick 判断远端 owner 是否可达（带 2s 缓存）。
+// 在 reachableCached 之上补两件事：不可达时的节点级日志、以及后台重指派 kick。
+//
+// 返回 false 时调用方应快速失败，而不是把请求发出去等 dial 超时。
+func (e *Executor) ownerReachableQuick(node string) bool {
+	if e.reachableCached(node) {
+		return true
 	}
-	return ok
+	addr, _ := e.mgr.NodeAddr(node)
+	log.Printf("sql: owner probe failed node=%s addr=%s timeout=%s (fast-fail this statement, failover moved to background)", node, addr, ownerProbeTimeout)
+	e.kickAsyncFailover(node)
+	return false
 }
 
 // probeTCPAddr 对 addr 做一次带超时的 TCP 探活。addr 缺少端口时按默认集群
@@ -139,5 +168,19 @@ func (e *Executor) resetReachCache() {
 	e.reachMu.Lock()
 	e.reachCache = nil
 	e.reachKick = nil
+	e.reachMu.Unlock()
+}
+
+// forgetReachState 丢弃单个节点的探活结论与 kick 限频。
+// 节点重新 UP（心跳恢复、重启回来）时必须调用：缓存里的「不可达」只在
+// ownerProbeTTL 窗口内有效，跨过一次 UP 事件就已成陈旧结论，继续沿用会
+// 把一个刚恢复的 owner 当成失联节点快速拒读/拒写。
+func (e *Executor) forgetReachState(node string) {
+	if node == "" {
+		return
+	}
+	e.reachMu.Lock()
+	delete(e.reachCache, node)
+	delete(e.reachKick, node)
 	e.reachMu.Unlock()
 }

@@ -275,6 +275,9 @@ func TestP1HoldCheckSkipsCandidate(t *testing.T) {
 	e := newP1Executor(src, &fakeQuorum{}, cfg, "node-a")
 	e.mgr.RegisterPeer("node-b", "127.0.0.1:1")
 	e.mgr.RegisterPeer("node-c", "127.0.0.1:2")
+	// 本用例验证的是 hold-check 的顺序语义，不涉及 R7-4 可达性快判，
+	// 故把探活固定为可达，让候选真实进入 holds 校验。
+	allowAllReach(e)
 	e.router.SetRegions(1, []sharding.RegionInfo{regionOf(1, "node-b", 0)})
 
 	// 注入持有校验：全部候选（含本节点）均未持有。

@@ -392,6 +392,14 @@ func (e *Executor) broadcastAuthoritativeRouteView(reason string) (int, error) {
 			e.recordRouteViewPending(n.ID)
 			continue
 		}
+		// v2.6.0 R7-4：已失联但尚未被判 DOWN 的对端同样不发起推送。
+		// 隔离期间心跳要等到判定窗口才置 DOWN，此窗口内每次全量广播都会在
+		// 它身上白等一次 dialTimeout(3s)；这里以 300ms 探活（缓存 2s）提前
+		// 筛掉，并登记待补推，等它回 UP 后由 HandleNodeUp 补齐。
+		if !e.reachableCached(n.ID) {
+			e.recordRouteViewPending(n.ID)
+			continue
+		}
 		if err := e.mgr.SyncRouteViewToEpochWithImplicit(n.ID, routes, implicit, e.selfID, term); err != nil {
 			log.Printf("sql: authoritative route view broadcast to %s failed (reason=%s): %v", n.ID, reason, err)
 			e.recordRouteViewPending(n.ID)
@@ -639,6 +647,10 @@ func (e *Executor) HandleNodeUp(nodeID string) (int, error) {
 	if e.mgr == nil || nodeID == "" || nodeID == e.selfID {
 		return 0, nil
 	}
+	// v2.6.0 R7-4：节点回 UP 时清掉它残留的探活缓存与 kick 限频。
+	// 否则 R7-3 的 2s 陈旧「不可达」结论会把这个刚恢复的 owner 继续判成
+	// 不可达并快速拒读/拒写（真机 D4.4 重启刷新权威路由即为此场景）。
+	e.forgetReachState(nodeID)
 	// v2.1.0 D1（库目录跨节点同步）：节点回 UP 先做元数据追赶，再走路由同步/回迁。
 	//  1. 重放积压的表目录/库目录 DDL（离线期 broadcastDatabaseDDL 已把请求落盘到
 	//     m:ddl:pending，此处按序重放，节点在线即收敛）；

@@ -343,6 +343,8 @@ func TestR2F1ErrorPropagation(t *testing.T) {
 		e.mgr.RegisterPeer("node-b", "127.0.0.1:1")
 		e.mgr.RegisterPeer("node-c", "127.0.0.1:2")
 		e.tm = &p1TxnMgr{rows: []storage.KVPair{{Key: []byte("k"), Value: []byte("v")}}}
+		// 探活固定可达：本用例覆盖 holds 结果与错误传播，不让 R7-4 快判提前筛掉候选。
+		allowAllReach(e)
 		e.router.SetRegions(1, []sharding.RegionInfo{regionOf(1, "node-b", 0)})
 		e.holdsChecker = func(rg sharding.RegionInfo, target string) (bool, error) {
 			return holds(target), nil
