@@ -27,12 +27,70 @@ package sql
 import (
 	"log"
 
+	"github.com/zhengkuanhua/openxdb/pkg/cluster"
 	"github.com/zhengkuanhua/openxdb/pkg/sharding"
 	"github.com/zhengkuanhua/openxdb/pkg/storage"
 )
 
 // orphanAdoptSource 孤儿归属补记的日志来源标记（不写入 SourceOwner）。
 const orphanAdoptSource = "orphan-adopt"
+
+// orphanAdoptTakeoverRounds 非仲裁者的接替门槛（均衡轮数）。
+//
+// 仲裁者（UP 节点中 ID 最小者）若并不持有某个孤儿 region 的数据，它就永远不会
+// 认领该 region；此时其它持有者必须能接替，否则该 region 长期无主。
+// 等待 4 轮（balance 周期约 30s，合计约 2 分钟）仍无人认领后，持有者按轮次顺序
+// 接替——仍然只有一个节点跨过门槛，不会回到"多节点同时认领"。
+const orphanAdoptTakeoverRounds = 4
+
+// orphanAdoptArbiter 计算本轮孤儿认领的仲裁者（UP 节点中 ID 字典序最小者）。
+//
+// 返回值 (仲裁者, 仲裁者是否为本机)。以下两种情况直接放行（不存在并发认领）：
+//   - e.mgr == nil：单机模式 / 测试桩，没有集群视图；
+//   - 本机不在 UP 节点列表中：注册表尚未包含自身（单机装配、桩环境），此时
+//     按 ID 排序得出的"仲裁者"是别的节点，若据此判断会让本机永远无法认领。
+func (e *Executor) orphanAdoptArbiter() (string, bool) {
+	if e.mgr == nil {
+		return "", true
+	}
+	arbiter := ""
+	selfUp := false
+	for _, n := range e.mgr.ListNodes() {
+		if n.ID == e.selfID && n.State == cluster.StateUp {
+			selfUp = true
+		}
+		if n.State != cluster.StateUp {
+			continue
+		}
+		if arbiter == "" || n.ID < arbiter {
+			arbiter = n.ID
+		}
+	}
+	if arbiter == "" || !selfUp {
+		return arbiter, true
+	}
+	return arbiter, arbiter == e.selfID
+}
+
+// bumpOrphanWait 非仲裁者对某孤儿 region 的等待轮次 +1。
+func (e *Executor) bumpOrphanWait(rid storage.ID) int {
+	e.orphanMu.Lock()
+	defer e.orphanMu.Unlock()
+	if e.orphanWait == nil {
+		e.orphanWait = make(map[storage.ID]int)
+	}
+	e.orphanWait[rid]++
+	return e.orphanWait[rid]
+}
+
+// clearOrphanWait 清掉某 region 的等待轮次（已认领 / 已有归属）。
+func (e *Executor) clearOrphanWait(rid storage.ID) {
+	e.orphanMu.Lock()
+	defer e.orphanMu.Unlock()
+	if e.orphanWait != nil {
+		delete(e.orphanWait, rid)
+	}
+}
 
 // clearStaleP1Snapshot 清掉某 region 残留的 ownership 快照（R7-1 配套）。
 //
@@ -84,10 +142,19 @@ func (e *Executor) adoptOrphanRegionOwners(reason string, holdsFn func(sharding.
 		return 0
 	}
 	epoch := e.clusterTermForRouteSync()
+	arbiter, mine := e.orphanAdoptArbiter()
 	adopted := 0
 	for _, rg := range e.router.AllRegions() {
 		if rg.Node != "" {
+			e.clearOrphanWait(rg.RegionID)
 			continue // 已有归属：正常 region 不参与，交给 reconcile/failover/balance
+		}
+		if arbiter != "" && !mine {
+			// 非仲裁者：先让仲裁者认领（唯一认领权），仅在其长期不认领时按轮次接替。
+			// 全量副本下"本地持有数据"三节点同时为真，缺了这道闸就会多节点同时改写 owner。
+			if e.bumpOrphanWait(rg.RegionID) <= orphanAdoptTakeoverRounds {
+				continue
+			}
 		}
 		holds, err := holdsFn(rg)
 		if err != nil {
@@ -104,6 +171,7 @@ func (e *Executor) adoptOrphanRegionOwners(reason string, holdsFn func(sharding.
 			continue
 		}
 		adopted++
+		e.clearOrphanWait(rg.RegionID)
 		log.Printf("sql: orphan region adopt(%s): rid=%d owner \"\" -> %q (epoch=%d, local data present, source=%s)",
 			reason, rg.RegionID, e.selfID, epoch, orphanAdoptSource)
 		// 归属快照收敛：p1Epoch 里残留的 ownership 快照（真机为 failover 写入的

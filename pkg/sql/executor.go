@@ -168,6 +168,13 @@ type Executor struct {
 	takeoverMu   sync.Mutex
 	takeoverAt   map[string]time.Time
 	takeoverBusy bool
+	// v2.6.0 R7-2（孤儿认领仲裁）：全量副本部署下"本地持有数据"对每个节点都为真，
+	// 若各节点据此自行认领孤儿 region，同一批孤儿会被多节点同时改写 owner
+	// （20261213 真机 18:12：201 认领 8 个、202 认领 4 个、203 认领 8 个），
+	// 引发 owner 冲突与 epoch 竞争。认领权按 UP 节点 ID 字典序最小者唯一确定；
+	// 非仲裁者累计等待轮次，仲裁者长期不认领（例如不持有该 region 数据）时接替。
+	orphanMu   sync.Mutex
+	orphanWait map[storage.ID]int
 	// v2.1.1 D1-R 周期库目录对齐循环（nil = 未启动/已停止，零回归）。
 	// 由 db.Open 在心跳启动后注入，覆盖"节点短重启未触发 DOWN→UP"的
 	// HandleNodeUp 追赶缺口，详见 catalog_align.go。
