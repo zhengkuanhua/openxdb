@@ -196,6 +196,13 @@ type Executor struct {
 	notholdMap        map[notholdKey]*notholdEntry
 	notholdOn         bool
 	notholdSuppressed uint64
+
+	// v2.6.0 R7-5（后半）：写路径远端 owner 可达性快判开关。
+	// 仅 ha_write_owner_probe=on 时生效（默认 off：写路径完全短路，零回归）。
+	// 探活结论复用 R7-3 的 reachCache（300ms 探活 / 2s 缓存），详见
+	// ha_write_probe_r75.go。
+	writeProbeMu sync.Mutex
+	writeProbeOn bool
 	// v2.1.1 D1-R 周期库目录对齐循环（nil = 未启动/已停止，零回归）。
 	// 由 db.Open 在心跳启动后注入，覆盖"节点短重启未触发 DOWN→UP"的
 	// HandleNodeUp 追赶缺口，详见 catalog_align.go。

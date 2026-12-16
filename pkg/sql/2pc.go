@@ -207,6 +207,13 @@ func (e *Executor) groupOps(ops []kvOp) ([]kvOp, map[string][]kvOp, error) {
 			// 开关关闭：交给尾部既有硬拒绝逻辑（协调者能力缺失时拒绝）。
 			remote[owner] = append(remote[owner], op)
 		case routeRemoteOwned:
+			// v2.6.0 R7-5（后半）：远端 owner 可达性前置快判（开关
+			// ha_write_owner_probe，默认 off 零回归）。隔离场景下逐键 3s
+			// dial 与协议层 ACK 等待会累积到秒级，这里先用带缓存的 300ms
+			// TCP 探活把"明确不可达"挡在 2PC 之前，并 kick 后台重指派。
+			if err := e.ownerProbeWriteAuth(rid, owner); err != nil {
+				return nil, nil, err
+			}
 			remote[owner] = append(remote[owner], op)
 		default: // routeLocalOwned
 			// P3（D4.5 §6-3 / T3）：本地写入前按 epoch 快照校验 region 归属——

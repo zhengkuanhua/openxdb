@@ -4,14 +4,17 @@ OpenXDB 版本变更记录。
 
 > 版本线说明：历史版本以仓库 README Status 行、docs/ 设计文档头部标注与 git 提交记录为准。早期部分中间 -alpha 版本未单独打标（git 与文档均无显式版本号），按里程碑区间归纳，版本号不做臆造。
 
-## 未发布（v2.6.0-rc.2 之后）— R7-5 notheld 退避与日志收敛
+## 未发布（v2.6.0-rc.2 之后）— R7-5 退避收敛与写路径 owner 快判
 
 - **R7-5 候选退避**：新增 `pkg/sql/ha_nothold_r75.go`。同一 `(region, 候选节点)` 被判"未持有 region"后进入退避（1s→2s→4s→8s 封顶），退避期内不再发起注定失败的持有校验、不再打日志；退避到期自动重试，节点回 UP（`HandleNodeUp`）与 region 接管成功（`failoverRegionP1Plan` 成功分支）时立即清除对应条目，保证不延误 RTO。
 - **日志收敛**：同一 `(region, 候选)` 明细日志 60s 至多一条，期间被抑制的条数以 `suppressed=N similar skips in last 1m0s` 汇总在同一条日志里；真实 notheld 量 = 放行日志数 + `NotholdSuppressedCount()`，观测口径不丢失。
 - **开关**：新增 config key `ha_failover_nothold_backoff`（默认 `off` 零回归；关闭时读路径短路并不留残余状态）。
 - **接线**：`pkg/sql/ha_p1.go` 的 `failoverRegionP1Plan` 候选循环接入 `notholdSkip` / `notholdRecord` / `notholdClearRegion`；`pkg/sql/ha.go` 的 `HandleNodeUp` 接入 `notholdClearTarget`。
 - **用例**：新增 `pkg/sql/ha_nothold_r75_test.go`（7 例，覆盖默认关闭零回归、退避抑制、退避到期重试、日志汇总、region/节点清理、退避序列封顶、config 生效与非法值拒绝），`go test ./pkg/sql -run=TestR75` 全绿；回归 `-run=TestR7` / `-run=TestP1` / `-run=TestR2` 均通过。
-- **未验证**：baseline profile（`ha_quorum_enabled=on` + P3 四开关全 on）真机隔离复跑尚未执行，notheld 收敛幅度需在 baseline 下用 `scripts/ha_inject` 复跑量化。
+- **写路径 owner 快判（R7-5 后半）**：新增 `pkg/sql/ha_write_probe_r75.go`。R7-3 的可达性快判此前只接在读路径（`resolveOwnerForRead`），写路径仍走 2PC 逐键拨号（`dialTimeout` 3s）+ 协议层 ACK 等待，隔离现场实测少数派写 6292ms / 23791ms 才返回 `CLUSTER_MINORITY`。现于 `groupOps` 组装远端组前对 `routeRemoteOwned` 的 owner 做带缓存 TCP 快判（300ms 探活、结论按节点缓存 2s，复用 `ownerReachableQuick` 并触发后台重指派 kick），明确不可达即返回 `REGION_OWNER_UNREACHABLE`（错误文案含 region 与 owner 节点名），把秒级等待压到毫秒级。**只判定 owner 这一跳通不通，不参与归属/epoch 裁决、不改路由**；结论缓存可被 `HandleNodeUp → forgetReachState` 立即失效，网络抖动恢复后写路径自动放行。
+- **开关（后半）**：新增 config key `ha_write_owner_probe`（默认 `off` 零回归；关闭或单机/未装配集群管理器时 `ownerProbeWriteAuth` 直接放行，历史行为不变）。
+- **用例（后半）**：新增 `pkg/sql/ha_write_probe_r75_test.go`（6 例，覆盖默认关闭零回归、不可达拒写且错误码/文案正确、可达放行、本机与空 owner 跳过探活、无集群管理器跳过、config 生效与非法值拒绝），`go test ./pkg/sql -run=TestR75` 全绿。
+- **未验证**：baseline profile（`ha_quorum_enabled=on` + P3 四开关全 on）真机隔离复跑尚未执行，notheld 收敛幅度与少数派写耗时收敛幅度需在 baseline 下用 `scripts/ha_inject` 复跑量化（建议同时打开 `ha_failover_nothold_backoff` 与 `ha_write_owner_probe` 双开关按双口径核对）。
 
 ## v2.6.0-rc.2 (2026-12-13) — 预发布快照（非正式版）
 
@@ -26,7 +29,7 @@ OpenXDB 版本变更记录。
 - **故障注入骨架入库（提交 `f9044b3`）**：新增 `pkg/cluster/faultinject/`（`harness.go` / `election_test.go` / `i1_i6_test.go`），基于集群公开 API 的内存故障注入与 I1~I6 自动化矩阵，`kill -9` 语义为内存丢失但磁盘持久化保留；**仅被测试引用，不进生产二进制**。
 - **HA 隔离验收脚本固化**：新增 `scripts/ha_inject/`（`lib.sh` / `isolation.sh` / `acceptance.sh` / `README.md`），把四端口双向 `iptables DROP`（排除 `lo`）+ 多数派/少数派写计时 + 恢复后三机比对 + 日志统计封装为一键复跑，`trap` 兜底清理规则；判据与 2026-12-13 实测基线一并写入 README，作为 `v2.6.0` 验收基线执行体。
 - **文档口径同步**：`KNOWN_LIMITATIONS.md` 头部版本由 v2.4.0 重标为 v2.6.0-rc.2 并补口径说明，§3.7 追加 R5/R6/R7 现状（W18-2 已入库，W18-1/W18-3 仍有效）；`docs/PLAN_20261210_v2.6.0_P2_真接线方案.md` 状态行由"待评审，未动手改代码"更正为"已落地并入库"。
-- **未完成项（正式版门槛）**：I1~I6 真机矩阵（按 `quorum on + P3 四开` 基线口径）、RPO=0 基线复验、A-2 归属版本化、P4 默认翻转、`notheld` 日志收敛（R7-5 代码已入库、开关默认 off，待 baseline 复跑量化）、M6 flaky 修复、孤儿 owner 分歧对账、`unsupported` 表述归并支持矩阵。
+- **未完成项（正式版门槛）**：I1~I6 真机矩阵（按 `quorum on + P3 四开` 基线口径）、RPO=0 基线复验、A-2 归属版本化、P4 默认翻转、`notheld` 日志收敛与写路径 owner 快判（R7-5 两段代码均已入库、开关默认 off，待 baseline 复跑量化）、M6 flaky 修复、孤儿 owner 分歧对账、`unsupported` 表述归并支持矩阵。
 
 ## v2.6.0-rc.1 (2026-12-11) — 预发布快照（非正式版）
 

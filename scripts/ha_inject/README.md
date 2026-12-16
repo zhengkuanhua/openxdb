@@ -125,5 +125,6 @@ PROFILE=baseline ./acceptance.sh
 ## 7. 已知遗留（不属本脚本范围）
 
 - `notheld`（`failover skip candidate ...: sql: region ... not held by candidate`）在隔离期仍会有量：**R7-5 已入库**（`pkg/sql/ha_nothold_r75.go`，开关 `ha_failover_nothold_backoff`，默认 `off`）。开启后同一 `(region, 候选)` 按 1s→8s 指数退避、明细日志 60s 一条并汇总 `suppressed=N`，真实 notheld 量 = 放行日志数 + `NotholdSuppressedCount()`。baseline 复跑时建议同时打开该开关，按"日志条数 + suppressed"双口径核对收敛幅度；
+- 少数派写耗时（2026-12-13 首复跑 23791ms / 6292ms，判据 1000ms 判 FAIL）：**R7-5 后半已入库**（`pkg/sql/ha_write_probe_r75.go`，开关 `ha_write_owner_probe`，默认 `off`）。开启后写远端 region 前对 owner 做 300ms TCP 快判（结论按节点缓存 2s），不可达即毫秒级返回 `REGION_OWNER_UNREACHABLE` 并 kick 后台重指派，不再逐键等 3s `dialTimeout` 与协议层 ACK。baseline 复跑时建议与 `ha_failover_nothold_backoff` 一起打开，复跑后把少数派写耗时与首复跑基线并列对照；注意该开关拒写错误码由 `CLUSTER_MINORITY` 变为 `REGION_OWNER_UNREACHABLE`（语义更准确：分区授权未挡住时，第一跳 owner 已不可达），统计脚本按错误码分类时需同时收纳两者；
 - `pkg/db` 全量跑时 `TestM6AutoReassignRegionAfterDown` 偶发 flaky（单跑稳定通过），未修；
 - 孤儿 owner 分歧对账（多节点对同一孤儿 region 的归属判定）仍未做仲裁实验。
