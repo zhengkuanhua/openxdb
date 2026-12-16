@@ -651,6 +651,10 @@ func (e *Executor) HandleNodeUp(nodeID string) (int, error) {
 	// 否则 R7-3 的 2s 陈旧「不可达」结论会把这个刚恢复的 owner 继续判成
 	// 不可达并快速拒读/拒写（真机 D4.4 重启刷新权威路由即为此场景）。
 	e.forgetReachState(nodeID)
+	// v2.6.0 R7-5：节点回 UP 时同时清掉该节点在 notheld 退避表里的全部条目。
+	// 隔离期它被判"未持有 region"可能只是链路不通导致的校验失败；恢复后必须
+	// 立刻允许重新尝试该候选，不能沿用旧退避把刚恢复的副本压 8s。
+	e.notholdClearTarget(nodeID)
 	// v2.1.0 D1（库目录跨节点同步）：节点回 UP 先做元数据追赶，再走路由同步/回迁。
 	//  1. 重放积压的表目录/库目录 DDL（离线期 broadcastDatabaseDDL 已把请求落盘到
 	//     m:ddl:pending，此处按序重放，节点在线即收敛）；

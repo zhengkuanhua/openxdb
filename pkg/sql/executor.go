@@ -188,6 +188,14 @@ type Executor struct {
 	// reachProbe 是节点可达性探活实现，nil 时用真实 probeTCPAddr。
 	// 仅在测试中注入，用于把「可达性判定」与「协议层 dial」解耦。
 	reachProbe func(addr string, timeout time.Duration) error
+	// v2.6.0 R7-5：failover 候选"未持有 region"的退避表与观测计数。
+	// 仅 ha_failover_nothold_backoff=on 时写入（默认 off：notholdOn=false，
+	// 所有读路径短路，零回归）。notholdMap 键为 (region, 候选节点)，
+	// 详见 ha_nothold_r75.go。
+	notholdMu         sync.Mutex
+	notholdMap        map[notholdKey]*notholdEntry
+	notholdOn         bool
+	notholdSuppressed uint64
 	// v2.1.1 D1-R 周期库目录对齐循环（nil = 未启动/已停止，零回归）。
 	// 由 db.Open 在心跳启动后注入，覆盖"节点短重启未触发 DOWN→UP"的
 	// HandleNodeUp 追赶缺口，详见 catalog_align.go。

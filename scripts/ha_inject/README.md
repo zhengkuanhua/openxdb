@@ -124,6 +124,6 @@ PROFILE=baseline ./acceptance.sh
 
 ## 7. 已知遗留（不属本脚本范围）
 
-- `notheld`（`failover skip candidate ...: sql: region ... not held by candidate`）在隔离期仍会有量，R7-4 未收敛，属 R7-5 收敛项；
+- `notheld`（`failover skip candidate ...: sql: region ... not held by candidate`）在隔离期仍会有量：**R7-5 已入库**（`pkg/sql/ha_nothold_r75.go`，开关 `ha_failover_nothold_backoff`，默认 `off`）。开启后同一 `(region, 候选)` 按 1s→8s 指数退避、明细日志 60s 一条并汇总 `suppressed=N`，真实 notheld 量 = 放行日志数 + `NotholdSuppressedCount()`。baseline 复跑时建议同时打开该开关，按"日志条数 + suppressed"双口径核对收敛幅度；
 - `pkg/db` 全量跑时 `TestM6AutoReassignRegionAfterDown` 偶发 flaky（单跑稳定通过），未修；
 - 孤儿 owner 分歧对账（多节点对同一孤儿 region 的归属判定）仍未做仲裁实验。

@@ -568,14 +568,27 @@ func (e *Executor) failoverRegionP1Plan(rg sharding.RegionInfo, downID string, p
 	//     节点仍可能成功）；遍历完仍无成功则优先返回该真实错误。
 	var firstRealErr error
 	for _, target := range e.failoverTargets(plan) {
+		// v2.6.0 R7-5：同一 (region, 候选) 若刚被判过"未持有"，退避期内直接
+		// 跳过，不再发起一次注定失败的持有校验（开关 ha_failover_nothold_backoff，
+		// 默认 off 时 notholdSkip 恒 false，行为与历史完全一致）。
+		if e.notholdSkip(rg.RegionID, target) {
+			continue
+		}
 		err := e.tryFailoverTargetP1(rg, downID, target, clusterEpoch)
 		if err == nil {
 			plan.take(target)
+			// 接管成功：清掉该 region 的全部退避结论（含其他候选），下一次扫描
+			// 立即恢复常规尝试节奏。
+			e.notholdClearRegion(rg.RegionID)
 			return nil
 		}
 		if isHeldElsewhere(err) {
 			// 该候选未持有目标 region 键空间：跳过尝试下一候选。
-			log.Printf("sql: failover skip candidate %s for region %d: %v", target, rg.RegionID, err)
+			// R7-5：尝试节奏与日志按 (region, 候选) 收敛——退避期内不再重复
+			// 尝试，明细日志 60s 一条并汇总抑制量（suppressed=N）。
+			if logNow, suppressed := e.notholdRecord(rg.RegionID, target); logNow {
+				log.Printf("%s", notholdSkipLog(target, rg.RegionID, err, suppressed))
+			}
 			continue
 		}
 		if isNodeUnreachable(err) {
