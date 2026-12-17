@@ -65,7 +65,7 @@ PROFILE=baseline ./acceptance.sh
 | 2 | 少数派写快速失败 | < 1000ms 且含 `CLUSTER_MINORITY` | R7-4 实测 216ms；R7-3 为 17034ms |
 | 3 | 隔离期无 `PARTIAL_READ` | 三机日志计数 = 0 | R5/R6 语义 |
 | 4 | 恢复后三机一致 | `count(*), max(id)` 三机相同 | RPO = 0 |
-| 5 | 多数派写入全部可见 | 三机均命中全部多数派 id | 已确认事务不可回滚 |
+| 5 | 多数派写入全部可见 | 三机均命中全部"返回成功"的多数派 id（报错 id 走 `REJECTED_IDS`，expect=0） | 已确认事务不可回滚；2026-12-17 修正分流口径，避免把"正确拒写"误判成"数据丢失" |
 | 6 | 少数派写入不落库 | 三机均查不到少数派 id | 少数派不产生幻影写 |
 | 7 | 无残留隔离规则 | `iptables -S` 中 DROP 计数 = 0 | 验证机可复用 |
 
@@ -128,3 +128,34 @@ PROFILE=baseline ./acceptance.sh
 - 少数派写耗时（2026-12-13 首复跑 23791ms / 6292ms，判据 1000ms 判 FAIL）：**R7-5 后半已入库**（`pkg/sql/ha_write_probe_r75.go`，开关 `ha_write_owner_probe`，默认 `off`）。开启后写远端 region 前对 owner 做 300ms TCP 快判（结论按节点缓存 2s），不可达即毫秒级返回 `REGION_OWNER_UNREACHABLE` 并 kick 后台重指派，不再逐键等 3s `dialTimeout` 与协议层 ACK。baseline 复跑时建议与 `ha_failover_nothold_backoff` 一起打开，复跑后把少数派写耗时与首复跑基线并列对照；注意该开关拒写错误码由 `CLUSTER_MINORITY` 变为 `REGION_OWNER_UNREACHABLE`（语义更准确：分区授权未挡住时，第一跳 owner 已不可达），统计脚本按错误码分类时需同时收纳两者；
 - `pkg/db` 全量跑时 `TestM6AutoReassignRegionAfterDown` 偶发 flaky（单跑稳定通过），未修；
 - 孤儿 owner 分歧对账（多节点对同一孤儿 region 的归属判定）仍未做仲裁实验。
+
+## 8. 2026-12-17 baseline 真机复跑结论（R7-5 二进制 + 严格 baseline）
+
+现场：`201/202/203`（用户提供的 `192.168.100.200` 不可达，实测 200 的 22/7788/7791/3307 全不通）。
+profile：`ha_quorum_enabled=on` + P3 四开关 on + `ha_failover_nothold_backoff=on` + `ha_write_owner_probe=on`，三节点均 `persisted`。
+二进制：sha256 `c9cd1113...416db86e`，203→202→201 滚动部署。
+
+结果：`ACCEPTANCE FAIL`，但与本轮口径修正后逐项对齐如下。
+
+| 项 | 结果 | 说明 |
+| --- | --- | --- |
+| 隔离/清理 | PASS | `DROP_RULES_LEFT=0` |
+| 三机一致 | PASS | 三机 count/max 均 61/9412 |
+| 无 PARTIAL_READ / addrmismatch | PASS | 三机计数均为 0 |
+| 少数派拒写语义 | PASS | `CLUSTER_MINORITY`，未落库 |
+| 少数派写耗时 | FAIL | 6216ms（判据 1000ms）；`notheld=52`，退避被认定为放大因素 |
+| 多数派写可见性 | FAIL | 其中 2 条 **返回成功但三机不可见**（RPO≠0） |
+| 拒写正确性 | PASS | 5 条 T0 写全部明确拒写：`REGION_OWNER_UNREACHABLE`（4）+ i/o timeout（1） |
+
+**必须记住的一条**：本轮 FAIL 中"多数派 0/7"混了两类情况——5 条是**被正确拒写**（旧口径误算成丢失，已按 §判据 5 修正），
+2 条（`ID_BASE+11/12`）是**真丢**：隔离期 201 与 203 对同一 region（`9223372036854776449`）判出不同 owner（node-a / node-c），
+写入落到 203 本地并返回成功；node-b 恢复后以**更低 epoch**（11704782256752033800）通过"票数平局 + 字典序"抢回 owner，
+其副本不含这 2 行，最终对客户端不可见（203 日志有 `2 local rows not covered by push (retained, not deleted)` 佐证）。
+
+根因与待修（详见 `docs/REPORT_20261217_v2.6.0_baseline三机真机复跑.md`）：
+1. A-2 归属版本化：恢复节点不得以低于已知全局 epoch 的自我声明参与 owner 竞争；
+2. 孤儿副本对账：本地有数据但非 owner 时不得静默保留，须参与对账回传或计为 `orphan_replica`；
+3. 隔离期双 owner 抑制：`failover-takeover-remote` 后在 term 内禁止同 region 判出不同 owner；
+4. 少数派写 1000ms 门限与 R7-5a 退避（1s→8s）冲突，需先定标 measure 口径再判。
+
+**在 1~3 修完并重跑通过前，`v2.6.0` 正式版不得对外宣称 RPO=0。**

@@ -9,7 +9,7 @@
 #   2) 少数派写快速失败          —— 耗时 < 1000ms 且错误码含 CLUSTER_MINORITY
 #   3) 隔离期无 PARTIAL_READ     —— 三机日志计数为 0
 #   4) 恢复后三机一致            —— count/max(id) 三机相同
-#   5) 多数派写入全部可见        —— 三机均命中所有多数派 id
+#   5) 多数派写入全部可见        —— 三机均命中所有"返回成功"的多数派 id（拒写 id 单独校验不落库）
 #   6) 少数派写入不落库          —— 三机均查不到少数派 id
 #   7) 无残留隔离规则            —— iptables DROP 计数为 0
 # 参数：SETTLE=60（隔离后等待秒数） TIMEOUT_WRITE=2000
@@ -50,6 +50,17 @@ ID_BASE=$(( $(date +%s) % 10000 * 10 ))
 IDS=""
 for i in 1 2 3 4 5; do IDS="$IDS $((ID_BASE + i))"; done
 
+# T0/T20 写入按"是否返回成功"分流：成功写必须三机可见，报错写必须三机不可见。
+# 旧口径把两者混在同一个 expect=7 集合里，会把"被正确拒写"误判成"数据丢失"。
+OK_IDS=""
+REJ_IDS=""
+wr_track() {
+  local tbl=$1 id=$2 s e out
+  s=$(now_ms); out=$(sql "insert into $DB.$tbl(id,v) values($id,'acc');"); e=$(now_ms)
+  echo "WRITE tbl=$tbl id=$id ms=$((e-s)) out=[$out]"
+  if [ -z "$out" ]; then OK_IDS="$OK_IDS $id"; else REJ_IDS="$REJ_IDS $id"; fi
+}
+
 echo "== ISOLATE $TARGET at $(now_hms)"
 left=$(drop_rules "$TARGET")
 echo "DROP_RULES_ON_NODE=$left"
@@ -57,12 +68,12 @@ ISOLATED_AT=$(date '+%Y-%m-%d %H:%M:%S')
 [ "$left" -lt 4 ] 2>/dev/null && fail "隔离规则不足 4 条（实际 $left），隔离不完整"
 
 echo "== T0 majority writes right after isolation"
-for i in $IDS; do wr "$TBL" "$i"; done
+for i in $IDS; do wr_track "$TBL" "$i"; done
 
 echo "== T20 writes after ${SETTLE}s settle"
 sleep "$SETTLE"
-wr "$TBL" $((ID_BASE + 11))
-wr "$TBL" $((ID_BASE + 12))
+wr_track "$TBL" $((ID_BASE + 11))
+wr_track "$TBL" $((ID_BASE + 12))
 
 echo "== MINORITY write from isolated node"
 s=$(now_ms)
@@ -91,14 +102,37 @@ echo "VERIFY nodes cnt/max: A=[$V_A] B=[$V_B] C=[$V_C]"
 if [ "$V_A" = "$V_B" ] && [ "$V_B" = "$V_C" ]; then pass "三机 count/max 一致"; else fail "三机 count/max 不一致"; fi
 
 echo "== VERIFY majority ids present on all nodes"
-# shellcheck disable=SC2086  # 故意不加引号：折叠多余空格后再拼逗号列表
-ALL_IDS=$(echo $IDS $((ID_BASE + 11)) $((ID_BASE + 12)) | tr ' ' ',')
-for pair in "A:$NODE_A" "B:$NODE_B" "C:$NODE_C"; do
-  tag=${pair%%:*}; ip=${pair#*:}
-  c=$(sql_on "$ip" "select count(*) from $DB.$TBL where id in ($ALL_IDS);")
-  echo "MAJORITY_IDS $tag=[$c] expect=7"
-  [ "$c" = "7" ] && pass "多数派写入在 $tag 可见" || fail "多数派写入在 $tag 缺失（$c/7）"
-done
+# 只有"返回成功"的写才需要三机可见；被正确拒写的 id 单独按"不可落库"校验。
+OK_CNT=0
+for i in $OK_IDS; do OK_CNT=$((OK_CNT + 1)); done
+echo "WRITE_SPLIT ok=$OK_CNT rejected=$(echo $REJ_IDS | wc -w) ok_ids=[$OK_IDS] rejected_ids=[$REJ_IDS]"
+if [ "$OK_CNT" -eq 0 ]; then
+  fail "隔离期无成功多数派写入，无法校验数据可见性"
+else
+  # shellcheck disable=SC2086  # 故意不加引号：折叠多余空格后再拼逗号列表
+  ALL_IDS=$(echo $OK_IDS | tr ' ' ',')
+  for pair in "A:$NODE_A" "B:$NODE_B" "C:$NODE_C"; do
+    tag=${pair%%:*}; ip=${pair#*:}
+    c=$(sql_on "$ip" "select count(*) from $DB.$TBL where id in ($ALL_IDS);")
+    echo "MAJORITY_IDS $tag=[$c] expect=$OK_CNT"
+    [ "$c" = "$OK_CNT" ] && pass "多数派写入在 $tag 可见" || fail "多数派写入在 $tag 缺失（$c/$OK_CNT）"
+  done
+fi
+
+echo "== VERIFY rejected ids absent on all nodes"
+REJ_CNT=$(echo $REJ_IDS | wc -w)
+if [ "$REJ_CNT" -gt 0 ]; then
+  # shellcheck disable=SC2086  # 同上
+  REJ_LIST=$(echo $REJ_IDS | tr ' ' ',')
+  for pair in "A:$NODE_A" "B:$NODE_B" "C:$NODE_C"; do
+    tag=${pair%%:*}; ip=${pair#*:}
+    c=$(sql_on "$ip" "select count(*) from $DB.$TBL where id in ($REJ_LIST);")
+    echo "REJECTED_IDS $tag=[$c] expect=0"
+    [ "$c" = "0" ] && pass "拒写未落库 $tag" || fail "拒写仍落库 $tag（$c/$REJ_CNT）"
+  done
+else
+  echo "REJECTED_IDS 无（隔离期没有拒写记录）"
+fi
 
 echo "== VERIFY minority id absent"
 for pair in "A:$NODE_A" "B:$NODE_B" "C:$NODE_C"; do
