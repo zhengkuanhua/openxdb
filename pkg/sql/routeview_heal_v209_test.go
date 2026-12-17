@@ -150,9 +150,20 @@ func TestV209ReconcileRouteViewOwnersPicksAuthoritative(t *testing.T) {
 			wantEpo: 4,
 		},
 		{
-			name:     "本机纪元更高时不降级",
+			// v2.6.0 A-4：本机是唯一主张者、全体存活对端一致指向他人时，不再用
+			// 不可比的本地 epoch 死守，改判交由统一裁决（授权层用快照 owner 兜底，
+			// 防止把 term 内已接管给别人的归属改回去）。
+			name:    "本机单方高纪元不再压过对端共识（A-4 单方主张）",
+			self:    self("node-b", 9),
+			peers:   []map[storage.ID]sharding.RegionInfo{self("node-a", 2), self("node-a", 2)},
+			wantTo:  "node-a",
+			wantEpo: 3,
+		},
+		{
+			// 本机主张被至少一个存活对端背书时，高纪元仍受保护，不得降级。
+			name:     "本机纪元更高且有一端背书时不降级",
 			self:     self("node-b", 9),
-			peers:    []map[storage.ID]sharding.RegionInfo{self("node-a", 2), self("node-a", 2)},
+			peers:    []map[storage.ID]sharding.RegionInfo{self("node-b", 2), self("node-a", 2)},
 			wantNoop: true,
 		},
 		{
@@ -305,8 +316,17 @@ func TestV209BalanceNotConvergedMustAct(t *testing.T) {
 		t.Fatalf("未收敛场景出现 reason=converged: %q", lines)
 	}
 	// 强制动作必须真实执行（计数 + 动作日志），不能只打点。
+	// v2.6.0 A-6：重同步已改为后台 goroutine（跨节点 RPC 不得占用 balanceMu），
+	// 因此这里改为限时轮询等待，而不是同步断言。
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt64(&ex.routeHeals) == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
 	if n := atomic.LoadInt64(&ex.routeHeals); n != 1 {
 		t.Fatalf("强制动作次数 = %d, want 1", n)
+	}
+	for len(v209BalLogLines(buf, "but no local excess: resync done")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
 	}
 	if lines := v209BalLogLines(buf, "but no local excess: resync done"); len(lines) != 1 {
 		t.Fatalf("缺少 resync 动作日志（%q）", buf.String())

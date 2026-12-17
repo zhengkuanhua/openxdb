@@ -21,9 +21,12 @@ package sql
 // 只改路由归属，不动 region 数据与副本，可反复执行（幂等）。
 
 import (
+	"fmt"
 	"log"
 	"sort"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,7 +41,47 @@ const (
 	routeViewHealInterval = 10 * time.Second
 	// routeViewHealSource 归属改写来源标记（写入 owner 变更来源，便于审计）。
 	routeViewHealSource = "route-view-heal"
+	// healRejectLogWindow 自愈拒绝日志的聚合窗口（v2.6.0 A-6）。
+	healRejectLogWindow = 60 * time.Second
 )
+
+// healRejectState 自愈拒绝日志的聚合状态（v2.6.0 A-6）。
+//
+// 现场（20261217 15:05-15:47）：隔离恢复后 40 分钟产出 8872 条单条
+// `route view heal: rid=... reject low-epoch self claim`，每轮 85 个 region 各打一行。
+// 日志本身成了负担（格式化 + journal 写入），且把真正有价值的改写记录淹没，导致
+// 排查时无法一眼看出"这一轮到底改了几条"。这里按 60s 窗口聚合：窗口内首条保留完整
+// 细节（便于定位样本），其余只计数，窗口结束输出一行汇总。
+var (
+	healRejectMu    sync.Mutex
+	healRejectCount int
+	healRejectKinds = make(map[string]int)
+	healRejectSince = time.Now()
+)
+
+// noteHealReject 记录一次被授权闸门拒绝的自愈改写（按窗口聚合输出）。
+func noteHealReject(kind, detail string) {
+	healRejectMu.Lock()
+	defer healRejectMu.Unlock()
+	healRejectCount++
+	healRejectKinds[kind]++
+	if healRejectCount == 1 && detail != "" {
+		log.Printf("sql: route view heal: first rejected rewrite in window: %s", detail)
+	}
+	if time.Since(healRejectSince) < healRejectLogWindow {
+		return
+	}
+	parts := make([]string, 0, len(healRejectKinds))
+	for k, v := range healRejectKinds {
+		parts = append(parts, k+"="+strconv.Itoa(v))
+	}
+	sort.Strings(parts)
+	log.Printf("sql: route view heal: %d rewrite(s) rejected in last %s (%s)",
+		healRejectCount, healRejectLogWindow, strings.Join(parts, " "))
+	healRejectCount = 0
+	healRejectKinds = make(map[string]int)
+	healRejectSince = time.Now()
+}
 
 // routeViewOwnerChange 视图收敛得出的单条归属改写。
 type routeViewOwnerChange struct {
@@ -46,6 +89,26 @@ type routeViewOwnerChange struct {
 	From     string
 	To       string
 	Epoch    uint64
+	// PeerBacked 表示该改判的权威值至少被一个存活对端的视图声明支持。
+	// v2.6.0 A-3：区分"本机单方自声明"与"对端背书的统一裁决"——前者必须服从
+	// 低纪元闸门（恢复节点不得用低 epoch 抢回 owner），后者是按高水位统一改判的
+	// 结果，允许即使目标就是本机、或与本机 term 内旧记录不同也放行，否则三端
+	// 各持己见会永久僵持（现场 20261217：20 条 region owner 60s 不收敛）。
+	PeerBacked bool
+	// AuthorityEpoch 权威值（未抬升）自身携带的最高 regionEpoch。闸门用它判断
+	// 权威来源是不是"陈旧另一端"：低于本机快照 regionEpoch 即为陈旧，仍须按
+	// term 冻结拒绝，避免 A-2 挡掉的"陈旧视图反向覆盖"被 A-3 重新放进来。
+	AuthorityEpoch uint64
+	// SoloClaim 表示本机是该 region 归属的**唯一主张者**、且全体存活对端一致
+	// 指向另一个 owner（本机票 0 张对端票，权威票全部来自对端）。
+	//
+	// v2.6.0 A-4：A-3 把 20 条分歧压到 4 条后剩下的僵持形态是——本机记录
+	// owner=自己且 regionEpoch 高于对端声明的 epoch，于是"本地纪元更新不降级"
+	// 分支永久跳过，而对端两端一致认为 owner 是别人，也各自固守。根因是三端
+	// regionEpoch 各自自增、彼此不可比，靠比较本地 epoch 永远判不出谁更新。
+	// 因此引入"单方主张"这一显式判据：本机没有任何对端背书的声明不能压过对端
+	// 共识，允许按统一裁决改判（epoch 由全局水位抬升，落盘后全局可比）。
+	SoloClaim bool
 }
 
 // routeViewOwner 单个 owner 在某 region 上的得票与最高纪元。
@@ -53,16 +116,31 @@ type routeViewOwner struct {
 	node  string
 	votes int
 	epoch uint64
+	// peerVotes 其中来自存活对端视图的票数（不含本机）。
+	peerVotes int
 }
 
 // pickAuthoritativeOwner 在多个候选 owner 中选权威值：
+//  0. "全体存活对端一致"优先——当 peerCount>=2（至少两个存活对端）且某个候选拿到
+//     全部对端票时，直接以它为准，不再和本机单方自增的 regionEpoch 比较：三端
+//     regionEpoch 各自自增、彼此不可比，让本机 epoch 参与比较等于让不可比数字决定
+//     归属（v2.6.0 A-4：现场 202 正是靠本地更高 epoch 独占权威值，从而永不改判）。
+//     这里必须要求 peerCount>=2：只有 1 个存活对端时，"对端有票"在两端各自视角
+//     都成立，若照此优先会让双方互相改判形成来回拉锯，1:1 仍须交给字典序裁决。
 //  1. 纪元（RegionEpoch）高者胜——纪元是 owner 变更的权威序号，高纪元一定比低
 //     纪元新（与 applyRouteSync 的 checkPushEpoch 判据同源，不会互相打架）；
 //  2. 同纪元取票数多者（多数票）——现场 node-a/node-c 都认为 owner 是 X、只有
 //     node-b 认为是 Y 时，X 胜出；
 //  3. 仍并列（两端 1:1）时取 NodeID 字典序最小者，保证各端各自裁决也得到同一
 //     结论，不会来回改。
-func pickAuthoritativeOwner(tally map[string]*routeViewOwner) *routeViewOwner {
+func pickAuthoritativeOwner(tally map[string]*routeViewOwner, peerCount int) *routeViewOwner {
+	if peerCount >= 2 {
+		for _, v := range tally {
+			if v != nil && v.node != "" && v.peerVotes == peerCount {
+				return v
+			}
+		}
+	}
 	var best *routeViewOwner
 	for _, v := range tally {
 		if v == nil || v.node == "" {
@@ -115,7 +193,7 @@ func reconcileRouteViewOwners(self map[storage.ID]sharding.RegionInfo, peers []m
 			continue
 		}
 		tally := make(map[string]*routeViewOwner, len(views))
-		for _, v := range views {
+		for vi, v := range views {
 			rg, ok := v[rid]
 			if !ok || rg.Node == "" {
 				continue
@@ -126,6 +204,10 @@ func reconcileRouteViewOwners(self map[storage.ID]sharding.RegionInfo, peers []m
 				tally[rg.Node] = tv
 			}
 			tv.votes++
+			if vi > 0 {
+				// views[0] 是本机视图，其余为存活对端。
+				tv.peerVotes++
+			}
 			if rg.RegionEpoch > tv.epoch {
 				tv.epoch = rg.RegionEpoch
 			}
@@ -134,20 +216,37 @@ func reconcileRouteViewOwners(self map[storage.ID]sharding.RegionInfo, peers []m
 			// 各端一致（或只有一端有该 region）：无需改写。
 			continue
 		}
-		best := pickAuthoritativeOwner(tally)
+		peerCount := len(peers)
+		best := pickAuthoritativeOwner(tally, peerCount)
 		if best == nil || best.node == curOwner {
 			continue
 		}
-		if selfVote := tally[curOwner]; selfVote != nil && selfVote.epoch > best.epoch {
+		selfVote := tally[curOwner]
+		// v2.6.0 A-4：本机单方主张（本机票无任何对端背书）面对"全体存活对端一致
+		// 指向他人"时，不再靠比较不可比的本地 epoch 死守，交给统一裁决改判。
+		// 判据要求 peerCount>=2 且对端票全给同一候选：只有 1 个存活对端时两端视角
+		// 对称，按此放宽会互相改判形成拉锯；对端之间存在第三种意见时也仍交由
+		// A-2/A-3 的纪元与冻结规则处理，不做自判胜。
+		soloClaim := selfVote != nil && selfVote.peerVotes == 0 &&
+			peerCount >= 2 && best.peerVotes == peerCount
+		if selfVote != nil && selfVote.epoch > best.epoch && !soloClaim {
 			// 本地纪元更新：说明本机持有更晚的 owner 变更，不降级（避免被陈旧端
-			// 反向覆盖，这正是"陈旧端把新主改回去"的防线）。
+			// 反向覆盖，这正是"陈旧端把新主改回去"的防线）。单方主张除外（A-4）。
 			continue
 		}
 		epoch := best.epoch + 1
 		if epoch == 0 {
 			epoch = 1
 		}
-		out = append(out, routeViewOwnerChange{RegionID: rid, From: curOwner, To: best.node, Epoch: epoch})
+		out = append(out, routeViewOwnerChange{
+			RegionID:       rid,
+			From:           curOwner,
+			To:             best.node,
+			Epoch:          epoch,
+			PeerBacked:     best.peerVotes > 0,
+			AuthorityEpoch: best.epoch,
+			SoloClaim:      soloClaim,
+		})
 	}
 	return out
 }
@@ -216,7 +315,9 @@ func adoptUnassignedOwnerChanges(pending map[storage.ID]sharding.RegionInfo, pee
 			// 否则等于让本机在一票分歧里给自己判胜（远端单方认领同理拒绝）。
 			continue
 		}
-		best := pickAuthoritativeOwner(tally)
+		// 该路径只在"对端全体一致指向同一 owner"时走到，tally 仅一个候选，
+		// 传 peerCount=0 表示不启用 A-4 的"全体对端一致优先"分支。
+		best := pickAuthoritativeOwner(tally, 0)
 		if best == nil || best.node != selfID {
 			continue
 		}
@@ -312,6 +413,13 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 		return cleared
 	}
 	changes := reconcileRouteViewOwners(self, peerViews)
+	// v2.6.0 A-6：三端视图完全一致（无任何 owner 差、也无缺省归属）时直接返回，
+	// 不再走后续授权闸门与落盘路径。现场每一轮 10s 自愈都会把 85 个 region 全量
+	// 过一遍闸门，即使一条都不需要改，也要为每条构造 fmt 参数（拒绝日志），是
+	// "空闲态 CPU 也不低"的一部分成本。
+	if len(changes) == 0 && len(unassigned) == 0 {
+		return cleared
+	}
 	// 缺省归属的条目不得走 reconcile 的多数票改写：self 已把 Node=="" 预填成 selfID，
 	// reconcile 里"本机无归属不参与改写"的防线会因此失效，导致对端两票就能把本机
 	// 缺省 region 判给远端——而本机此时仍按 regionLocal 当本地在读写（数据面风险）。
@@ -429,26 +537,51 @@ func (e *Executor) authorizeRouteViewHeal(ch routeViewOwnerChange) (bool, uint64
 		floor = clusterEpoch
 	}
 
+	// v2.6.0 A-3：判定权威来源是否"同代"。只有对端背书、且其权威纪元不低于本机
+	// 已记录的接管水位时，才视为统一裁决（可穿透 term 冻结）；否则说明这是另一端
+	// 的陈旧视图，仍走 A-2 原闸门（现场不能因为放宽收敛而把陈旧覆盖放回来）。
+	//
+	// v2.6.0 A-4：单方主张（本机无对端背书的自我声明被全体对端共识否决）必须能穿透
+	// 本机快照纪元比较。三端 regionEpoch 各自自增、不可比，用"本机快照纪元更高"当
+	// 陈旧判据会把这种僵持永久钉住（现场 4 条 region 收敛后仍不散）。此形态下本机
+	// 主张本身没有任何对端证据，权威值是由全体存活对端给出的统一裁决。
+	//
+	// 但单方主张的穿透有边界：只在本机快照记录的 owner 是**本机自己**（或未记录）时
+	// 成立。若快照已记录 term 内接管给了别的节点（A-2 现场：owner=node-c），说明本机
+	// 只是过渡持有者，改判必须仍服从 term 冻结，否则 A-2 挡掉的"陈旧端把新主改回去"
+	// 会被 A-4 重新放进来。
+	soloAllowed := ch.SoloClaim &&
+		(!hasSnap || snap.owner == "" || snap.owner == e.selfID)
+	staleAuthority := (!ch.PeerBacked && !soloAllowed) ||
+		(hasSnap && snap.regionEpoch != 0 && ch.AuthorityEpoch < snap.regionEpoch && !soloAllowed)
+
 	// 规则 3：同 term 内单主（failover-takeover-remote 之后的 term 冻结）。
 	// 判定用"全局授权纪元未超过快照接管 term"表达：只要本机看到的授权号还没新过
 	// 已记录 owner 的那次接管，就不允许自愈把归属改判给别人——改判必须由更新的
 	// failover/重指派（会带新的 clusterEpoch）发起。
-	if hasSnap && snap.owner != "" && snap.owner != ch.To &&
+	//
+	// v2.6.0 A-3 例外：同代的对端统一裁决不受此限。三端各自记录过不同 owner（各自
+	// failover/adopt 过一次）时，term 冻结会让每一端都固守自己的旧记录、谁也不改判，
+	// 形成永久分歧（现场 20 条 region 60s 不收敛）；此时按"纪元最高 + 票数 + 节点
+	// 字典序"得到的权威值必须能覆盖本机旧记录，否则收敛通道形同失效。
+	if staleAuthority && hasSnap && snap.owner != "" && snap.owner != ch.To &&
 		snap.clusterEpoch != 0 && clusterEpoch <= snap.clusterEpoch {
-		log.Printf("sql: route view heal: rid=%d reject second owner %q in term %d (owner=%q already decided)",
-			ch.RegionID, ch.To, snap.clusterEpoch, snap.owner)
+		noteHealReject("second-owner", fmt.Sprintf("rid=%d to=%q term=%d owner=%q already decided",
+			ch.RegionID, ch.To, snap.clusterEpoch, snap.owner))
 		return false, 0
 	}
-	// 规则 2：低纪元自我声明不得夺主。
-	if ch.To == e.selfID && ch.Epoch <= floor {
-		log.Printf("sql: route view heal: rid=%d reject low-epoch self claim by %q (epoch=%d <= floor=%d)",
-			ch.RegionID, ch.To, ch.Epoch, floor)
+	// 规则 2：低纪元自我声明不得夺主。仅约束"本机单方主张"——恢复节点不得用低于
+	// 已知全局 epoch 的自我声明参与 owner 竞争。若权威值同时被存活对端声明支持
+	// 且不是陈旧来源，说明这不是自我声明而是集群共识，允许放行（epoch 由规则 1
+	// 统一抬升到水位之上）。
+	if ch.To == e.selfID && ch.Epoch <= floor && staleAuthority {
+		noteHealReject("low-epoch-self-claim", fmt.Sprintf("rid=%d to=%q epoch=%d <= floor=%d",
+			ch.RegionID, ch.To, ch.Epoch, floor))
 		return false, 0
 	}
 	// 规则 1：统一由全局授权纪元抬升。
 	if floor == ^uint64(0) {
-		log.Printf("sql: route view heal: rid=%d reject rewrite %q -> %q (ownership epoch overflow)",
-			ch.RegionID, ch.From, ch.To)
+		noteHealReject("epoch-overflow", fmt.Sprintf("rid=%d %q -> %q", ch.RegionID, ch.From, ch.To))
 		return false, 0
 	}
 	return true, floor + 1
@@ -489,11 +622,19 @@ func (e *Executor) clearSelfSourceOwner() int {
 }
 
 // maybeHealRouteView 按 routeViewHealInterval 节流的视图自愈（收敛态下的兜底）。
-// 调用方须持有 balanceMu（本函数只被 balanceRun 调用），故节流时间戳无需再加锁。
+//
+// v2.6.0 A-6：节流时间戳改由 healMu 保护，本函数可在不持有 balanceMu 的路径上调用
+// （自动均衡循环里的独立自愈 tick）。此前本函数要求调用方持 balanceMu，而函数内部
+// 要做跨节点 RPC，一旦对端 accept 后不回包就会长期独占 balanceMu，把全部 SQL 路径
+// 一起拖死（20261217 真机现象）。
+// healMu 同时负责"自愈执行体串行化"：独立 tick 与未收敛重同步可能并发触发，
+// 两者都会改写归属元数据，必须互斥（这把锁只影响自愈自身，不影响任何 SQL 路径）。
 func (e *Executor) maybeHealRouteView(reason string) int {
 	if e.mgr == nil || !e.autoBalanceEnabled() {
 		return 0
 	}
+	e.healMu.Lock()
+	defer e.healMu.Unlock()
 	now := time.Now()
 	if !e.routeViewHealAt.IsZero() && now.Sub(e.routeViewHealAt) < routeViewHealInterval {
 		return 0
@@ -506,15 +647,58 @@ func (e *Executor) maybeHealRouteView(reason string) int {
 	return healed
 }
 
+// routeViewHealLoop 独立归属视图自愈循环（v2.6.0 A-6）。
+//
+// 与自动均衡共享启停（同一个 stop channel），但**不持有 balanceMu**：自愈内部是
+// 跨节点拉取，一旦对端 accept 后不回包，锁在均衡轮里就意味着全部 SQL 路径排队挂死
+// （20261217 真机 15:07-15:35 现象）。挪到独立循环后最坏影响只是"本轮自愈失败"。
+func (e *Executor) routeViewHealLoop(stop <-chan struct{}) {
+	interval := routeViewHealInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			e.maybeHealRouteView("auto-tick")
+		}
+	}
+}
+
 // resyncAndRequestRebalance 未收敛（全局极差 > 阈值）而本机无超额可迁时的强制动作：
 //  1. 重同步：多端视图按权威值收敛本机归属，再把（已纠正的）权威全量视图广播给
 //     全对端——任一端陈旧都能在这一步被纠正，不依赖对端重启或人工 BALANCE；
 //  2. 重分配：显式请求最重节点立即跑一轮均衡，把"请最重侧动手"变成跨节点动作，
 //     不再出现"我不动、他也不动"的僵局。
 //
-// 调用方须持有 balanceMu。
+// v2.6.0 A-6：本函数改在**后台 goroutine**里执行，调用方（持 balanceMu 的均衡轮）
+// 只做提交。此前三步跨节点 RPC 全在 balanceMu 内跑，对端 accept 不回包时会长期独占
+// 本机 balanceMu，导致全部 SQL 路径排队挂死（20261217 真机 15:07-15:35 现象）；
+// 未收敛节点每 tick 都会走到这里，叠加效应尤其致命。resyncBusy 保证同一时刻只有
+// 一轮重同步在跑，重复提交直接丢弃（下一 tick 会再提交）。
 func (e *Executor) resyncAndRequestRebalance(heavy, reason string) {
+	if e.mgr == nil {
+		return
+	}
+	if !e.resyncBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer e.resyncBusy.Store(false)
+		e.runResyncAndRequestRebalance(heavy, reason)
+	}()
+}
+
+// runResyncAndRequestRebalance 执行一次重同步 + 请求重分配（不持有 balanceMu）。
+func (e *Executor) runResyncAndRequestRebalance(heavy, reason string) {
+	// 自愈执行体串行化（与 maybeHealRouteView 共用 healMu）。
+	e.healMu.Lock()
 	healed := e.healRouteViewsFromPeers(reason)
+	e.healMu.Unlock()
 	if pushed, err := e.broadcastAuthoritativeRouteView(reason); err != nil {
 		log.Printf("sql: route view resync(%s): authoritative broadcast failed: %v", reason, err)
 	} else if pushed > 0 {

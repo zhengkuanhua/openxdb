@@ -17,6 +17,7 @@ package cluster
 import (
 	"errors"
 	"net"
+	"time"
 
 	"github.com/zhengkuanhua/openxdb/pkg/sharding"
 )
@@ -26,6 +27,15 @@ const (
 	msgRouteViewGet byte = 62
 	// msgRouteViewGetOK 对端归属视图回包。
 	msgRouteViewGetOK byte = 63
+	// routeViewFetchTimeout 视图拉取的整体读写超时。
+	//
+	// v2.6.0 A-6：现场（20261217 15:0x）隔离恢复后出现"网络已通、SQL 全部卡死、
+	// 重启才恢复"。原因是本函数只有 dial 超时（3s），writeFrame/readFrame 没有
+	// deadline：对端 accept 之后若不回包（对端正被 balance/自愈长任务占住），调用
+	// 方会**永久阻塞**；而自愈是在 balanceMu 内被调用的，锁一旦永久持有，所有
+	// 需要该锁的 SQL 路径全部排队挂死。这里给连接设置绝对超时，让最坏情况退化为
+	// "本轮自愈失败并跳过该节点"，而不是把整个实例锁死。
+	routeViewFetchTimeout = 3 * time.Second
 )
 
 // RouteViewGetReq 归属视图拉取请求（无字段，保留结构以便协议扩展）。
@@ -64,6 +74,10 @@ func (c *Client) requestRouteView() (RouteViewGetResp, error) {
 		return RouteViewGetResp{}, err
 	}
 	defer conn.Close()
+	// v2.6.0 A-6：必须设绝对 deadline，否则对端不回包时 readFrame 永久阻塞。
+	if err := conn.SetDeadline(time.Now().Add(routeViewFetchTimeout)); err != nil {
+		return RouteViewGetResp{}, err
+	}
 	payload, err := marshalJSON(RouteViewGetReq{})
 	if err != nil {
 		return RouteViewGetResp{}, err

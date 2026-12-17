@@ -489,6 +489,10 @@ func (e *Executor) setAutoBalance(enabled bool, interval time.Duration) {
 		e.balanceFailures = 0
 		e.balanceMu.Unlock()
 		go e.balanceLoop(interval, stop, done)
+		// v2.6.0 A-6：归属视图自愈独立成循环，与自动均衡共享开关但**不共享 balanceMu**。
+		// 均衡轮的锁只保护本地迁移元数据，跨节点 RPC（视图拉取/广播/请求重分配）一律
+		// 挪到锁外，避免对端不响应时把 SQL 路径一起堵死。
+		go e.routeViewHealLoop(stop)
 		return
 	}
 	stop, done := e.balanceStop, e.balanceDone
@@ -757,6 +761,15 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 			}
 		}()
 	}
+	// v2.6.0 A-5（20261217 baseline 遗留：202 与 201/203 的 owner 视图分歧 60s 不收敛）：
+	// 视图自愈此前只挂在"收敛态"与"未收敛但本机无超额"两个分支上，位于
+	// localRegionLoad/len(local) 之后。若本机因数据面异常（现场 202 有大量
+	// "region ... has no live copy"）导致 localRegionLoad 报错、或本地 region 计数为 0，
+	// 均衡轮会在打点前就 return，自愈永不执行 → 对端视图与本地 owner 长期不一致，
+	// 且日志上完全看不出（202 现场 0 条 route view heal 记录）。
+	// v2.6.0 A-6 追加：自愈必须与 balanceMu 解耦——它内部是跨节点 RPC，放在这里会让
+	// 一次慢拉取长期独占 balanceMu（20261217 真机 SQL 全线卡死）。现改为由
+	// balanceLoop 的独立自愈 tick 驱动（不持 balanceMu），见 startRouteViewHealLoop。
 	var candidates []string
 	for _, n := range e.mgr.ListNodes() {
 		if n.ID == e.selfID {
@@ -863,7 +876,7 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 			if spread <= balanceConvergedSpread {
 				e.logBalanceRound(counts, localCount, minRegions, "skip-no-spread", obs)
 				e.logBalanceSummary(migrated, counts, "converged", obs)
-				e.maybeHealRouteView("converged-check")
+				// v2.6.0 A-6：收敛态自愈交由独立自愈 tick（不持 balanceMu）执行。
 				return migrated, nil
 			}
 			heavy := heaviestNodeID(counts)
@@ -937,7 +950,7 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 	// converged=false 却 reason 看起来正常的组合；此时顺带做一次视图自愈兜底。
 	if _, _, spread, _ := balanceCountSpan(counts, e.selfID); spread > balanceConvergedSpread {
 		e.logBalanceSummary(migrated, counts, "max-migrations-not-converged", obs)
-		e.maybeHealRouteView("max-migrations")
+		// v2.6.0 A-6：自愈交由独立自愈 tick（不持 balanceMu）执行。
 	} else {
 		e.logBalanceSummary(migrated, counts, "max-migrations", obs)
 	}

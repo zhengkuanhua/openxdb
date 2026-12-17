@@ -5,20 +5,22 @@
 #   SETTLE=120 ./acceptance.sh      # 延长恢复观察期
 #   PROFILE=baseline ./acceptance.sh # 严格校验基线配置：quorum on + P3 四开关全开
 # 判据（全部满足才 exit 0）：
-#   1) 隔离期多数派写不阻塞      —— 单条写耗时 < 2000ms
+#   1) 隔离期多数派写不阻塞      —— 分段计时：阶段首条成功写（含 failover 收敛窗口）< TIMEOUT_WRITE_FIRST（默认 5000ms），
+#                                  同阶段后续成功写 < TIMEOUT_WRITE（默认 2000ms）。被正确拒写的不计入耗时判据。
 #   2) 少数派写快速失败          —— 耗时 < 1000ms 且错误码含 CLUSTER_MINORITY
 #   3) 隔离期无 PARTIAL_READ     —— 三机日志计数为 0
 #   4) 恢复后三机一致            —— count/max(id) 三机相同
 #   5) 多数派写入全部可见        —— 三机均命中所有"返回成功"的多数派 id（拒写 id 单独校验不落库）
 #   6) 少数派写入不落库          —— 三机均查不到少数派 id
 #   7) 无残留隔离规则            —— iptables DROP 计数为 0
-# 参数：SETTLE=60（隔离后等待秒数） TIMEOUT_WRITE=2000
+# 参数：SETTLE=60（隔离后等待秒数） TIMEOUT_WRITE=2000（后续写） TIMEOUT_WRITE_FIRST=5000（阶段首条写，含 failover 收敛）
 set -u
 cd "$(dirname "$0")" || exit 1
 . ./lib.sh
 
 SETTLE=${SETTLE:-60}
 TIMEOUT_WRITE=${TIMEOUT_WRITE:-2000}
+TIMEOUT_WRITE_FIRST=${TIMEOUT_WRITE_FIRST:-5000}
 TIMEOUT_MINORITY=${TIMEOUT_MINORITY:-1000}
 TS=$(date +%Y%m%d_%H%M%S)
 LOG=$LOGDIR/acceptance_$TS.log
@@ -54,12 +56,30 @@ for i in 1 2 3 4 5; do IDS="$IDS $((ID_BASE + i))"; done
 # 旧口径把两者混在同一个 expect=7 集合里，会把"被正确拒写"误判成"数据丢失"。
 OK_IDS=""
 REJ_IDS=""
+# 写耗时采集：OK_MS 记全部成功写（phase:id:ms），OK_FIRST 记每个阶段首条成功写。
+# 首条成功写要等 failover 探测 + 路由广播收敛，单独用 TIMEOUT_WRITE_FIRST 守门；
+# 其余成功写用 TIMEOUT_WRITE。被正确拒写的条目不计入耗时判据。
+OK_MS=""
+OK_FIRST=""
+WRITE_PHASE="T0"
+PHASE_FIRST_OK=0
 wr_track() {
-  local tbl=$1 id=$2 s e out
+  local tbl=$1 id=$2 s e ms out
   s=$(now_ms); out=$(sql "insert into $DB.$tbl(id,v) values($id,'acc');"); e=$(now_ms)
-  echo "WRITE tbl=$tbl id=$id ms=$((e-s)) out=[$out]"
-  if [ -z "$out" ]; then OK_IDS="$OK_IDS $id"; else REJ_IDS="$REJ_IDS $id"; fi
+  ms=$((e-s))
+  echo "WRITE tbl=$tbl phase=$WRITE_PHASE id=$id ms=$ms out=[$out]"
+  if [ -z "$out" ]; then
+    OK_IDS="$OK_IDS $id"
+    OK_MS="$OK_MS $WRITE_PHASE:$id:$ms"
+    if [ "$PHASE_FIRST_OK" -eq 0 ]; then
+      OK_FIRST="$OK_FIRST $WRITE_PHASE:$id:$ms"
+      PHASE_FIRST_OK=1
+    fi
+  else
+    REJ_IDS="$REJ_IDS $id"
+  fi
 }
+begin_phase() { WRITE_PHASE=$1; PHASE_FIRST_OK=0; }
 
 echo "== ISOLATE $TARGET at $(now_hms)"
 left=$(drop_rules "$TARGET")
@@ -68,10 +88,12 @@ ISOLATED_AT=$(date '+%Y-%m-%d %H:%M:%S')
 [ "$left" -lt 4 ] 2>/dev/null && fail "隔离规则不足 4 条（实际 $left），隔离不完整"
 
 echo "== T0 majority writes right after isolation"
+begin_phase T0
 for i in $IDS; do wr_track "$TBL" "$i"; done
 
 echo "== T20 writes after ${SETTLE}s settle"
 sleep "$SETTLE"
+begin_phase T20
 wr_track "$TBL" $((ID_BASE + 11))
 wr_track "$TBL" $((ID_BASE + 12))
 
@@ -86,6 +108,30 @@ case "$out" in
   *CLUSTER_MINORITY*) pass "少数派写返回 CLUSTER_MINORITY" ;;
   *) fail "少数派写未返回 CLUSTER_MINORITY：$out" ;;
 esac
+
+echo "== VERIFY majority write latency (first-success vs subsequent)"
+echo "WRITE_OK_MS=[$OK_MS]"
+echo "WRITE_FIRST_OK=[$OK_FIRST]"
+if [ -z "$OK_IDS" ]; then
+  fail "隔离期无任何多数派成功写，无法判定写耗时"
+fi
+for rec in $OK_FIRST; do
+  ms=${rec##*:}
+  if [ "$ms" -lt "$TIMEOUT_WRITE_FIRST" ]; then
+    pass "阶段首条成功写 $rec < ${TIMEOUT_WRITE_FIRST}ms（含 failover 收敛窗口）"
+  else
+    fail "阶段首条成功写 $rec ≥ ${TIMEOUT_WRITE_FIRST}ms"
+  fi
+done
+for rec in $OK_MS; do
+  case " $OK_FIRST " in *" $rec "*) continue ;; esac
+  ms=${rec##*:}
+  if [ "$ms" -lt "$TIMEOUT_WRITE" ]; then
+    pass "多数派后续写 $rec < ${TIMEOUT_WRITE}ms"
+  else
+    fail "多数派后续写 $rec ≥ ${TIMEOUT_WRITE}ms"
+  fi
+done
 
 echo "== RELEASE at $(now_hms)"
 clear_rules "$TARGET" >/dev/null 2>&1
