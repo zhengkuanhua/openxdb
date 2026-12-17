@@ -23,6 +23,7 @@ package sql
 import (
 	"log"
 	"sort"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -329,6 +330,28 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 	// 否则展示层显示 node-b、落盘视图却是空串，CONSISTENCY 只能报差异（现场 8 行
 	// owner_mismatch 的直接成因）。
 	changes = append(changes, adoptUnassignedOwnerChanges(unassigned, peerViews, e.selfID)...)
+	// v2.6.0 A-2（20261217 baseline F3/F5）：自愈改写必须过全局归属纪元授权闸门。
+	// 现场缺陷是"恢复节点用低于已知全局 epoch 的自我声明抢回 owner、且改写 epoch
+	// 取自对端条目本地自增值"，低纪元一旦落盘，多数票按"纪元高者胜"会把 owner
+	// 判给降级视图，写成功的数据留在原主成为孤儿（RPO≠0）。
+	healClusterEpoch := e.routeViewHealClusterEpoch()
+	authorized := make([]routeViewOwnerChange, 0, len(changes))
+	for _, ch := range changes {
+		ok, epoch := e.authorizeRouteViewHeal(ch)
+		if !ok {
+			continue
+		}
+		ch.Epoch = epoch
+		authorized = append(authorized, ch)
+	}
+	changes = authorized
+	// v2.6.0 A-2（baseline F4）：孤儿副本保护。某节点若在该 region 上登记了"推送
+	// 未覆盖的本地行"，说明那批已写入的数据就在它那边；把归属改判给"缺行方"会让
+	// 这批行彻底不可见（现场 203 的两个成功写就是这样丢的）。改判要么留给孤儿持有
+	// 者自己，要么等对账消化（孤儿登记清空）后再按常规流程走。
+	if len(changes) > 0 {
+		changes = e.filterOrphanUnsafeOwnerChanges(reason, changes, peers)
+	}
 	healed := 0
 	for _, ch := range changes {
 		if err := e.router.SetRegionNodeEpochSource(ch.RegionID, ch.To, ch.Epoch, routeViewHealSource); err != nil {
@@ -337,6 +360,11 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 			continue
 		}
 		healed++
+		// v2.6.0 A-2：改写结果同步进全局归属快照，后续自愈/接管按同一水位比较，
+		// 避免"路由条目 epoch 改了、快照还停在旧值"导致低纪元声明再度胜出。
+		if healClusterEpoch != 0 {
+			e.recordRegionEpochOwner(ch.RegionID, healClusterEpoch, ch.Epoch, ch.To)
+		}
 		from := ch.From
 		if from == "" {
 			from = "unassigned"
@@ -350,6 +378,80 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 		}
 	}
 	return healed + cleared
+}
+
+// routeViewHealClusterEpoch 自愈改写可用的全局归属授权纪元：
+// P1 启用且有取号源时取 clusterEpoch，否则 0（表示不做额外授权约束，零回归）。
+func (e *Executor) routeViewHealClusterEpoch() uint64 {
+	if e.epochSrc == nil || !e.p1Enabled() {
+		return 0
+	}
+	return e.epochSrc.Epoch()
+}
+
+// authorizeRouteViewHeal 自愈改写的归属纪元授权闸门（v2.6.0 A-2，baseline F3/F5）。
+//
+// 现场缺陷（20261217 baseline 三机真机复跑）：隔离恢复后 node-b 以"本地归属为空 +
+// 对端陈旧视图"的方式把 region 归属改回自己，改写 epoch 取的是对端条目的本地自增值
+// （11704782256752033800），低于前一次接管广播的权威 epoch
+// （11709912588979535900）。低纪元一旦落盘，多数票按"纪元高者胜"会把 owner 判给
+// 这个降级视图，而已写成功的数据留在原主成为无人对账的孤儿副本 → RPO≠0。
+//
+// 规则（P1 未启用 → 原样放行，零回归）：
+//  1. 水位取"路由条目 epoch / 本机归属快照 regionEpoch / 快照 clusterEpoch /
+//     全局授权 clusterEpoch"四者最大；改写 epoch 由水位抬升，不再沿用对端自增值；
+//  2. 目标是本机的改写（自我声明夺主）在水位不低于其声明时一律拒绝——恢复节点不得
+//     用低于已知全局 epoch 的自我声明参与 owner 竞争；
+//  3. 同一 term（= 接管广播使用的 clusterEpoch）内已被记录过 owner 的 region，不得
+//     再判给第二个 owner——failover-takeover-remote 之后 term 内单主。
+//
+// 返回 (是否放行, 授权后的改写 epoch)。
+func (e *Executor) authorizeRouteViewHeal(ch routeViewOwnerChange) (bool, uint64) {
+	if e.epochSrc == nil || !e.p1Enabled() {
+		return true, ch.Epoch
+	}
+	clusterEpoch := e.epochSrc.Epoch()
+
+	e.p1Mu.Lock()
+	snap, hasSnap := e.p1Epoch[ch.RegionID]
+	e.p1Mu.Unlock()
+
+	floor := e.regionEpochOf(ch.RegionID)
+	if hasSnap {
+		if snap.regionEpoch > floor {
+			floor = snap.regionEpoch
+		}
+		if snap.clusterEpoch > floor {
+			floor = snap.clusterEpoch
+		}
+	}
+	if clusterEpoch > floor {
+		floor = clusterEpoch
+	}
+
+	// 规则 3：同 term 内单主（failover-takeover-remote 之后的 term 冻结）。
+	// 判定用"全局授权纪元未超过快照接管 term"表达：只要本机看到的授权号还没新过
+	// 已记录 owner 的那次接管，就不允许自愈把归属改判给别人——改判必须由更新的
+	// failover/重指派（会带新的 clusterEpoch）发起。
+	if hasSnap && snap.owner != "" && snap.owner != ch.To &&
+		snap.clusterEpoch != 0 && clusterEpoch <= snap.clusterEpoch {
+		log.Printf("sql: route view heal: rid=%d reject second owner %q in term %d (owner=%q already decided)",
+			ch.RegionID, ch.To, snap.clusterEpoch, snap.owner)
+		return false, 0
+	}
+	// 规则 2：低纪元自我声明不得夺主。
+	if ch.To == e.selfID && ch.Epoch <= floor {
+		log.Printf("sql: route view heal: rid=%d reject low-epoch self claim by %q (epoch=%d <= floor=%d)",
+			ch.RegionID, ch.To, ch.Epoch, floor)
+		return false, 0
+	}
+	// 规则 1：统一由全局授权纪元抬升。
+	if floor == ^uint64(0) {
+		log.Printf("sql: route view heal: rid=%d reject rewrite %q -> %q (ownership epoch overflow)",
+			ch.RegionID, ch.From, ch.To)
+		return false, 0
+	}
+	return true, floor + 1
 }
 
 // clearSelfSourceOwner 清除 SourceOwner 指向本机自身的残留接管标记（v2.6.0 R5）。
@@ -449,4 +551,79 @@ func (e *Executor) HandlePeerRebalanceRequest(reason string) error {
 		log.Printf("sql: balance triggered by peer request (%s) done: migrated=%d", reason, migrated)
 	}()
 	return nil
+}
+
+// orphanHold 某节点对某 region 的孤儿副本登记（推送未覆盖的本地行数）。
+type orphanHold struct {
+	node string
+	rows int
+}
+
+// filterOrphanUnsafeOwnerChanges 过滤掉"把归属改判给缺行方"的自愈改写。
+//
+// v2.6.0 A-2（baseline F4）：region 推送时若接收端本地已有推送未覆盖的行，接收端
+// 会登记一条 orphan_replica（见 cluster.orphan_replica.go）。这条登记的含义是
+// "真实数据在它那边，我这边没有"。若此时按多数票/纪元把 owner 判给另一个没有这批
+// 数据的节点，写入就算"成功"也会立刻读不到——20261217 baseline 真机复跑中
+// node-c 上那两条成功写正是这样变成孤儿的（RPO≠0）。
+//
+// 判据保守且单向：
+//   - 改判目标自己就是孤儿持有者 → 放行（把归属交回数据所在方，反而让数据可见）；
+//   - 改判目标不是持有者、而别的节点持有 → 拒绝并记日志，等对账消化后再改判；
+//   - 探针不可用（旧节点/对端不可达）→ 不据此拦截，避免把兼容问题变成归属死锁。
+//
+// 纯读探针，不修改任何节点状态；不改变 region 数据与副本。
+func (e *Executor) filterOrphanUnsafeOwnerChanges(reason string, changes []routeViewOwnerChange, peers []string) []routeViewOwnerChange {
+	if e.mgr == nil || len(changes) == 0 {
+		return changes
+	}
+	holders := make(map[storage.ID][]orphanHold)
+	for _, id := range peers {
+		orphans, err := e.mgr.FetchOrphanReplicas(id)
+		if err != nil {
+			// 旧节点不识别该帧或对端不可达：跳过，不伪造"无孤儿"结论。
+			continue
+		}
+		for _, o := range orphans {
+			rid, perr := strconv.ParseUint(o.RegionID, 10, 64)
+			if perr != nil || o.Rows <= 0 {
+				continue
+			}
+			holders[storage.ID(rid)] = append(holders[storage.ID(rid)], orphanHold{node: id, rows: o.Rows})
+		}
+	}
+	if len(holders) == 0 {
+		return changes
+	}
+	return selectOrphanSafeOwnerChanges(reason, changes, holders)
+}
+
+// selectOrphanSafeOwnerChanges 判定逻辑本体（纯函数，便于单测覆盖三种分支）：
+//  1. 该 region 无孤儿登记 → 原样放行；
+//  2. 改判目标自己就是孤儿持有者 → 放行（归属交回数据所在方，数据反而可见）；
+//  3. 改判目标不是持有者、而别的节点持有孤儿行 → 丢弃该改写并记日志。
+func selectOrphanSafeOwnerChanges(reason string, changes []routeViewOwnerChange, holders map[storage.ID][]orphanHold) []routeViewOwnerChange {
+	kept := make([]routeViewOwnerChange, 0, len(changes))
+	for _, ch := range changes {
+		hs := holders[ch.RegionID]
+		if len(hs) == 0 {
+			kept = append(kept, ch)
+			continue
+		}
+		targetHolds := false
+		for _, h := range hs {
+			if h.node == ch.To {
+				targetHolds = true
+				break
+			}
+		}
+		if targetHolds {
+			kept = append(kept, ch)
+			continue
+		}
+		h := hs[0]
+		log.Printf("sql: route view heal(%s): rid=%d reject owner %q -> %q (orphan_replica rows=%d held by %q, pending reconcile)",
+			reason, ch.RegionID, ch.From, ch.To, h.rows, h.node)
+	}
+	return kept
 }

@@ -47,6 +47,10 @@ type Server struct {
 	// durable marker keys live under m:2pc:* (see txn2pc.go).
 	mu2pc      sync.Mutex
 	pending2pc map[string][]TxnOp
+	// orphans 孤儿副本账本（v2.6.0 A-2 / baseline F4）：区域推送时发现"本机已有
+	// 但推送未覆盖"的行即登记，保留到对账完成，供只读探针（GET_ORPHAN_REPLICAS）
+	// 暴露给归属收敛侧，避免孤儿数据被静默 retained。
+	orphans orphanLedger
 	// prepareFail 参与者 prepare 阶段故障注入（测试专用；nil = 正常路径）。
 	prepareFail func(txID string) error
 	// commitFail 参与者 commit 阶段故障注入（测试专用；nil = 正常路径）。
@@ -420,6 +424,9 @@ func (s *Server) handleConn(conn net.Conn) {
 		case msgNodeAppliedProbe:
 			// v2.6.0 P2：已应用位点探测（一问一答）
 			s.handleNodeAppliedProbe(conn, payload)
+		case msgOrphanProbe:
+			// v2.6.0 A-2（baseline F4）：孤儿副本只读探针（不改路由、不落盘）
+			s.handleOrphanProbe(conn, payload)
 		default:
 			return // 未知帧：断开
 		}
@@ -682,6 +689,14 @@ func (s *Server) applyPush(req *RegionPushReq) (RegionPushResp, error) {
 	if overwritten > 0 || localExtra > 0 {
 		log.Printf("cluster: %s: push region %d overwrites %d local rows, %d local rows not covered by push (retained, not deleted)",
 			s.SelfID, req.Region.RegionID, overwritten, localExtra)
+	}
+	// v2.6.0 A-2（baseline F4）：本机留有推送未覆盖的行 = 孤儿副本，必须显式登记
+	// 并保留到对账完成，不能只在日志里"retained"过去。归属收敛侧通过只读探针
+	// 看到这条登记，就不会再把 owner 判给缺行的一方。
+	if localExtra > 0 {
+		s.recordOrphanReplica(req.Region.RegionID, localExtra, "region-push:local-extra")
+		log.Printf("cluster: %s: orphan_replica region=%d rows=%d reason=region-push:local-extra pending-reconcile (kept locally, never silently dropped)",
+			s.SelfID, req.Region.RegionID, localExtra)
 	}
 	// 落盘 m:regions（路由表变更随数据同批次原子提交）
 	// v1.20.1 P0-1：装载完成先收敛"归属他人却标本地"的自相矛盾标记，

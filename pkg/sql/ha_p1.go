@@ -660,11 +660,42 @@ func dialTargetFromErr(err error) string {
 	return strings.TrimSuffix(rest, ":")
 }
 
+// sameTermOwnerConflict 判定"同一 term 内是否为同一 region 判出第二个 owner"。
+//
+// 背景（20261217 baseline 三机真机复跑 F5）：隔离恢复后 node-b 以更低
+// clusterEpoch 抢回 owner，与 node-a 在同一 region 上并存两个 owner；期间写入
+// 成功但落在无人读的一侧，构成 RPO≠0 的现场。failover 路径必须在真正发起
+// 接管前卡一道：本机快照已记录"term 内 owner=X"，若本次接管目标不是 X 且
+// 使用的 term 未超过该快照，则拒绝重指派——合法回迁/换主必须带更新的
+// clusterEpoch（AcquireEpoch 递增），不受影响。P1 关闭时整体跳过（零回归）。
+func (e *Executor) sameTermOwnerConflict(rid storage.ID, target string, clusterEpoch uint64) error {
+	if !e.p1Enabled() {
+		return nil
+	}
+	ep, ok := e.regionEpochView(rid)
+	if !ok || ep.owner == "" || ep.owner == target || ep.clusterEpoch == 0 {
+		return nil
+	}
+	if clusterEpoch > ep.clusterEpoch {
+		return nil
+	}
+	e.bumpRegionConflict() // 数据冲突标记：同 term 第二个 owner 被拒
+	return &SQLError{Msg: fmt.Sprintf(
+		"region %d owner already %s in term %d, refuse reassign to %s in the same term",
+		rid, ep.owner, ep.clusterEpoch, target)}
+}
+
 // tryFailoverTargetP1 将 region rg 重指派到候选目标 target：
 // 先在候选目标侧做持有校验（regionHoldsLocal），再取数据源、推送路由
 // （携带 clusterEpoch + 新 regionEpoch），最后本机更新路由 + 落盘 + 广播。
 // 持有校验失败返回 isHeldElsewhere 错误（调用方跳过该候选）。
 func (e *Executor) tryFailoverTargetP1(rg sharding.RegionInfo, downID, target string, clusterEpoch uint64) error {
+	// v2.6.0 A-2（baseline F5）：同一 term 内不得为同一 region 判出第二个 owner。
+	// 现场（20261217 baseline 三机复跑）node-b 恢复后以更低纪元抢回 owner，与
+	// node-a 在同一 region 上并存两个 owner，写成功的行落在没人读的那一侧。
+	if err := e.sameTermOwnerConflict(rg.RegionID, target, clusterEpoch); err != nil {
+		return err
+	}
 	// v2.6.0 R7-4 ①：候选目标可达性前置判定。被隔离节点在心跳判 DOWN 之前
 	// 仍是合法候选，直接走 holdsRegion 会在协议层 dialTimeout(3s) 上空等；
 	// 这里用 300ms 探活（按节点缓存 2s）先把它筛掉，返回 isNodeUnreachable，
