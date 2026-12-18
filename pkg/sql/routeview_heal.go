@@ -109,6 +109,17 @@ type routeViewOwnerChange struct {
 	// 因此引入"单方主张"这一显式判据：本机没有任何对端背书的声明不能压过对端
 	// 共识，允许按统一裁决改判（epoch 由全局水位抬升，落盘后全局可比）。
 	SoloClaim bool
+	// DeadOwner 表示本次改判的原 owner（From）已不在存活集合内，且存活节点已构成
+	// 多数派（N/2+1）。v2.6.0 A-8（真机 20261218 第二轮 baseline）现场活锁：
+	// 三节点隔离 node-c 后，node-a/node-b 上部分 region 的 owner 仍是 node-c，
+	// reconcile 已算出"存活侧一致指向存活副本持有者"，但授权闸门把它钉死两处——
+	// ① A-4 的 SoloClaim 要求 peerCount>=2，三节点单点失联时 peerCount=1 恒不成立；
+	// ② 三端 regionEpoch 各自自增、不可比，本机快照纪元更高即被判"陈旧来源"。
+	// 结果归属无法改判，region 只能以 takeover 副本对外服务并全程返回 PARTIAL_READ，
+	// 隔离期多数派写 0 成功（65s 内 552 次 reject low-epoch self claim）。死主接管
+	// 属于集群级 failover 语义，授权来源是"存活多数派"本身，因此不受 term 冻结与
+	// 不可比纪元约束；少数派（存活数 < quorum）不得置位。
+	DeadOwner bool
 }
 
 // routeViewOwner 单个 owner 在某 region 上的得票与最高纪元。
@@ -164,12 +175,29 @@ func pickAuthoritativeOwner(tally map[string]*routeViewOwner, peerCount int) *ro
 	return best
 }
 
-// reconcileRouteViewOwners 计算"本机视图应如何按权威值改写"。
+// reconcileRouteViewOwners 兼容封装：调用方不提供存活对端信息时，死主接管（A-8）
+// 判定不生效，行为与 A-4 版本完全一致（既有单测与不带存活信息的调用零回归）。
+func reconcileRouteViewOwners(self map[storage.ID]sharding.RegionInfo, peers []map[storage.ID]sharding.RegionInfo) []routeViewOwnerChange {
+	return reconcileRouteViewOwnersAlive(self, peers, nil, "")
+}
+
+// stringInSlice 判断 id 是否在字符串切片中（v2.6.0 A-8 存活集合判定用）。
+func stringInSlice(list []string, id string) bool {
+	for _, s := range list {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
+// reconcileRouteViewOwnersAlive 计算"本机视图应如何按权威值改写"，并额外按
+// alivePeers（成功取回视图的对端 id）判定本条改判是否属于"死主接管"（A-8）。
 //
 // self=本机视图（Node 已补记为具体节点 id），peers=各存活对端的视图。
 // 返回需要改写的条目（只含 owner 与本机不同的 region）；纯内存计算，无副作用、
 // 无网络、无落盘，便于单元测试直接覆盖"多数票覆盖""高纪元不被降级"等场景。
-func reconcileRouteViewOwners(self map[storage.ID]sharding.RegionInfo, peers []map[storage.ID]sharding.RegionInfo) []routeViewOwnerChange {
+func reconcileRouteViewOwnersAlive(self map[storage.ID]sharding.RegionInfo, peers []map[storage.ID]sharding.RegionInfo, alivePeers []string, selfID string) []routeViewOwnerChange {
 	if len(self) == 0 || len(peers) == 0 {
 		return nil
 	}
@@ -229,7 +257,17 @@ func reconcileRouteViewOwners(self map[storage.ID]sharding.RegionInfo, peers []m
 		// A-2/A-3 的纪元与冻结规则处理，不做自判胜。
 		soloClaim := selfVote != nil && selfVote.peerVotes == 0 &&
 			peerCount >= 2 && best.peerVotes == peerCount
-		if selfVote != nil && selfVote.epoch > best.epoch && !soloClaim {
+		// v2.6.0 A-8：死主接管候选——本机视图记录的原 owner 不是本机、且不在存活
+		// 对端集合内（已失联），而权威值指向的候选 owner 在存活集合内。此形态下
+		// "本地纪元更新不降级"的防线不再适用：它防的是陈旧端反向覆盖，而死主已经
+		// 不可能再写数据，继续固守只会让 region 永久停留在 PARTIAL_READ 不可写。
+		deadOwner := false
+		if len(alivePeers) > 0 && selfID != "" && curOwner != selfID && best.node != curOwner {
+			// 存活集合 = 本机 + 成功取回视图的对端：目标 owner 是本机时同样算存活。
+			targetAlive := best.node == selfID || stringInSlice(alivePeers, best.node)
+			deadOwner = !stringInSlice(alivePeers, curOwner) && targetAlive
+		}
+		if selfVote != nil && selfVote.epoch > best.epoch && !soloClaim && !deadOwner {
 			// 本地纪元更新：说明本机持有更晚的 owner 变更，不降级（避免被陈旧端
 			// 反向覆盖，这正是"陈旧端把新主改回去"的防线）。单方主张除外（A-4）。
 			continue
@@ -246,6 +284,7 @@ func reconcileRouteViewOwners(self map[storage.ID]sharding.RegionInfo, peers []m
 			PeerBacked:     best.peerVotes > 0,
 			AuthorityEpoch: best.epoch,
 			SoloClaim:      soloClaim,
+			DeadOwner:      deadOwner,
 		})
 	}
 	return out
@@ -393,6 +432,9 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 		return cleared
 	}
 	var peerViews []map[storage.ID]sharding.RegionInfo
+	// alivePeers 记录真正取回视图的对端：FetchRouteView 成功即证明该节点此刻可达，
+	// 死主接管（A-8）用它区分"存活副本持有者"与"失联原主"。
+	alivePeers := make([]string, 0, len(peers))
 	for _, id := range peers {
 		routes, err := e.mgr.FetchRouteView(id)
 		if err != nil {
@@ -400,6 +442,7 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 			log.Printf("sql: route view heal(%s): fetch view from %s failed: %v", reason, id, err)
 			continue
 		}
+		alivePeers = append(alivePeers, id)
 		m := make(map[storage.ID]sharding.RegionInfo, len(routes))
 		for _, rg := range routes {
 			if rg.Node == "" {
@@ -412,7 +455,10 @@ func (e *Executor) healRouteViewsFromPeers(reason string) int {
 	if len(peerViews) == 0 {
 		return cleared
 	}
-	changes := reconcileRouteViewOwners(self, peerViews)
+	changes := reconcileRouteViewOwnersAlive(self, peerViews, alivePeers, e.selfID)
+	// v2.6.0 A-8：复核"死主接管"是否具备授权来源（存活侧达到多数派），
+	// 少数派场景撤销标记，交由原闸门继续约束。
+	changes = e.markDeadOwnerTakeovers(changes, alivePeers)
 	// v2.6.0 A-6：三端视图完全一致（无任何 owner 差、也无缺省归属）时直接返回，
 	// 不再走后续授权闸门与落盘路径。现场每一轮 10s 自愈都会把 85 个 region 全量
 	// 过一遍闸门，即使一条都不需要改，也要为每条构造 fmt 参数（拒绝日志），是
@@ -497,6 +543,60 @@ func (e *Executor) routeViewHealClusterEpoch() uint64 {
 	return e.epochSrc.Epoch()
 }
 
+// markDeadOwnerTakeovers 标记"原 owner 已失联"的归属改判（v2.6.0 A-8）。
+//
+// 现场缺陷（20261218 真机第二轮 baseline）：三节点隔离 node-c，node-a 上部分 region
+// 的 owner 仍是 node-c。reconcile 每轮都已算出"存活侧一致指向存活副本持有者"的改判，
+// 但授权闸门把它连续拒绝 552 次（reject low-epoch self claim）：
+//   - A-4 的 SoloClaim 门槛是 peerCount>=2，三节点单点失联时存活对端只有 1 个，
+//     该判据恒不成立，无法走"对端共识穿透"通道；
+//   - 三端 regionEpoch 各自自增不可比，本机快照纪元更高即被判"陈旧来源"。
+//
+// 于是归属永久无法改判，region 只能以 takeover 副本对外服务并全程返回
+// PARTIAL_READ，隔离期 7 条多数派写 0 成功，验收 FAIL（数据本身一致、无 RPO 损失）。
+//
+// 判据（三者同时满足才置位 DeadOwner）：
+//  1. From（本机视图记录的原 owner）不是本机，且不在存活集合内（FetchRouteView 失败）；
+//  2. 改判目标 To 在存活集合内——否则等于把归属指给另一个死节点；
+//  3. 存活集合（本机 + 取回视图的对端）达到多数派 N/2+1：少数派不得把失联原主的
+//     归属单方面划给自己，这是本修复与"少数派抢主"的分界线。
+func (e *Executor) markDeadOwnerTakeovers(changes []routeViewOwnerChange, alivePeers []string) []routeViewOwnerChange {
+	if len(changes) == 0 || e.mgr == nil || e.selfID == "" {
+		return changes
+	}
+	alive := make(map[string]struct{}, len(alivePeers)+1)
+	alive[e.selfID] = struct{}{}
+	for _, id := range alivePeers {
+		alive[id] = struct{}{}
+	}
+	total := len(e.mgr.ListNodes())
+	if total <= 1 {
+		return changes
+	}
+	if len(alive) < total/2+1 {
+		// 少数派：不授予死主接管权，撤销 reconcile 已给出的候选标记，
+		// 交由原闸门（term 冻结 / 纪元比较）继续约束。
+		for i := range changes {
+			changes[i].DeadOwner = false
+		}
+		return changes
+	}
+	for i := range changes {
+		from := changes[i].From
+		if from == "" || from == e.selfID {
+			continue
+		}
+		if _, ok := alive[from]; ok {
+			continue
+		}
+		if _, ok := alive[changes[i].To]; !ok {
+			continue
+		}
+		changes[i].DeadOwner = true
+	}
+	return changes
+}
+
 // authorizeRouteViewHeal 自愈改写的归属纪元授权闸门（v2.6.0 A-2，baseline F3/F5）。
 //
 // 现场缺陷（20261217 baseline 三机真机复跑）：隔离恢复后 node-b 以"本地归属为空 +
@@ -535,6 +635,18 @@ func (e *Executor) authorizeRouteViewHeal(ch routeViewOwnerChange) (bool, uint64
 	}
 	if clusterEpoch > floor {
 		floor = clusterEpoch
+	}
+
+	// v2.6.0 A-8：原主已失联的死主接管直接放行。授权来源是"存活多数派"自身
+	// （markDeadOwnerTakeovers 已校验存活数 >= N/2+1、目标在存活侧、From 不可达），
+	// 因此不受 term 冻结与不可比 regionEpoch 约束；epoch 仍由全局水位统一抬升，
+	// 落盘后全局可比，不会把低纪元再一次写回。
+	if ch.DeadOwner {
+		if floor == ^uint64(0) {
+			noteHealReject("epoch-overflow", fmt.Sprintf("rid=%d %q -> %q", ch.RegionID, ch.From, ch.To))
+			return false, 0
+		}
+		return true, floor + 1
 	}
 
 	// v2.6.0 A-3：判定权威来源是否"同代"。只有对端背书、且其权威纪元不低于本机
