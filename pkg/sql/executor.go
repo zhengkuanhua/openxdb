@@ -122,6 +122,10 @@ type Executor struct {
 	p3Fenced      uint64    // 分区期被拒绝的写入次数（观测）
 	p3Recovered   uint64    // 分区恢复收敛次数（观测）
 	p3RouteResync func()    // 分区恢复后拉取权威路由视图钩子（db.StartCluster 装配）
+	// v2.6.0 A-10：regionOwnerFence 发现"改判目标就是本机但本地路由条目落后"
+	// 时，允许一次有界短等待（催权威视图拉取 + 轮询收敛）。p3LastNudge 记录
+	// 上次催拉取的时间，避免逐语句 nudge 打爆对端（节流间隔见 regionViewNudgeMinGap）。
+	p3LastNudge time.Time
 	// P9 HA（D4.5 Phase 9 / 候选 B）：集群轨归属纪元通知（NEW-1 与 T3 同源
 	// masterEpoch 恒 0 收口）。本机接管 region 成功后经 p9OwnershipNotify
 	// 通知 db 层推进集群轨 term（见 ha_p9.go）；nil = 未装配（空操作零回归）。

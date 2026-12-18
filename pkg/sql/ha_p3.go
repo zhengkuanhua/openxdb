@@ -166,6 +166,18 @@ func (e *Executor) regionOwnerFence(rid storage.ID) error {
 	if rg.RegionEpoch >= ep.regionEpoch {
 		return nil // 路由视图已收敛到快照纪元（owner 变更已生效，走归属路由）
 	}
+	// v2.6.0 A-10（真机 I3 矩阵暴露）：改判目标就是本机时，本地路由条目落后
+	// 只是"视图追得慢"，并不表示本机已不是 owner。此时立刻拒写属于新 owner
+	// 自伤拒写（真机现象：隔离第三台后首次写被判
+	// "reassigned to node-a ... local route view epoch is stale"）。
+	// 处理：仅当 ep.owner == selfID 且存在远端 peer 时，做一次有界短等待——
+	// 催一次权威视图拉取并轮询本地条目，收敛到快照纪元即放行；等待超时仍
+	// 陈旧则照旧拒写（保守语义不变：非本机目标、单机、重启未确认场景不受影响）。
+	if ep.owner == e.selfID && e.hasRemotePeer() {
+		if e.waitRegionEpochCatchUp(rid, ep.regionEpoch) {
+			return nil
+		}
+	}
 	e.p3Mu.Lock()
 	e.p3Fenced++
 	e.p3Mu.Unlock()
@@ -205,6 +217,44 @@ func (e *Executor) scheduleRouteResync() {
 		return
 	}
 	go fn()
+}
+
+// v2.6.0 A-10：改判目标即本机时，等待本地路由条目追上快照纪元的时间参数。
+const (
+	// regionViewCatchUpWait 单次写可接受的最大等待（超过即按陈旧拒写）。
+	regionViewCatchUpWait = 800 * time.Millisecond
+	// regionViewCatchUpPoll 轮询本地路由条目的间隔。
+	regionViewCatchUpPoll = 20 * time.Millisecond
+	// regionViewNudgeMinGap 两次"催权威视图拉取"之间的最小间隔（节流）。
+	regionViewNudgeMinGap = 100 * time.Millisecond
+)
+
+// waitRegionEpochCatchUp 在"改判目标就是本机、本地路由条目仍落后"的窗口内
+// 做一次有界等待：先按节流间隔催一次权威视图拉取（scheduleRouteResync），
+// 再轮询本地路由条目，收敛到 wantEpoch 即返回 true；超时返回 false，
+// 由调用方按陈旧拒写处理。返回 true 表示"本机作为新 owner 的视图已就绪"。
+func (e *Executor) waitRegionEpochCatchUp(rid storage.ID, wantEpoch uint64) bool {
+	if rg, ok := e.router.FindRegion(rid); ok && rg.RegionEpoch >= wantEpoch {
+		return true
+	}
+	now := time.Now()
+	e.p3Mu.Lock()
+	nudge := now.Sub(e.p3LastNudge) >= regionViewNudgeMinGap
+	if nudge {
+		e.p3LastNudge = now
+	}
+	e.p3Mu.Unlock()
+	if nudge {
+		e.scheduleRouteResync()
+	}
+	deadline := now.Add(regionViewCatchUpWait)
+	for time.Now().Before(deadline) {
+		time.Sleep(regionViewCatchUpPoll)
+		if rg, ok := e.router.FindRegion(rid); ok && rg.RegionEpoch >= wantEpoch {
+			return true
+		}
+	}
+	return false
 }
 
 // SetPartitionRouteResync 装配分区恢复后的权威路由拉取钩子（db.StartCluster
