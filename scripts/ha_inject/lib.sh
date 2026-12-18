@@ -69,13 +69,28 @@ wr() {
 }
 
 # ---- 隔离规则：双向 DROP，排除 lo，避免把本机回环端口一起拦死 ----
+# iso_drop_count：只统计"本验收端口"的 DROP 规则条数。
+# 不能直接用 `iptables -S | grep -c DROP`：宿主机可能自带与本验收无关的 DROP
+# 规则（真机 20261218 在 203 上计到 Docker 的 DOCKER-ISOLATION-STAGE-2 两条），
+# 导致"残留规则=0"判据永久误判。这里只匹配 --dport <验收端口> 的规则，
+# 与 isolation.sh 关心的口径对齐。
+iso_drop_count() {
+  local ip=$1 list c=0 p
+  list=$(ssh $SSH_OPTS root@"$ip" 'iptables -S' 2>/dev/null | grep DROP || true)
+  for p in $PORTS $EXTRA_PORTS; do
+    c=$((c + $(printf '%s\n' "$list" | grep -c -- "--dport $p " || true)))
+  done
+  echo "$c"
+}
+
 drop_rules() {
   local ip=$1 extra=""
   [ -n "$EXTRA_PORTS" ] && extra=$EXTRA_PORTS
   ssh $SSH_OPTS root@"$ip" "for p in $PORTS $extra; do \
       iptables -C INPUT ! -i lo -p tcp --dport \$p -j DROP 2>/dev/null || iptables -I INPUT ! -i lo -p tcp --dport \$p -j DROP; \
       iptables -C OUTPUT ! -o lo -p tcp --dport \$p -j DROP 2>/dev/null || iptables -I OUTPUT ! -o lo -p tcp --dport \$p -j DROP; \
-    done; iptables -S | grep -c DROP" 2>&1
+    done" >/dev/null 2>&1
+  iso_drop_count "$ip"
 }
 
 # 清规则做成多轮删除，保证重复执行/半途失败后仍能回到干净状态
@@ -85,7 +100,8 @@ clear_rules() {
   ssh $SSH_OPTS root@"$ip" "for i in 1 2 3; do for p in $PORTS $extra; do \
       iptables -D INPUT ! -i lo -p tcp --dport \$p -j DROP 2>/dev/null; \
       iptables -D OUTPUT ! -o lo -p tcp --dport \$p -j DROP 2>/dev/null; \
-    done; done; iptables -S | grep -c DROP" 2>&1
+    done; done" >/dev/null 2>&1
+  iso_drop_count "$ip"
 }
 
 # ---- 基线配置读取（验收基线：quorum on + P3 四开关全开）----

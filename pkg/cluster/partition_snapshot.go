@@ -22,6 +22,15 @@ const PartitionSnapshotTTL = 2 * time.Second
 // 返回本次采样结果。探活在 m.mu 之外进行（见 PartitionStatus），
 // 期间不阻塞心跳/注册写路径。
 func (m *Manager) RefreshPartitionSnapshot() PartitionStatus {
+	// v2.6.0 A-7：刷新开始即置 busy，使写路径在 watcher 采样期间走
+	// stale-while-refresh 沿用旧快照。原实现只在 PartitionMinority 内部置
+	// busy，watcher 直接调本函数时 busy 恒为 false，写路径看到"快照过期且
+	// 无人刷新"就会自己再采一次样，stale 保护形同虚设（真机 20261218 实测
+	// 单条写被拖到 3.5s/6.7s）。
+	m.snapMu.Lock()
+	m.snapBusy = true
+	m.snapMu.Unlock()
+
 	ps := m.PartitionStatus()
 
 	m.snapMu.Lock()
@@ -43,16 +52,21 @@ func (m *Manager) PartitionSnapshot() (PartitionStatus, bool) {
 	return m.snap, true
 }
 
+// partitionSnapshotHardStale 快照的绝对过期上限。
+// 超过该上限（watcher 长时间未跑，例如 goroutine 卡死）才允许写路径做一次
+// 同步兜底采样，避免陈旧结论永久生效；正常 stale（2s~30s）一律沿用旧快照。
+const partitionSnapshotHardStale = 30 * time.Second
+
 // PartitionMinority 写授权热路径判定：本节点是否处于分区少数派。
 //
-// 三级口径：
+// 四级口径（v2.6.0 A-7 修订）：
 //  1. 快照新鲜（未超过 maxAge）→ 直接返回快照结论，零 IO；
-//  2. 快照过期且无人刷新 → 本调用者做一次真实采样（成为唯一刷新者）；
-//  3. 快照过期但已有刷新者 → 沿用旧快照返回（stale-while-refresh，不阻塞
-//     写路径）。
-//
-// known=false 仅出现在"从未采样且无快照可沿用"的极窄窗口（进程刚启动、
-// watcher 尚未跑一轮），此时调用方应按放行处理，保持零回归。
+//  2. 快照过期但未超 hardStale → **仍沿用旧快照返回**，不阻塞写路径
+//     （v2.6.0 A-7 核心修复：原实现在"过期且 busy=false"时由调用者同步
+//     采样，而 watcher 刷新从不置 busy，导致写热路径频繁真实探活）；
+//  3. 快照过期且超 hardStale，或从未采样 → 由一个调用者做同步兜底采样
+//     （探活本身已按 partitionProbeTimeout 并行收敛，最坏 800ms）；
+//  4. 从未采样但有刷新者 → known=false，调用方放行，保持零回归。
 func (m *Manager) PartitionMinority(maxAge time.Duration) (minority bool, known bool) {
 	if maxAge <= 0 {
 		maxAge = PartitionSnapshotTTL
@@ -60,9 +74,15 @@ func (m *Manager) PartitionMinority(maxAge time.Duration) (minority bool, known 
 
 	m.snapMu.Lock()
 	ps, at, has := m.snap, m.snapAt, !m.snapAt.IsZero()
-	fresh := has && time.Since(at) <= maxAge
+	age := time.Duration(0)
+	if has {
+		age = time.Since(at)
+	}
+	fresh := has && age <= maxAge
+	hardStale := has && age > partitionSnapshotHardStale
 	busy := m.snapBusy
-	if !fresh && !busy {
+	claim := (hardStale || !has) && !busy
+	if claim {
 		m.snapBusy = true
 	}
 	m.snapMu.Unlock()
@@ -70,13 +90,17 @@ func (m *Manager) PartitionMinority(maxAge time.Duration) (minority bool, known 
 	if fresh {
 		return !ps.MajorityOK, true
 	}
+	if has && !hardStale {
+		// 过期但未超硬上限：沿用旧快照，写路径零 IO。
+		return !ps.MajorityOK, true
+	}
+	if has && busy {
+		// 已超硬上限但别人正在刷新：沿用旧快照，不排队等采样。
+		return !ps.MajorityOK, true
+	}
 	if !has && busy {
 		// 无任何快照且别人正在采样：放行，避免启动期误拒。
 		return false, false
-	}
-	if has && busy {
-		// 有旧快照、别人正在刷新：沿用旧快照（stale-while-refresh）。
-		return !ps.MajorityOK, true
 	}
 
 	ps = m.PartitionStatus()

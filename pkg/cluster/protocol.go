@@ -208,6 +208,16 @@ func parseTs(payload []byte) (int64, error) {
 // dialTimeout 节点链路连接超时。
 const dialTimeout = 3 * time.Second
 
+// dialWithTimeout 按调用方指定超时连接节点链路（<=0 回退 dialTimeout）。
+// v2.6.0 A-7：分区采样属于写授权热路径，需要比心跳链路更短的收敛上限，
+// 因此拨号超时必须可由调用方收窄，不能固定绑死 dialTimeout。
+func dialWithTimeout(addr string, timeout time.Duration) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = dialTimeout
+	}
+	return net.DialTimeout("tcp", addr, timeout)
+}
+
 func dial(addr string) (net.Conn, error) {
-	return net.DialTimeout("tcp", addr, dialTimeout)
+	return dialWithTimeout(addr, dialTimeout)
 }

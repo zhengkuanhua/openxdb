@@ -100,15 +100,30 @@ func (h *heartbeatLoop) pingNode(n NodeInfo, now int64) {
 // Probe 对单个注册节点做一次 PING/PONG 探活（P0 HA 升主多数派仲裁用）。
 // 可达返回 true；地址缺失/拨号失败/超时/非法响应返回 false。不修改节点状态。
 func (m *Manager) Probe(id string) bool {
+	return m.probeWithTimeout(id, dialTimeout)
+}
+
+// probeWithTimeout 带整体超时的 PING/PONG 探活。
+// v2.6.0 A-7：原实现只用 dialTimeout 限制拨号，连接建立后读帧无 deadline——
+// 对端 accept 却不回包时 readFrame 会永久阻塞，把调用方（分区采样）拖死。
+// 这里在拨号之外统一设置连接 deadline，使"连接 + 写帧 + 读帧"整体不超过
+// timeout，保证写授权热路径上的探测有确定上界。
+func (m *Manager) probeWithTimeout(id string, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = dialTimeout
+	}
 	addr, err := m.NodeAddr(id)
 	if err != nil {
 		return false
 	}
-	conn, err := dial(addr)
+	conn, err := dialWithTimeout(addr, timeout)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return false
+	}
 	if err := writeFrame(conn, msgPing, pingPayload(time.Now().UnixMilli())); err != nil {
 		return false
 	}
