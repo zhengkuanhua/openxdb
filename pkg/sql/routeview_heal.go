@@ -242,6 +242,14 @@ func reconcileRouteViewOwnersAlive(self map[storage.ID]sharding.RegionInfo, peer
 		}
 		if len(tally) < 2 {
 			// 各端一致（或只有一端有该 region）：无需改写。
+			// v2.6.0 A-9：但"各端一致地指向一个已失联的 owner"并不等于视图一致，
+			// 而是集体停在死主上——reconcile 靠票数分歧驱动，这种形态永远算不出
+			// 改判，A-8 的死主接管因此拿不到候选（20261218 真机 baseline 实测：
+			// 隔离 node-c 后 201/202 视图都仍是 node-c，写路径持续 PARTIAL_READ）。
+			// 这里单独识别，仍由 markDeadOwnerTakeovers 复核多数派授权。
+			if ch, ok := deadOwnerTakeoverChange(rid, curOwner, selfID, alivePeers); ok {
+				out = append(out, ch)
+			}
 			continue
 		}
 		peerCount := len(peers)
@@ -541,6 +549,55 @@ func (e *Executor) routeViewHealClusterEpoch() uint64 {
 		return 0
 	}
 	return e.epochSrc.Epoch()
+}
+
+// deadOwnerTakeoverChange 识别"存活侧集体停在已失联 owner 上"的死主接管改判（v2.6.0 A-9）。
+//
+// 动机（20261218 A-8 真机 baseline）：三节点隔离 node-c 后，201 与 202 的视图都仍记录
+// owner=node-c，两端完全一致 → reconcile 需要的"归属分歧"（len(tally)>=2）压根不成立，
+// A-8 的死主分支永远进不去；写路径则持续命中 PARTIAL_READ（本机 takeover 副本的
+// SourceOwner 仍指向死主 node-c，完整性无法验证），多数派写被全量拒绝，验收等价于
+// "集群不可写"。这是"一致地错"而非"一致地对"，必须在分歧判定之外单独识别。
+//
+// 判据（同时满足）：
+//  1. 本机视图记录的原 owner 非空、且不是本机；
+//  2. 原 owner 不在存活集合（本机 + 成功取回视图的对端）内；
+//  3. 本机是存活集合中按 region id 确定性选出的接管者：三节点隔离一台时存活侧是
+//     本机 + 1 个对端，若两端都认为"该我接"，会形成改判拉锯、epoch 互相抬升，
+//     所以按 region id 取模选唯一接管者，另一侧等它改判后经视图同步收敛。
+//
+// 多数派授权（存活数 >= N/2+1）不在这里校验：交由 markDeadOwnerTakeovers 统一复核，
+// 少数派场景会撤销 DeadOwner 标记，退回原闸门继续约束。
+func deadOwnerTakeoverChange(rid storage.ID, curOwner, selfID string, alivePeers []string) (routeViewOwnerChange, bool) {
+	if curOwner == "" || selfID == "" || curOwner == selfID {
+		return routeViewOwnerChange{}, false
+	}
+	alive := make([]string, 0, len(alivePeers)+1)
+	alive = append(alive, selfID)
+	for _, id := range alivePeers {
+		if id != selfID {
+			alive = append(alive, id)
+		}
+	}
+	sort.Strings(alive)
+	if len(alive) < 2 {
+		// 存活集合只有本机：没有任何第二个节点能证明死主真的不在，不得单方接管。
+		return routeViewOwnerChange{}, false
+	}
+	if stringInSlice(alive, curOwner) {
+		// 原 owner 仍在存活集合内：不属于死主，走常规分歧/纪元裁决。
+		return routeViewOwnerChange{}, false
+	}
+	to := alive[int(uint64(rid)%uint64(len(alive)))]
+	if to != selfID {
+		return routeViewOwnerChange{}, false
+	}
+	return routeViewOwnerChange{
+		RegionID:  rid,
+		From:      curOwner,
+		To:        selfID,
+		DeadOwner: true,
+	}, true
 }
 
 // markDeadOwnerTakeovers 标记"原 owner 已失联"的归属改判（v2.6.0 A-8）。
