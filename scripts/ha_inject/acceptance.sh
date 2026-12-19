@@ -8,6 +8,8 @@
 #   1) 隔离期多数派写不阻塞      —— 分段计时：阶段首条成功写（含 failover 收敛窗口）< TIMEOUT_WRITE_FIRST（默认 5000ms），
 #                                  同阶段后续成功写 < TIMEOUT_WRITE（默认 2000ms）。被正确拒写的不计入耗时判据。
 #   2) 少数派写快速失败          —— 耗时 < 1000ms 且错误码含 CLUSTER_MINORITY
+#                                  或 REGION_OWNER_UNREACHABLE（ha_write_owner_probe=on 时
+#                                  第一跳快判先于分区授权触发，语义同为拒写）
 #   3) 隔离期无 PARTIAL_READ     —— 三机日志计数为 0
 #   4) 恢复后三机一致            —— count/max(id) 三机相同
 #   5) 多数派写入全部可见        —— 三机均命中所有"返回成功"的多数派 id（拒写 id 单独校验不落库）
@@ -106,7 +108,8 @@ echo "MINORITY id=$((ID_BASE + 99)) ms=$MMS out=[$out]"
 if [ "$MMS" -lt "$TIMEOUT_MINORITY" ]; then pass "少数派写快速失败 ${MMS}ms"; else fail "少数派写耗时 ${MMS}ms ≥ ${TIMEOUT_MINORITY}ms"; fi
 case "$out" in
   *CLUSTER_MINORITY*) pass "少数派写返回 CLUSTER_MINORITY" ;;
-  *) fail "少数派写未返回 CLUSTER_MINORITY：$out" ;;
+  *REGION_OWNER_UNREACHABLE*) pass "少数派写返回 REGION_OWNER_UNREACHABLE（ha_write_owner_probe 快判，语义等同拒写）" ;;
+  *) fail "少数派写未返回拒写错误码（CLUSTER_MINORITY / REGION_OWNER_UNREACHABLE 均无）：$out" ;;
 esac
 
 echo "== VERIFY majority write latency (first-success vs subsequent)"

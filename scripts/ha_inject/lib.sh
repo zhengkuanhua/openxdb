@@ -104,19 +104,23 @@ clear_rules() {
   iso_drop_count "$ip"
 }
 
-# ---- 基线配置读取（验收基线：quorum on + P3 四开关全开）----
+# ---- 基线配置读取（验收基线：quorum on + P3 四开关全开；R7-5 两开关单列观测）----
 show_baseline_config() {
   local ip
   for ip in $NODES; do
-    echo "CONFIG $ip $(sql_on "$ip" "show config;" | grep -E 'ha_quorum_enabled|ha_election_prevote|ha_election_priority|ha_owner_lease_self_demote|ha_fence_hardening' | tr '\n' ' ')"
+    echo "CONFIG $ip $(sql_on "$ip" "show config;" | grep -E 'ha_quorum_enabled|ha_election_prevote|ha_election_priority|ha_owner_lease_self_demote|ha_fence_hardening|ha_failover_nothold_backoff|ha_write_owner_probe' | tr '\n' ' ')"
   done
 }
 
 # ---- 日志统计（隔离窗口内）----
+# R7-5 双口径：ha_failover_nothold_backoff=on 时明细日志按 60s 汇总，
+#   notheld        = 实际放行的明细日志条数（会被退避压低，不能当真实尝试数）
+#   notheld_sup    = 被抑制条数之和（日志内 `suppressed N similar skips`）
+#   notheld_real   = notheld + notheld_sup（与开关关闭时的历史口径可直接对照）
 log_stats() {
   local since=$1 ip out
   for ip in $NODES; do
-    out=$(ssh $SSH_OPTS root@"$ip" "journalctl -u $SVC --since '$since' --no-pager 2>/dev/null | awk '/fast-skipped/{a++} /failover route broadcast degraded/{b++} /PARTIAL_READ/{c++} /not held by candidate/{d++} /owner probe failed/{e++} /addr-mismatch/{f++} END{printf \"fast_skipped=%d degraded=%d partial_read=%d notheld=%d probe_failed=%d addrmismatch=%d\", a+0,b+0,c+0,d+0,e+0,f+0}'" 2>&1)
+    out=$(ssh $SSH_OPTS root@"$ip" "journalctl -u $SVC --since '$since' --no-pager 2>/dev/null | awk '/fast-skipped/{a++} /failover route broadcast degraded/{b++} /PARTIAL_READ/{c++} /not held by candidate/{d++; if (match(\$0, /suppressed [0-9]+ similar skips/)) { s=substr(\$0, RSTART+11, RLENGTH-11); sub(/ similar skips/, \"\", s); e+=s }} /owner probe failed/{f++} /addr-mismatch/{g++} END{printf \"fast_skipped=%d degraded=%d partial_read=%d notheld=%d notheld_sup=%d notheld_real=%d probe_failed=%d addrmismatch=%d\", a+0,b+0,c+0,d+0,e+0,d+e,f+0,g+0}'" 2>&1)
     echo "STAT $ip $out"
   done
 }
