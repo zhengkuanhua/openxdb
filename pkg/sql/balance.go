@@ -826,15 +826,13 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 	// 账本未装配（Manager 无 Server 注入）时 LocalOrphanRowCounts 返回 nil，不拦截。
 	orphanBlocked := 0
 	if held := e.mgr.LocalOrphanRowCounts(); len(held) > 0 {
-		// v2.6.0 B1（收敛，最小）：本机已是该 region 的 owner 时，本机行即权威，
-		// 早期 region-push 记下的 local-extra 属于过期账，必须清掉——否则 F-B1a
-		// 会永久拦住该 region 的归属迁移（现场 20261219 16:58：node-a 持有
-		// region 9223372036854776449 的 17 行孤儿登记，而路由已指向 node-a 自己，
-		// balance 每轮 SKIP 一次、永不收敛）。清除后该 region 恢复正常迁移资格。
-		held = e.clearStaleOrphanOwnedSelf(held)
-		if len(held) > 0 {
-			local, orphanBlocked = filterOrphanHeldRegions(local, held)
-		}
+		// v2.6.0 B1 复盘（20261219 19:xx 三机压测）：曾在这里加"本机已是 owner 就
+		// 清除孤儿登记"的收敛动作，实测有害——R1/R2 两轮里 node-c 对 region
+		// 9223372036854776449 先后登记 rows=4 / rows=6 的 local-extra，清账后
+		// SHOW ORPHAN REPLICAS 归零，但对应 2 行写成功的数据三机依旧读不到，
+		// 即"账本被清空、数据仍不可见"，可观测性反而变成假阴性。故此处只保留
+		// 单向止血：有登记就不搬 owner，登记本身必须留到真正并回（F-B1b）为止。
+		local, orphanBlocked = filterOrphanHeldRegions(local, held)
 	}
 	// v2.0.9 R2 F2-b：计数只计活节点（与上面 candidates 的存活口径一致），
 	// DOWN 节点名下的 region 单列为 pending（待回迁），不参与极差与收敛判定。
