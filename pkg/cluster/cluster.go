@@ -19,6 +19,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/zhengkuanhua/openxdb/pkg/storage"
 )
 
 // addrChangeWarned 记录已告警过的"同 node id 地址变更"组合（W18-3 诊断留痕）。
@@ -105,6 +107,8 @@ type Manager struct {
 	// nil = 未装配（纯测试 Manager / 单机路径），读取返回 nil 而不是伪造"无孤儿"。
 	orphanSrcMu sync.RWMutex
 	orphanSrc   func() []OrphanReplicaInfo
+	// v2.6.0 B1（收敛）：本机孤儿登记清除入口，由 Server.SetManager 注入；nil 表示未装配。
+	orphanForget func(rid storage.ID)
 
 	mu    sync.RWMutex
 	nodes map[string]*NodeInfo

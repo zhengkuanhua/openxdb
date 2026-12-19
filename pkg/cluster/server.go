@@ -214,7 +214,11 @@ func (s *Server) checkPushEpoch(clusterEpoch, regionEpoch uint64, rid storage.ID
 // v2.6.0 B1（F-B1c）：同时把本机孤儿账本读取入口注册进 Manager——SQL 层只持有
 // Manager，看不到 Server，`SHOW ORPHAN REPLICAS` 与均衡止血判据都经由该入口
 // 读本机登记（纯只读快照，不拨号、不修改任何状态）。
-func (s *Server) SetManager(m *Manager) { s.mgr = m; m.setLocalOrphanSource(s.OrphanReplicaStats) }
+func (s *Server) SetManager(m *Manager) {
+	s.mgr = m
+	m.setLocalOrphanSource(s.OrphanReplicaStats)
+	m.setLocalOrphanForget(func(rid storage.ID) { s.clearOrphanReplica(rid) })
+}
 
 // SetFullAlignHandler 注入 v1.7.0 全量对齐回调（db.StartCluster 装配
 // sql.Executor.PushAllRegionsToNode）；传 nil 恢复未装配（FULLALIGN_REQ 回执 Err）。

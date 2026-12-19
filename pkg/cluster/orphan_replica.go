@@ -238,3 +238,31 @@ func (m *Manager) LocalOrphanRowCounts() map[storage.ID]int {
 	}
 	return out
 }
+
+// setLocalOrphanForget 注入本机孤儿登记清除入口（v2.6.0 B1 收敛：region 已归本机所有时，
+// 本机行即权威，早期 push 记下的 local-extra 登记属于过期账，必须清掉，
+// 否则 F-B1a 会永久拦住该 region 的归属迁移）。provider 为 nil 时清除不生效。
+func (m *Manager) setLocalOrphanForget(f func(rid storage.ID)) {
+	if m == nil {
+		return
+	}
+	m.orphanSrcMu.Lock()
+	m.orphanForget = f
+	m.orphanSrcMu.Unlock()
+}
+
+// ForgetLocalOrphan 清除指定 region 的本机孤儿登记。仅在调用方已确认本机为当前 owner
+// （本机行即权威）时使用；未装配或 rid 不存在时无副作用。
+func (m *Manager) ForgetLocalOrphan(rid storage.ID) bool {
+	if m == nil {
+		return false
+	}
+	m.orphanSrcMu.RLock()
+	f := m.orphanForget
+	m.orphanSrcMu.RUnlock()
+	if f == nil {
+		return false
+	}
+	f(rid)
+	return true
+}
