@@ -10,7 +10,7 @@ source "$HERE/lib.sh"
 export NODES="192.168.100.201 192.168.100.202 192.168.100.203"
 export TARGET=192.168.100.203
 N1=192.168.100.201; N2=192.168.100.202; N3=192.168.100.203
-BASE=${BASE:-200000}
+BASE=${BASE:-}   # 留空则按集群当前 max(id) 自动推导，保证可重复跑而不撞已有主键
 RUNLOG=${RUNLOG:-/root/i1_i6_$(date +%Y%m%d_%H%M%S).log}
 PASS=0; FAIL=0; FAILS=""
 
@@ -121,6 +121,16 @@ if wait_nodes_up 120; then ok "前置 三机 DATA UP"; else ng "前置 三机未
 say "PRECHECK count: $N1=$(count_on $N1) $N2=$(count_on $N2) $N3=$(count_on $N3)"
 say "PRECHECK max: $N1=$(max_on $N1) $N2=$(max_on $N2) $N3=$(max_on $N3)"
 
+# ---- 注入 ID 基址：默认按当前 max(id) 上取整到 10 万网格，避免重复执行撞主键 ----
+if [ -z "${BASE:-}" ]; then
+  mx=$(max_on "$N1" | tr -dc '0-9')
+  mx=${mx:-0}
+  BASE=$(( (mx / 100000 + 1) * 100000 ))
+  say "BASE 自动推导=$BASE（集群 max(id)=$mx，注入区间 [BASE, BASE+40000) 与历史数据不重叠）"
+else
+  say "BASE 使用外部指定=$BASE"
+fi
+
 # ================= I1：owner/写入节点在 append 后、副本 ack 前被杀 =================
 say ""
 say "== I1 owner 进程在在途写期间被 SIGKILL（append 后 ack 前）=="
@@ -137,6 +147,8 @@ sleep 10
 read -r t1 l1 o1 <<< "$(verify_no_loss i1 | tail -1)"
 if [ "${t1:-0}" -gt 0 ] && [ "${l1:-1}" -eq 0 ]; then
   ok "I1 已确认写零丢失 acked=$t1 lost=0 单边可见=$o1"
+elif [ "${t1:-0}" -eq 0 ]; then
+  ng "I1 无可核对样本：击杀窗口内无写入成功（acked=0），本项未获得有效证据"
 else
   ng "I1 已确认写丢失 lost=${l1:-?}/acked=${t1:-?} 单边可见=${o1:-?}"
 fi
@@ -155,6 +167,8 @@ sleep 10
 read -r t2 l2 o2 <<< "$(verify_no_loss i2 | tail -1)"
 if [ "${t2:-0}" -gt 0 ] && [ "${l2:-1}" -eq 0 ]; then
   ok "I2 已确认写零丢失 acked=$t2 lost=0 单边可见=$o2"
+elif [ "${t2:-0}" -eq 0 ]; then
+  ng "I2 无可核对样本：击杀窗口内无写入成功（acked=0），本项未获得有效证据"
 else
   ng "I2 已确认写丢失 lost=${l2:-?}/acked=${t2:-?} 单边可见=${o2:-?}"
 fi
@@ -165,10 +179,11 @@ say "== I3 2:1 网络分区：隔离 $N3 =="
 bash "$HERE/isolation.sh" isolate "$N3" >/dev/null 2>&1
 sleep 20
 ID_MAJ=$((BASE + 20000))
+MAJ_ACCEPTED=0
 s=$(now_ms); out=$(sql "insert into p3ctl.t1(id,v) values($ID_MAJ,'maj');"); e=$(now_ms)
 ms=$((e - s))
 say "I3 majority_write id=$ID_MAJ ms=$ms out=[$out]"
-if [ -z "$out" ]; then ok "I3 多数派写成功 ${ms}ms"; else ng "I3 多数派写失败 out=[$out]"; fi
+if [ -z "$out" ]; then ok "I3 多数派写成功 ${ms}ms"; MAJ_ACCEPTED=1; else ng "I3 多数派写失败 out=[$out]"; fi
 if [ "$ms" -lt 5000 ]; then ok "I3 多数派写耗时 ${ms}ms < 5000ms"; else ng "I3 多数派写耗时 ${ms}ms 超门限"; fi
 ID_MIN=$((BASE + 20001))
 s=$(now_ms); out=$(sql_on "$N3" "insert into p3ctl.t1(id,v) values($ID_MIN,'min');"); e=$(now_ms)
@@ -192,11 +207,17 @@ bash "$HERE/isolation.sh" release "$N3" >/dev/null 2>&1
 if wait_nodes_up 150; then ok "I4 三机恢复 UP"; else ng "I4 三机未恢复 UP"; fi
 sleep 20
 if id_exists_on "$N3" "$ID_MIN"; then ng "I4 恢复后少数派被拒写出现（幻影行）"; else ok "I4 恢复后被拒写未出现"; fi
-if id_exists_on "$N2" "$ID_MAJ"; then
-  if id_exists_on "$N3" "$ID_MAJ"; then
-    ok "I4 被接受写已复制到全集群"
+if [ "${MAJ_ACCEPTED:-0}" = "1" ]; then
+  # 分区释放后副本异步追平，给最多 60s 收敛再判"是否复制到全集群"，避免把复制延迟误判成丢副本
+  maj_vis=0
+  for w in $(seq 1 20); do
+    if id_exists_on "$N2" "$ID_MAJ" && id_exists_on "$N3" "$ID_MAJ"; then maj_vis=1; break; fi
+    sleep 3
+  done
+  if [ "$maj_vis" = "1" ]; then
+    ok "I4 被接受写已复制到全集群（id=$ID_MAJ）"
   else
-    ng "I4 被接受写未复制到全集群"
+    ng "I4 被接受写未复制到全集群（id=$ID_MAJ 60s 内未三机可见）"
   fi
 else
   say "I4 SKIP 多数派写在 I3 阶段即被拒，没有被接受的写可核对（避免连带误判）"
@@ -253,8 +274,10 @@ for victim in "$N3" "$N2" "$N1"; do
   say "I6 round$round victim=$victim write id=$seq_id ms=$ms out=[$out]"
   if [ -z "$out" ]; then
     ok "I6 第${round}次轮转写入成功 ${ms}ms"
+    w_ok=1
   else
     ng "I6 第${round}次轮转写入失败 victim=$victim out=[$out]"
+    w_ok=0
   fi
   bash "$HERE/isolation.sh" release "$victim" >/dev/null 2>&1
   if wait_nodes_up 180; then ok "I6 第${round}次轮转三机恢复 UP"; else ng "I6 第${round}次轮转未恢复 UP"; fi
@@ -272,10 +295,14 @@ for victim in "$N3" "$N2" "$N1"; do
   else
     ng "I6 第${round}次轮转后三机 count 不一致 $c1/$c2/$c3"
   fi
-  if id_exists_on "$N1" "$seq_id" && id_exists_on "$N2" "$seq_id" && id_exists_on "$N3" "$seq_id"; then
-    ok "I6 第${round}次轮转写入全集群可见"
+  if [ "$w_ok" = "1" ]; then
+    if id_exists_on "$N1" "$seq_id" && id_exists_on "$N2" "$seq_id" && id_exists_on "$N3" "$seq_id"; then
+      ok "I6 第${round}次轮转写入全集群可见"
+    else
+      ng "I6 第${round}次轮转写入未全集群可见"
+    fi
   else
-    ng "I6 第${round}次轮转写入未全集群可见"
+    say "I6 第${round}次轮转 SKIP 可见性核对（本轮写入未成功，无有效样本）"
   fi
 done
 
