@@ -100,6 +100,11 @@ type Manager struct {
 	snapBusy bool
 	SelfID   string
 	SelfAddr string
+	// v2.6.0 B1（F-B1a/F-B1c）：本机孤儿副本账本读取入口。
+	// 由 Server.SetManager 注入（Server 持有账本，Manager 被 SQL 层持有），
+	// nil = 未装配（纯测试 Manager / 单机路径），读取返回 nil 而不是伪造"无孤儿"。
+	orphanSrcMu sync.RWMutex
+	orphanSrc   func() []OrphanReplicaInfo
 
 	mu    sync.RWMutex
 	nodes map[string]*NodeInfo

@@ -1204,6 +1204,9 @@ func (e *Executor) execStmt(sess *Session, stmt Stmt) (*Result, error) {
 		return e.execShowRegionRoutes(sess)
 	case *ShowStatsStmt:
 		return e.execShowStats(sess)
+	case *ShowOrphanReplicasStmt:
+		// v2.6.0 B1（F-B1c）：本机孤儿副本只读探针（验收脚本 FAIL 判据）。
+		return e.execShowOrphanReplicas(sess)
 	case *ShowConfigStmt:
 		return e.execShowConfig(sess, s)
 	case *ShowBackupStatusStmt:

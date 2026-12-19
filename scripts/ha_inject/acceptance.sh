@@ -15,6 +15,9 @@
 #   5) 多数派写入全部可见        —— 三机均命中所有"返回成功"的多数派 id（拒写 id 单独校验不落库）
 #   6) 少数派写入不落库          —— 三机均查不到少数派 id
 #   7) 无残留隔离规则            —— iptables DROP 计数为 0
+#   8) 无孤儿副本登记            —— 三机 SHOW ORPHAN REPLICAS 均为空（v2.6.0 B1 / F-B1c）：
+#                                  该账本为内存态，"跑完一轮仍非空"即代表本轮有客户端写成功
+#                                  却三机都读不到的行；孤儿非零一律判 FAIL
 # 参数：SETTLE=60（隔离后等待秒数） TIMEOUT_WRITE=2000（后续写） TIMEOUT_WRITE_FIRST=5000（阶段首条写，含 failover 收敛）
 set -u
 cd "$(dirname "$0")" || exit 1
@@ -49,6 +52,20 @@ if ! check_profile; then fail "基线配置不符合 PROFILE=baseline 口径"; f
 echo "== PRE $(now_hms)"
 sql "select count(*),max(id) from $DB.$TBL;"
 sql "show nodes;"
+
+echo "== PRE ORPHAN SCAN $(now_hms)"
+# 台账内存态：本轮开跑前应为空。非空说明上一轮残留（进程未重启）或本轮前已有不可见数据，
+# 直接判 FAIL，避免把"历史脏账"混进本轮结论。
+PRE_ORPHAN=$(orphan_scan)
+echo "$PRE_ORPHAN"
+if echo "$PRE_ORPHAN" | grep -q 'unsupported:'; then
+  fail "存在节点不支持 SHOW ORPHAN REPLICAS（二进制未更新）"
+fi
+if echo "$PRE_ORPHAN" | grep -q 'entries=[1-9]'; then
+  fail "开跑前已存在孤儿副本登记（应为空，数据面脏账未清）"
+else
+  pass "开跑前三机均无孤儿副本登记"
+fi
 
 ID_BASE=$(( $(date +%s) % 10000 * 10 ))
 IDS=""
@@ -200,6 +217,18 @@ echo "== RESIDUAL RULES"
 LEFT=$(clear_rules "$TARGET")
 echo "DROP_RULES_LEFT=$LEFT"
 [ "$LEFT" = "0" ] && pass "无残留隔离规则" || fail "残留 DROP 规则 $LEFT 条"
+
+echo "== POST ORPHAN SCAN $(now_hms)（恢复 15s 后复查：有登记即代表不可见数据）"
+POST_ORPHAN=$(orphan_scan)
+echo "$POST_ORPHAN"
+if echo "$POST_ORPHAN" | grep -q 'unsupported:'; then
+  fail "存在节点不支持 SHOW ORPHAN REPLICAS（二进制未更新）"
+fi
+if echo "$POST_ORPHAN" | grep -q 'entries=[1-9]'; then
+  fail "恢复后仍存在孤儿副本登记：客户端写成功但三机不可见的行尚未收敛（B1）"
+else
+  pass "恢复后三机孤儿副本台账已收敛为空"
+fi
 
 echo "== RESULT fails=$FAILS log=$LOG"
 if [ "$FAILS" -eq 0 ]; then echo "ACCEPTANCE PASS"; exit 0; else echo "ACCEPTANCE FAIL"; exit 1; fi

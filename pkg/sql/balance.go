@@ -811,6 +811,23 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 				skipped, balanceMigrationCooldownWindow, balanceMigrationCooldownLimit)
 		}
 	}
+	// v2.6.0 B1（F-B1a，最小止血）：本机对该 region 登记了孤儿副本时，禁止把它的
+	// owner 迁给缺行节点。
+	//
+	// 背景（20261219 六轮 R7-5 baseline 现场）：客户端拿到写成功，随后三机
+	// `select count(*),max(id) from p3ctl.t1` 恒为 `1125 1030003`，成功写 ID 三机
+	// 全 0 行；node-a 上持续存在
+	//   orphan_replica region=9223372036854776449 rows=5→17 reason=region-push:local-extra
+	// 即"这批行只在本机、推送未覆盖"。孤儿登记一旦存在，把 owner 迁到缺行节点
+	// 就等于让这批行永久不可见（写成功但读不到 = RPO≠0）。
+	//
+	// 这里只做单向保守止血：有孤儿登记就不主动搬 owner（人工 BALANCE 同样生效，
+	// 与迁移冷却只在自动路径过滤不同）；真正的并回由后续 F-B1b 收敛消费者负责。
+	// 账本未装配（Manager 无 Server 注入）时 LocalOrphanRowCounts 返回 nil，不拦截。
+	orphanBlocked := 0
+	if held := e.mgr.LocalOrphanRowCounts(); len(held) > 0 {
+		local, orphanBlocked = filterOrphanHeldRegions(local, held)
+	}
 	// v2.0.9 R2 F2-b：计数只计活节点（与上面 candidates 的存活口径一致），
 	// DOWN 节点名下的 region 单列为 pending（待回迁），不参与极差与收敛判定。
 	counts, pendingFailover := e.balanceCountsLive()
@@ -892,6 +909,11 @@ func (e *Executor) balanceRun(manual bool) (int, error) {
 			action, reason := "skip-no-local-candidate", "no-local-candidate"
 			if skipped > 0 {
 				action, reason = "skip-migration-cooldown", "migration-cooldown"
+			}
+			// v2.6.0 B1（F-B1c 可观测）：孤儿止血导致的"无候选"必须与冷却/真空区分，
+			// 否则日志上看起来像"均衡无事可做"，掩盖丢数据风险。
+			if orphanBlocked > 0 {
+				action, reason = fmt.Sprintf("skip-orphan-local-rows:%d", orphanBlocked), "orphan-local-rows"
 			}
 			e.logBalanceRound(counts, localCount, minRegions, action, obs)
 			e.logBalanceSummary(migrated, counts, reason, obs)

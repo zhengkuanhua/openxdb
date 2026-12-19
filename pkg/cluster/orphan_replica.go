@@ -188,3 +188,53 @@ func (s *Server) handleOrphanProbe(conn net.Conn, payload []byte) {
 	resp := OrphanProbeResp{NodeID: s.SelfID, Orphans: s.OrphanReplicaStats()}
 	writeFrame(conn, msgOrphanProbeOK, mustJSON(resp))
 }
+
+// setLocalOrphanSource 注册本机孤儿账本读取入口（Server.SetManager 调用）。
+func (m *Manager) setLocalOrphanSource(src func() []OrphanReplicaInfo) {
+	if m == nil {
+		return
+	}
+	m.orphanSrcMu.Lock()
+	m.orphanSrc = src
+	m.orphanSrcMu.Unlock()
+}
+
+// LocalOrphanReplicas 返回本机孤儿副本登记快照（只读，无远端拨号）。
+// 未装配（单机 / 纯测试 Manager）时返回 nil —— 调用方不得据此伪造"无孤儿"，
+// 只能理解为"本机账本不可读，不做拦截"。
+func (m *Manager) LocalOrphanReplicas() []OrphanReplicaInfo {
+	if m == nil {
+		return nil
+	}
+	m.orphanSrcMu.RLock()
+	src := m.orphanSrc
+	m.orphanSrcMu.RUnlock()
+	if src == nil {
+		return nil
+	}
+	return src()
+}
+
+// LocalOrphanRowCounts 返回本机"region → 孤儿行数"映射（仅 rows > 0 的条目）。
+// 供均衡止血（F-B1a）与只读展示（F-B1c）使用；未装配时返回 nil。
+func (m *Manager) LocalOrphanRowCounts() map[storage.ID]int {
+	stats := m.LocalOrphanReplicas()
+	if len(stats) == 0 {
+		return nil
+	}
+	out := make(map[storage.ID]int, len(stats))
+	for _, o := range stats {
+		if o.Rows <= 0 {
+			continue
+		}
+		rid, err := strconv.ParseUint(o.RegionID, 10, 64)
+		if err != nil {
+			continue
+		}
+		out[storage.ID(rid)] = o.Rows
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}

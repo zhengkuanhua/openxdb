@@ -985,6 +985,16 @@ type ShowRegionRoutesStmt struct {
 
 func (ShowRegionRoutesStmt) stmt() {}
 
+// ShowOrphanReplicasStmt SHOW ORPHAN REPLICAS（v2.6.0 B1 / F-B1c）：
+// 列出本机登记的孤儿副本（region → 本机存在、推送未覆盖的行数）。
+//
+// 登记非零的语义是"真实数据只在本机"，此时任何把该 region 归属改判给缺行方
+// 的动作都会让这批行永久不可见（客户端写成功却读不到）。因此该输出既是运维
+// 只读探针，也是验收脚本的 FAIL 判据（baseline 必须为 0 行）。
+type ShowOrphanReplicasStmt struct{}
+
+func (ShowOrphanReplicasStmt) stmt() {}
+
 // ShowStatsStmt SHOW STATS：输出服务器运行指标（T20 运维监控，配合 openxdb stats）。
 type ShowStatsStmt struct{}
 

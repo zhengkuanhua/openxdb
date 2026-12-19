@@ -125,6 +125,32 @@ log_stats() {
   done
 }
 
+# ---- 孤儿副本扫描（v2.6.0 B1 / F-B1c）----
+# 背景：20261219 六轮 R7-5 baseline 中后四轮出现"客户端写成功、三机都读不到"，
+# node-a 日志持续打出
+#   orphan_replica region=9223372036854776449 rows=5→17 reason=region-push:local-extra
+# 即本机多出的行没有任何消费者把它并回 owner。账本是内存态，进程重启即清空，
+# 因此"跑完一轮仍非空"就等于该轮存在不可见数据。
+# 输出：
+#   ORPHAN <ip> entries=<n> rows=<sum>      正常（本机无孤儿登记）
+#   ORPHAN <ip> entries=<n> rows=<sum> detail...
+#   ORPHAN <ip> unsupported:<err>           二进制未支持 SHOW ORPHAN REPLICAS
+orphan_scan() {
+  local ip out sum
+  for ip in $NODES; do
+    out=$(sql_on "$ip" "show orphan replicas;" 2>&1)
+    case "$out" in
+      *unknown*|*syntax*|*not\ support*|*Unsupported*)
+        echo "ORPHAN $ip unsupported:$(printf '%s' "$out" | tr '\n' ' ')"
+        continue
+        ;;
+    esac
+    sum=$(printf '%s\n' "$out" | awk -F'\t' 'NF>=3 { n++; s+=$3 } END { printf "%d %d", n+0, s+0 }')
+    echo "ORPHAN $ip entries=$(echo "$sum" | awk '{print $1}') rows=$(echo "$sum" | awk '{print $2}')"
+    [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/ORPHAN_DETAIL '"$ip"' /'
+  done
+}
+
 # ---- 验收基线 profile 检查 ----
 # 基线口径：ha_quorum_enabled=on 且 P3 四开关全开（prevote/priority/self_demote/fence_hardening）
 #   PROFILE=baseline 时任一键不为 on 即返回 1（判 FAIL）

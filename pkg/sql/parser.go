@@ -2589,6 +2589,7 @@ func (p *parser) parseRoutineParamType() (string, error) {
 	}
 	return canon, nil
 }
+
 // parseDropProcedure 解析 DROP PROCEDURE [IF EXISTS] <name>（M15-3）。
 func (p *parser) parseDropProcedure() (Stmt, error) {
 	if err := p.expectKeyword("PROCEDURE"); err != nil {
@@ -5202,6 +5203,15 @@ func (p *parser) parseShow() (Stmt, error) {
 	case "NODES":
 		p.next()
 		return &ShowNodesStmt{}, nil
+	case "ORPHAN", "ORPHANS":
+		// v2.6.0 B1（F-B1c）：SHOW ORPHAN REPLICAS / SHOW ORPHANS 同义。
+		// 词法上 ORPHAN/ORPHANS 不是关键字，此处按折叠文本匹配；REPLICAS 后缀
+		// 可省略（单机运维手打更短），两者都只读本机账本。
+		p.next()
+		if p.cur().kind == tokIdent && strings.EqualFold(p.cur().text, "REPLICAS") {
+			p.next()
+		}
+		return &ShowOrphanReplicasStmt{}, nil
 	case "REGION":
 		p.next()
 		if err := p.expectKeyword("ROUTES"); err != nil {
